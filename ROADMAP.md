@@ -194,14 +194,18 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   (the handler sees `:method "HEAD"`). A path with routes for other methods
   answers `405` with an `Allow` header instead of 404, and `OPTIONS` on such a
   path answers `204` with `Allow`; an explicit `HEAD` or `OPTIONS` route wins
-  over both. New helpers: `PATCH`, `HEAD`, `OPTIONS`. `OPTIONS *` stays 404.
+  over both, tier by tier: a better-matching `GET` route (exact over param
+  over catch-all) still beats an explicit `HEAD` route in a lower tier. New
+  helpers: `PATCH`, `HEAD`, `OPTIONS`. `OPTIONS *` stays 404.
 - [x] **`F.4b` · Router: wildcard/catch-all routes** — (done 2026-10-08) A final
   `*name` segment captures the rest of the path, one or more segments joined
   by `/` and left undecoded, under `:path-params {:name …}`; it can follow
   literal and `:param` segments (`/u/:id/files/*rest`). Exact routes win over
   param routes, which win over catch-alls, whatever the declaration order.
-  `/files` and `/files/` don't match `/files/*path`. A `*` segment that isn't
-  last, or has no name, throws when the router is built.
+  `/files`, `/files/` and `/files//etc` don't match `/files/*path` (a capture
+  never starts with `/`). A bare `*`, or a `*name` segment that isn't last,
+  throws when the router is built; `*` followed by a non-letter (`*.js`)
+  stays a literal segment, as before.
 - [x] **`F.5` · JSON decoding** — (done 2026-07-26 — `plumeria.json/decode`,
   a minimal single-pass recursive-descent parser mirroring `encode`'s existing
   style. Objects decode to maps with STRING keys (no keywordize option).

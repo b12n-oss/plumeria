@@ -111,7 +111,9 @@
 (deftest splat-needs-at-least-one-segment
   (is (= 404 (:status (splat-app {:method "GET" :path "/files"}))))
   (is (= 404 (:status (splat-app {:method "GET" :path "/files/"}))))
-  (is (= 404 (:status (splat-app {:method "GET" :path "/u//files/x"})))))              ; empty param still rejected
+  (is (= 404 (:status (splat-app {:method "GET" :path "/u//files/x"}))))              ; empty param still rejected
+  (is (= 404 (:status (splat-app {:method "GET" :path "/files//etc/passwd"}))))      ; capture can't start with /
+  (is (= "{:path \"a//b\"}" (body-of "GET" "/files/a//b"))))                         ; interior empties stay raw
 
 (deftest exact-and-param-beat-splat
   (is (= "exact readme" (body-of "GET" "/files/readme")))
@@ -130,6 +132,36 @@
 (deftest bad-splat-patterns-fail-at-build-time
   (is (thrown? Exception (r/router [(r/GET "/files/*path/more" echo-params)])))       ; not last
   (is (thrown? Exception (r/router [(r/GET "/files/*" echo-params)]))))               ; no name
+
+(deftest star-without-a-name-is-a-literal
+  (let [app (r/router [(r/GET "/static/*.js" (fn [_] {:status 200 :body "literal"}))])]
+    (is (= "literal" (:body (app {:method "GET" :path "/static/*.js"}))))
+    (is (= 404 (:status (app {:method "GET" :path "/static/app.js"}))))))
+
+(deftest head-fallback-respects-tiers
+  ;; An explicit HEAD route only wins over the GET fallback in the same tier;
+  ;; a better-matching GET route in a higher tier answers HEAD, as it would GET.
+  (let [app (r/router [(r/GET "/files/readme" (fn [_] {:status 200 :body "exact get"}))
+                       (r/HEAD "/files/*p" (fn [_] {:status 200 :body "head splat"}))
+                       (r/GET "/u/new" (fn [_] {:status 200 :body "exact get u"}))
+                       (r/HEAD "/u/:id" (fn [_] {:status 200 :body "head param"}))
+                       (r/GET "/v/:id" (fn [_] {:status 200 :body "get param"}))
+                       (r/HEAD "/v/:x" (fn [_] {:status 200 :body "head param v"}))])]
+    (is (= "exact get"    (:body (app {:method "HEAD" :path "/files/readme"}))))
+    (is (= "head splat"   (:body (app {:method "HEAD" :path "/files/other"}))))
+    (is (= "exact get u"  (:body (app {:method "HEAD" :path "/u/new"}))))
+    (is (= "head param"   (:body (app {:method "HEAD" :path "/u/7"}))))
+    (is (= "head param v" (:body (app {:method "HEAD" :path "/v/7"}))))))              ; same tier: HEAD first
+
+(deftest methods-from-different-tiers-combine
+  (let [app (r/router [(r/GET "/a/new" (fn [_] {:status 200 :body "exact get"}))
+                       (r/POST "/a/:x" (fn [_] {:status 200 :body "param post"}))
+                       (r/HEAD "/a/:x" (fn [_] {:status 200 :body "param head"}))])]
+    (is (= "param post" (:body (app {:method "POST" :path "/a/new"}))))
+    (let [resp (app {:method "DELETE" :path "/a/new"})]
+      (is (= 405 (:status resp)))
+      (is (= "GET, HEAD, OPTIONS, POST" (allow resp))))                                 ; HEAD listed once
+    (is (= "HEAD, OPTIONS, POST" (allow (app {:method "PUT" :path "/a/z"}))))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.router-test)]
   (when (pos? (+ fail error)) (System/exit 1)))
