@@ -61,7 +61,9 @@ request's first byte (see the hardening notes below).
 A handler returns `{:status 200 :stream (fn [write!] ...)}` instead of `:body`;
 `core/write-stream!` writes the chunked-transfer-encoded header block, drives
 `write!` (chunk-encoded via `response/chunk`), then the terminator. Keep-alive
-is preserved. A thin `response/sse` Server-Sent Events helper is available on top.
+is preserved. An HTTP/1.0 client has no chunked coding, so it gets the raw
+bytes with `Connection: close`, and the body ends when the connection closes.
+A thin `response/sse` Server-Sent Events helper is available on top.
 
 ## Run it
 

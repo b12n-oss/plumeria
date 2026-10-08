@@ -36,7 +36,7 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
 > jolt-core/libuv lost-wakeup it exposed (below). All near-term hardening
 > (`H.1`–`H.7b`) is now shipped, and `F.2` (streaming) shipped 2026-07-30.
 > `H.8`–`H.13` shipped 2026-10-08. The remaining open items are `H.14`,
-> `F.1`/`F.2b`/`F.6`/`F.7` and the `A.1`/`A.2` actor track below.
+> `F.1`/`F.6`/`F.7` and the `A.1`/`A.2` actor track below.
 >
 > The 2026-10-08 port to `jolt.socket` removed the mechanisms `H.5` and `H.7b`'s
 > mitigation relied on (the `jolt.fiber` wakeup permit, the recurring libuv idle
@@ -168,17 +168,18 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   and without keep-alive; there's no way to retroactively change an
   already-sent status line. `response/sse` is a thin helper on top for
   Server-Sent Events. A peer that stops reading used to park a streaming
-  fiber indefinitely; since `H.12` each chunk write has a deadline. Known gap:
-  `Transfer-Encoding: chunked`
-  is sent unconditionally regardless of the request's HTTP version — this is
-  invalid for an HTTP/1.0 client (RFC 7230 §3.3.1); the streaming path doesn't
-  yet check request version before choosing chunked encoding (see `F.2b`
-  below). Design: kept outside this repo.)
-- [ ] **`F.2b` · Streaming: HTTP/1.0-safe fallback** — split out from `F.2`'s
-  known gap #2. `write-stream!`/`render-head` should detect a non-HTTP/1.1
-  request and degrade to `Connection: close` + unchunked (close-delimited)
-  body instead of `Transfer-Encoding: chunked`, which HTTP/1.0 clients don't
-  understand.
+  fiber indefinitely; since `H.12` each chunk write has a deadline. It used to
+  send `Transfer-Encoding: chunked` to HTTP/1.0 clients too, which RFC 7230
+  §3.3.1 forbids; `F.2b` fixed that. Design: kept outside this repo.)
+- [x] **`F.2b` · Streaming: HTTP/1.0-safe fallback** — (done 2026-10-08) A
+  `:stream` response to a request that isn't HTTP/1.1 gets no
+  `Transfer-Encoding` and no `Content-Length`, each `write!` goes out as raw
+  bytes, and the connection closes to end the body, even when the client asked
+  for keep-alive. A buffered `:body` response to HTTP/1.0 keeps its
+  `Content-Length` and its keep-alive. `response/render-head` takes an
+  optional `chunked?`. Limit: a close-delimited body can't signal truncation,
+  so a 1.0 client can't tell a stream cut short by a throw from a complete
+  one; a 1.1 client still can, from the missing terminator.
 - [x] **`F.3` · Keep-alive refinement** — closed 2026-10-08, superseded by `H.8`.
   The worry was a client dribbling a request across many reads to evade a
   per-read idle timer. Since `H.8` the request has its own deadline from its

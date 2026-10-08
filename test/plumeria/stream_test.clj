@@ -100,5 +100,56 @@
       (is (str/includes? resp "500"))                  ; got the 500 fallback
       (is (not (str/includes? resp "served /b"))))))   ; /b NOT served -> connection closed
 
+;; ---- F.2b: HTTP/1.0 gets a close-delimited stream ---------------------------
+(defn- http10-server [port]
+  (future (http/http-listen port
+                            (fn [req]
+                              (if (= "/s" (:path req))
+                                {:status 200
+                                 :stream (fn [write!] (write! "a") (write! "") (write! "b") (write! "c"))}
+                                {:status 200 :body (str "served " (:path req))}))
+                            {:idle-ms 5000}))
+  (Thread/sleep 400))
+
+(deftest http10-stream-is-close-delimited
+  ;; A 1.0 client asking for keep-alive still gets Connection: close, no chunk
+  ;; framing, and the raw bytes; the pipelined /b is never served.
+  (http10-server (+ PORT 11))
+  (let [fd (client/connect "127.0.0.1" (+ PORT 11))]
+    (client/set-recv-timeout! fd 2000)
+    (client/send! fd (str "GET /s HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+                          "GET /b HTTP/1.0\r\n\r\n"))
+    (let [resp (client/recv-all fd)]
+      (client/close fd)
+      (is (str/starts-with? resp "HTTP/1.1 200 OK\r\n"))
+      (is (str/includes? resp "connection: close\r\n"))
+      (is (not (str/includes? resp "transfer-encoding")))
+      (is (not (str/includes? resp "content-length")))
+      (is (str/ends-with? resp "\r\n\r\nabc"))
+      (is (not (str/includes? resp "served /b"))))))
+
+(deftest http10-buffered-body-still-keeps-alive
+  ;; Only streams lose 1.0 keep-alive: a :body response has a Content-Length.
+  (http10-server (+ PORT 12))
+  (let [fd (client/connect "127.0.0.1" (+ PORT 12))]
+    (client/set-recv-timeout! fd 2000)
+    (client/send! fd (str "GET /a HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+                          "GET /b HTTP/1.0\r\n\r\n"))
+    (let [resp (client/recv-all fd)]
+      (client/close fd)
+      (is (str/includes? resp "served /a"))
+      (is (str/includes? resp "served /b")))))
+
+(deftest http10-head-of-a-stream-is-headers-only
+  (http10-server (+ PORT 13))
+  (let [fd (client/connect "127.0.0.1" (+ PORT 13))]
+    (client/set-recv-timeout! fd 2000)
+    (client/send! fd "HEAD /s HTTP/1.0\r\n\r\n")
+    (let [resp (client/recv-all fd)]
+      (client/close fd)
+      (is (str/includes? resp "connection: close\r\n"))
+      (is (not (str/includes? resp "transfer-encoding")))
+      (is (str/ends-with? resp "\r\n\r\n")))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.stream-test)]
   (when (pos? (+ fail error)) (System/exit 1)))

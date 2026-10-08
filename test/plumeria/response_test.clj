@@ -147,6 +147,22 @@
   (let [out (response/render-head {:status 200 :headers {"Content-Length" "42"}} "close")]
     (is (not (str/includes? out "content-length")))))
 
+(deftest render-head-unchunked-for-a-close-delimited-body
+  ;; F.2b: an HTTP/1.0 stream has no framing header at all; closing the
+  ;; connection ends the body.
+  (let [out (response/render-head {:status 200 :headers {"Transfer-Encoding" "chunked"
+                                                         "Content-Length" "42"
+                                                         "Content-Type" "text/plain"}}
+                                  "close" false)]
+    (is (str/includes? out "HTTP/1.1 200 OK\r\n"))
+    (is (str/includes? out "connection: close\r\n"))
+    (is (str/includes? out "content-type: text/plain\r\n"))
+    (is (not (str/includes? out "transfer-encoding")))
+    (is (not (str/includes? out "content-length")))
+    (is (str/ends-with? out "\r\n\r\n")))
+  (is (= (response/render-head {:status 200} "close")
+         (response/render-head {:status 200} "close" true))))             ; default stays chunked
+
 (deftest sse-frames-events-and-sets-headers
   (let [calls (atom [])
         resp  (response/sse (fn [send!]

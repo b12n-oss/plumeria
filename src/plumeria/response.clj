@@ -4,7 +4,8 @@
   render emits a complete response (headers + body) with a correct (UTF-8
   byte-count) Content-Length. render-head emits just the status line + headers
   for a STREAMING response (Transfer-Encoding: chunked in place of
-  Content-Length) — paired with chunk (wire-encode one chunk of a
+  Content-Length, or no framing header for an HTTP/1.0 client, whose body
+  ends when the connection closes) — paired with chunk (wire-encode one chunk of a
   chunked-transfer body) and chunk-end (the terminating zero-length chunk) for
   a handler that writes its body incrementally via plumeria.core's
   :stream mechanism. Both render and render-head take the framework-chosen
@@ -71,17 +72,21 @@
   streaming response `resp` (a map with :status and optional :headers). Same
   framework-framing-wins behavior as render, but emits Transfer-Encoding:
   chunked in place of Content-Length, since a stream's total length isn't known
-  ahead of time. A bodyless status gets neither."
-  [resp connection]
-  (let [{:keys [status headers]} resp
-        status (or status 200)
-        base   (if (bodyless-status? status)
-                 {"connection" connection}
-                 {"transfer-encoding" "chunked" "connection" connection})
-        hs     (merge (dissoc (user-headers headers) "content-length" "transfer-encoding") base)]
-    (str (status-line status)
-         (apply str (map (fn [[k v]] (str k ": " v "\r\n")) hs))
-         "\r\n")))
+  ahead of time. A bodyless status gets neither. `chunked?` (default true)
+  false is for an HTTP/1.0 client, which has no chunked coding: then neither
+  framing header is sent, and closing the connection ends the body (the
+  caller must pass \"close\")."
+  ([resp connection] (render-head resp connection true))
+  ([resp connection chunked?]
+   (let [{:keys [status headers]} resp
+         status (or status 200)
+         base   (if (or (bodyless-status? status) (not chunked?))
+                  {"connection" connection}
+                  {"transfer-encoding" "chunked" "connection" connection})
+         hs     (merge (dissoc (user-headers headers) "content-length" "transfer-encoding") base)]
+     (str (status-line status)
+          (apply str (map (fn [[k v]] (str k ": " v "\r\n")) hs))
+          "\r\n"))))
 
 (defn render
   "Render `resp` (a map or bare string body) to an HTTP/1.1 response string.
