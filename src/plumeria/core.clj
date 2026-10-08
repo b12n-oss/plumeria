@@ -150,55 +150,55 @@
   [id entry handler opts {:keys [conns stopping]}]
   (fib/spawn
    (fn []
-     (let [{:keys [client window]} entry
-           send!  (deadline-writer client entry (:write-ms opts))
-           rdr    (conn/from-client client window)]
+     (let [{:keys [client window]} entry]
        (try
-         (loop [served 0]
-           (arm-window! window rdr opts)
-           (let [head (conn/read-head! rdr (:max-head opts))]
-             (cond
-               (= head :eof) nil                           ; peer closed
-               (= head :timeout)                           ; a window ran out
-               (when (request-started? window)             ; idle: close silently
-                 (write-resp! send! {:status 408 :body (reject-text 408)} "close"))
-               (= head :bad-terminator)
-               (write-resp! send! {:status 400 :body "bad request"} "close")
-               (= head :too-large)
-               (write-resp! send! {:status 431 :body "request header fields too large"} "close")
-               :else
-               (let [head-str (String. head "UTF-8")
-                     parsed   (parse/parse-head head-str)]
-                 (if (nil? parsed)
-                   (write-resp! send! {:status 400 :body "bad request"} "close")
-                   (let [framing (parse/frame-body head-str)]
-                     (if-let [s (:reject framing)]
-                       (write-resp! send!
-                                    {:status s :body (reject-text s "bad request")}
-                                    "close")
-                       (let [clen (:length framing)
-                             ;; the body shares the request deadline: no re-arm
-                             body (if (pos? clen)
-                                    (conn/read-body! rdr clen (:max-body opts))
-                                    (byte-array 0))]
-                         (disarm-window! window)          ; the request is in; the handler isn't timed
-                         (cond
-                           (= body :eof) nil
-                           (= body :timeout)
-                           (write-resp! send! {:status 408 :body (reject-text 408)} "close")
-                           (= body :too-large)
-                           (write-resp! send! {:status 413 :body "payload too large"} "close")
-                           :else
-                           (let [req     (assoc parsed :body (String. body "UTF-8"))
-                                 resp    (try (handler req) (catch Exception _ {:status 500 :body "error"}))
-                                 keep    (and (not @stopping)            ; a draining server closes after this response
-                                              (keep-alive? parsed head-str opts (inc served)))
-                                 conn-v  (if keep "keep-alive" "close")
-                                 head?   (= "HEAD" (:method parsed))
-                                 sent-ok (if (:stream resp)
-                                           (write-stream! send! resp conn-v head?)
-                                           (write-resp! send! resp conn-v head?))]
-                             (when (and keep sent-ok) (recur (inc served)))))))))))))
+         (let [send! (deadline-writer client entry (:write-ms opts))
+               rdr   (conn/from-client client window)]
+           (loop [served 0]
+             (arm-window! window rdr opts)
+             (let [head (conn/read-head! rdr (:max-head opts))]
+               (cond
+                 (= head :eof) nil                           ; peer closed
+                 (= head :timeout)                           ; a window ran out
+                 (when (request-started? window)             ; idle: close silently
+                   (write-resp! send! {:status 408 :body (reject-text 408)} "close"))
+                 (= head :bad-terminator)
+                 (write-resp! send! {:status 400 :body "bad request"} "close")
+                 (= head :too-large)
+                 (write-resp! send! {:status 431 :body "request header fields too large"} "close")
+                 :else
+                 (let [head-str (String. head "UTF-8")
+                       parsed   (parse/parse-head head-str)]
+                   (if (nil? parsed)
+                     (write-resp! send! {:status 400 :body "bad request"} "close")
+                     (let [framing (parse/frame-body head-str)]
+                       (if-let [s (:reject framing)]
+                         (write-resp! send!
+                                      {:status s :body (reject-text s "bad request")}
+                                      "close")
+                         (let [clen (:length framing)
+                               ;; the body shares the request deadline: no re-arm
+                               body (if (pos? clen)
+                                      (conn/read-body! rdr clen (:max-body opts))
+                                      (byte-array 0))]
+                           (disarm-window! window)          ; the request is in; the handler isn't timed
+                           (let [head? (= "HEAD" (:method parsed))]
+                             (cond
+                               (= body :eof) nil
+                               (= body :timeout)
+                               (write-resp! send! {:status 408 :body (reject-text 408)} "close" head?)
+                               (= body :too-large)
+                               (write-resp! send! {:status 413 :body "payload too large"} "close" head?)
+                               :else
+                               (let [req     (assoc parsed :body (String. body "UTF-8"))
+                                     resp    (try (handler req) (catch Exception _ {:status 500 :body "error"}))
+                                     keep    (and (not @stopping)            ; a draining server closes after this response
+                                                  (keep-alive? parsed head-str opts (inc served)))
+                                     conn-v  (if keep "keep-alive" "close")
+                                     sent-ok (if (:stream resp)
+                                               (write-stream! send! resp conn-v head?)
+                                               (write-resp! send! resp conn-v head?))]
+                                 (when (and keep sent-ok) (recur (inc served)))))))))))))))
          (finally
            ;; close on EVERY exit path, including an unanticipated throw from the
            ;; handler loop, so no path leaks the connection's socket.
@@ -213,10 +213,11 @@
   [client]
   (fib/spawn
    (fn []
-     (socket/write! client (.getBytes (response/render {:status 503 :body "service unavailable"}
-                                                       "close")
-                                      "UTF-8"))
-     (socket/close! client))))
+     (try
+       (socket/write! client (.getBytes (response/render {:status 503 :body "service unavailable"}
+                                                         "close")
+                                        "UTF-8"))
+       (finally (socket/close! client))))))
 
 (defn- idle?
   "Whether a connection is waiting for its next request: the window is armed
@@ -231,8 +232,8 @@
   on the next pass. Past the deadline, every remaining connection is closed.
   Answers true when every connection finished in time, false otherwise."
   [ss {:keys [conns stopping]} drain-ms]
+  (reset! stopping true)                ; first, so no response after this keeps alive
   (socket/close! ss)
-  (reset! stopping true)
   (let [deadline (+ (System/currentTimeMillis) drain-ms)]
     (loop []
       (doseq [e (vals @conns)]
@@ -276,9 +277,17 @@
             (if (>= (count @(:conns server)) (:max-connections opts))
               (refuse! client)
               (let [id    (swap! ids inc)
-                    entry {:client client :window (atom nil) :write-until (atom nil)}]
+                    entry {:client client :window (atom nil) :write-until (atom nil)}
+                    drop! (fn [] (swap! (:conns server) dissoc id) (socket/close! client))]
+                ;; register, THEN check :stopping: a drain! that has already
+                ;; seen the registry empty and returned set :stopping first,
+                ;; so a connection accepted around it is closed here rather
+                ;; than served after stop! reported everything drained
                 (swap! (:conns server) assoc id entry)
-                (serve-connection id entry handler opts server)))
+                (if @(:stopping server)
+                  (drop!)
+                  (try (serve-connection id entry handler opts server)
+                       (catch Exception _ (drop!))))))
             (recur)))))
      (fn stop!
        ([] (stop! (:drain-ms opts)))

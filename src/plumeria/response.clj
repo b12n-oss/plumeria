@@ -43,17 +43,19 @@
 
 (defn- safe-header?
   "Whether a response header can go on the wire as given: the name a token
-  (RFC 9110 §5.1) and the value free of CR, LF and NUL. Anything else could
-  split the response (H.11), so render drops it, as Igropyr's header-safe? does."
+  (RFC 9110 §5.1) and the value free of control characters other than HTAB
+  (§5.5). CR and LF could split the response (H.11), so render drops such a
+  header, as Igropyr's header-safe? does."
   [[k v]]
   (and (re-matches field-name-re k)
-       (not (some (fn [ch] (or (= ch \return) (= ch \newline) (= ch (char 0)))) v))))
+       (not (some (fn [ch] (let [c (int ch)] (or (and (< c 32) (not= c 9)) (= c 127)))) v))))
 
 (defn- user-headers
   "The handler's :headers as {lower-cased-name string-value}, minus any header
-  safe-header? refuses. Values go through str first, so a number is fine."
+  safe-header? refuses. A keyword name is used by its name, and values go
+  through str first, so a number is fine."
   [headers]
-  (into {} (comp (map (fn [[k v]] [(str/lower-case (str k)) (str v)]))
+  (into {} (comp (map (fn [[k v]] [(str/lower-case (if (keyword? k) (name k) (str k))) (str v)]))
                  (filter safe-header?))
         (or headers {})))
 
@@ -86,8 +88,9 @@
   `connection` is the framework-controlled Connection header value (\"close\" |
   \"keep-alive\"); it always wins over a user header. `head?` (default false)
   renders the answer to a HEAD request: the same headers, Content-Length
-  included, and no body. A bodyless status (see bodyless-status?) gets no body
-  and no Content-Length."
+  included, and no body. A HEAD handler that skips building the body can give
+  the length itself: with an empty :body, its own Content-Length is kept. A
+  bodyless status (see bodyless-status?) gets no body and no Content-Length."
   ([resp] (render resp "close"))
   ([resp connection] (render resp connection false))
   ([resp connection head?]
@@ -95,10 +98,13 @@
          status   (or status 200)
          body     (str body)
          no-body? (bodyless-status? status)
-         base     (if no-body?
-                    {"connection" connection}
-                    {"content-length" (str (alength (.getBytes body "UTF-8"))) "connection" connection})
-         hs       (merge (dissoc (user-headers headers) "content-length" "transfer-encoding") base)]
+         user-hs  (user-headers headers)
+         user-cl  (when (and head? (= "" body)) (get user-hs "content-length"))
+         base     (cond
+                    no-body? {"connection" connection}
+                    user-cl  {"content-length" user-cl "connection" connection}
+                    :else    {"content-length" (str (alength (.getBytes body "UTF-8"))) "connection" connection})
+         hs       (merge (dissoc user-hs "content-length" "transfer-encoding") base)]
      (str (status-line status)
           (apply str (map (fn [[k v]] (str k ": " v "\r\n")) hs))
           "\r\n" (when-not (or head? no-body?) body)))))

@@ -9,7 +9,9 @@
            (java.util Arrays)))
 
 (def ^:const PORT 18130)
-(def ^:const BIG (* 32 1024 1024))
+;; A stalled reader takes in about 540 KB before the server's write parks
+;; (measured on macOS loopback, 2026-10-08), so 4 MB leaves a wide margin.
+(def ^:const BIG (* 4 1024 1024))
 
 (defn- count-bytes
   "Read until EOF, a reset or a read timeout; answers the byte count."
@@ -20,6 +22,20 @@
         (if (pos? n) (recur (+ total n)) total)))))
 
 (defn- now [] (System/currentTimeMillis))
+
+(defn- get-once
+  "GET `path` on `c` (keep-alive) and answer the first read of the response."
+  [c path]
+  (client/send! c (str "GET " path " HTTP/1.1\r\nHost: x\r\n\r\n"))
+  (client/recv c))
+
+(defn- fresh-get
+  "A one-shot GET on a new connection; answers the whole response."
+  [port]
+  (let [d (client/connect "127.0.0.1" port)]
+    (client/set-recv-timeout! d 2000)
+    (client/send! d "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    (let [resp (client/recv-all d)] (client/close d) resp)))
 
 (deftest stalled-reader-is-cut-off
   ;; H.12: the client asks for a large body and then doesn't read. Once the
@@ -73,7 +89,11 @@
                                 {:max-connections 2 :idle-ms 5000})
         a     (client/connect "127.0.0.1" port)
         b     (client/connect "127.0.0.1" port)]
-    (Thread/sleep 200)
+    (client/set-recv-timeout! a 2000)
+    (client/set-recv-timeout! b 2000)
+    ;; a response on each proves both are registered, with no sleep to guess
+    (is (str/includes? (get-once a "/") "ok"))
+    (is (str/includes? (get-once b "/") "ok"))
     (let [c (client/connect "127.0.0.1" port)]
       (client/set-recv-timeout! c 2000)
       (let [resp (client/recv-all c)]
@@ -81,13 +101,14 @@
         (is (str/starts-with? resp "HTTP/1.1 503 Service Unavailable\r\n"))
         (is (str/includes? resp "connection: close\r\n"))))
     (client/close a)
-    (Thread/sleep 200)
-    (let [d (client/connect "127.0.0.1" port)]
-      (client/set-recv-timeout! d 2000)
-      (client/send! d "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-      (let [resp (client/recv-all d)]
-        (client/close d)
-        (is (str/starts-with? resp "HTTP/1.1 200 OK\r\n"))))
+    ;; a's slot frees once its fiber notices the close; poll rather than guess
+    (let [deadline (+ (now) 3000)
+          resp     (loop []
+                     (let [r (fresh-get port)]
+                       (if (or (str/starts-with? r "HTTP/1.1 200") (> (now) deadline))
+                         r
+                         (do (Thread/sleep 50) (recur)))))]
+      (is (str/starts-with? resp "HTTP/1.1 200 OK\r\n")))
     (client/close b)
     (stop!)))
 
@@ -95,12 +116,15 @@
   ;; H.13: stop! closes an idle keep-alive connection at once, lets an
   ;; in-flight request finish (with Connection: close), refuses new
   ;; connections, and answers true once every connection is gone.
-  (let [port  (+ PORT 2)
-        stop! (http/http-listen port
-                                (fn [req]
-                                  (when (= "/slow" (:path req)) (Thread/sleep 600))
-                                  {:status 200 :body (str "done " (:path req))})
-                                {:idle-ms 10000})
+  (let [port    (+ PORT 2)
+        entered (promise)
+        stop!   (http/http-listen port
+                                  (fn [req]
+                                    (when (= "/slow" (:path req))
+                                      (deliver entered true)
+                                      (Thread/sleep 600))
+                                    {:status 200 :body (str "done " (:path req))})
+                                  {:idle-ms 10000})
         idle  (client/connect "127.0.0.1" port)
         busy  (client/connect "127.0.0.1" port)]
     (client/set-recv-timeout! idle 3000)
@@ -108,7 +132,7 @@
     (client/send! idle "GET /first HTTP/1.1\r\nHost: x\r\n\r\n")
     (is (str/includes? (client/recv idle) "done /first"))   ; now idle, kept alive
     (client/send! busy "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
-    (Thread/sleep 100)                                      ; /slow is in the handler
+    (is (true? (deref entered 3000 false)))                 ; /slow is in the handler
     (let [t0      (now)
           drained (future (stop! 5000))
           rest    (client/recv-all idle)
@@ -126,14 +150,16 @@
 (deftest stop-gives-up-after-the-drain-timeout
   ;; H.13: a handler that outlives the drain timeout gets its connection
   ;; closed, and stop! answers false instead of waiting for it.
-  (let [port  (+ PORT 3)
-        stop! (http/http-listen port
-                                (fn [_] (Thread/sleep 3000) {:status 200 :body "late"})
-                                {:idle-ms 10000})
-        c     (client/connect "127.0.0.1" port)]
+  (let [port    (+ PORT 3)
+        entered (promise)
+        stop!   (http/http-listen port
+                                  (fn [_] (deliver entered true) (Thread/sleep 3000)
+                                    {:status 200 :body "late"})
+                                  {:idle-ms 10000})
+        c       (client/connect "127.0.0.1" port)]
     (client/set-recv-timeout! c 5000)
     (client/send! c "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-    (Thread/sleep 100)
+    (is (true? (deref entered 3000 false)))
     (let [t0      (now)
           drained (stop! 300)
           resp    (client/recv-all c)

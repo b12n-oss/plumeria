@@ -102,7 +102,9 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   2026-10-08) `render` used to write the body every time, so a `HEAD` response
   with a body desynced a keep-alive connection. A `HEAD` answer now keeps GET's
   headers, `Content-Length` included, with no body, and a streaming handler's
-  stream fn never runs for one. A 1xx, `204` or `304` gets no body and no
+  stream fn never runs for one. A HEAD handler that leaves `:body` empty can
+  set `Content-Length` itself and it is kept. The 413 and body-408 rejects
+  respect HEAD too. A 1xx, `204` or `304` gets no body and no
   `Content-Length` or `Transfer-Encoding`, whatever the handler set
   (`response/bodyless-status?`). Igropyr's `http.sc` was the reference.
 - [x] **`H.10` · Read `Connection` as a token list.** (done 2026-10-08)
@@ -113,8 +115,10 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   reference.
 - [x] **`H.11` · Refuse CR/LF in response header names and values**
   (response splitting). (done 2026-10-08) `render` and `render-head` drop a
-  handler header whose name isn't a token or whose value holds CR, LF or NUL,
-  the way Igropyr's `header-safe?` does. Values go through `str` first.
+  handler header whose name isn't a token or whose value holds a control
+  character other than HTAB (CR, LF and NUL included), the way Igropyr's
+  `header-safe?` does. The drop is silent: there is no logging layer yet.
+  Values go through `str` first, and a keyword name is used by its `name`.
 - [x] **`H.12` · Write timeout.** (done 2026-10-08) A write to a peer that
   stopped reading parked its fiber forever, because `jolt.socket` writes have
   no timeout. Writes now go out in 64 KB slices, each with a deadline of
@@ -134,7 +138,9 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   10 s, or `(stop! ms)`), closes whatever is left, and answers whether
   everything finished in time. An idle connection that receives its first byte
   just as it's closed loses that request, which HTTP clients retry for
-  idempotent methods. Known gap: `socket/accept!` answers nil on any failure,
+  idempotent methods; so does one whose bytes are still in the kernel buffer,
+  unread. A connection accepted while the drain runs is closed at once rather
+  than served. Known gap: `socket/accept!` answers nil on any failure,
   so an `EMFILE` (out of descriptors) ends the accept loop instead of being
   retried.
 

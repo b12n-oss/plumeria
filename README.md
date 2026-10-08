@@ -120,9 +120,10 @@ arrive within `:request-ms` (30 s by default), or the client gets `408`. So a
 client that drips one byte at a time can't hold a connection open.
 
 Responses are checked on the way out. A `HEAD` request gets the headers a GET
-would get and no body, and a `1xx`, `204` or `304` gets no body at all. A
-handler header whose value holds CR, LF or NUL, or whose name isn't a token, is
-dropped rather than written. `Connection` is read as a token list, so
+would get and no body (a handler that skips building the body can set
+`Content-Length` itself), and a `1xx`, `204` or `304` gets no body at all. A
+handler header whose value holds a control character such as CR or LF, or
+whose name isn't a token, is dropped rather than written. `Connection` is read as a token list, so
 `close, TE` closes.
 
 A write to a client that stopped reading gives up after `:write-ms` (30 s by

@@ -9,6 +9,8 @@
             [clojure.string :as str]))
 
 (def ^:const PORT 18097)
+(def ^:const HEAD-PORT 18140)                          ; clear of every other test's ports
+(def ^:const TOKENS-PORT 18141)
 
 (deftest two-requests-one-connection
   (future (http/http-listen PORT (fn [req] {:status 200 :body (str "path=" (:path req))})
@@ -47,7 +49,7 @@
   ;; H.9: a HEAD response, a 204 whose handler set a body, a HEAD of a
   ;; streaming response, then a GET, all pipelined on one connection. A body on
   ;; any of the first three would be read as the start of the next response.
-  (future (http/http-listen (+ PORT 4)
+  (future (http/http-listen HEAD-PORT
                             (fn [req]
                               (case (:path req)
                                 "/empty" {:status 204 :body "stray"}
@@ -55,7 +57,7 @@
                                 {:status 200 :body (str "body of " (:path req))}))
                             {:idle-ms 5000}))
   (Thread/sleep 400)
-  (let [fd (client/connect "127.0.0.1" (+ PORT 4))]
+  (let [fd (client/connect "127.0.0.1" HEAD-PORT)]
     (client/set-recv-timeout! fd 2000)
     (client/send! fd (str "HEAD /h HTTP/1.1\r\nHost: x\r\n\r\n"
                           "GET /empty HTTP/1.1\r\nHost: x\r\n\r\n"
@@ -75,10 +77,10 @@
 (deftest connection-header-is-a-token-list
   ;; H.10: "close, TE" must close, so the pipelined /b is never served; an
   ;; HTTP/1.0 "Keep-Alive, foo" must keep, so its /d is.
-  (future (http/http-listen (+ PORT 6) (fn [req] {:status 200 :body (str "served " (:path req))})
+  (future (http/http-listen TOKENS-PORT (fn [req] {:status 200 :body (str "served " (:path req))})
                             {:idle-ms 5000}))
   (Thread/sleep 400)
-  (let [fd (client/connect "127.0.0.1" (+ PORT 6))]
+  (let [fd (client/connect "127.0.0.1" TOKENS-PORT)]
     (client/set-recv-timeout! fd 2000)
     (client/send! fd (str "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close, TE\r\n\r\n"
                           "GET /b HTTP/1.1\r\nHost: x\r\n\r\n"))
@@ -86,7 +88,7 @@
       (client/close fd)
       (is (str/includes? resp "served /a"))
       (is (not (str/includes? resp "served /b")))))
-  (let [fd (client/connect "127.0.0.1" (+ PORT 6))]
+  (let [fd (client/connect "127.0.0.1" TOKENS-PORT)]
     (client/set-recv-timeout! fd 2000)
     (client/send! fd (str "GET /c HTTP/1.0\r\nConnection: Keep-Alive, foo\r\n\r\n"
                           "GET /d HTTP/1.0\r\n\r\n"))

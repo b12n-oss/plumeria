@@ -60,6 +60,15 @@
   (let [out (response/render {:status 200 :body "hello"} "keep-alive" true)]
     (is (str/includes? out "content-length: 5\r\n"))
     (is (str/ends-with? out "\r\n\r\n")))
+  ;; a HEAD handler may skip building the body and give its length itself
+  (let [out (response/render {:status 200 :headers {"Content-Length" "1234"}} "close" true)]
+    (is (str/includes? out "content-length: 1234\r\n"))
+    (is (= 1 (count (re-seq #"content-length" out)))))
+  ;; ...but outside HEAD, or with a body, the framework's count still wins
+  (is (str/includes? (response/render {:status 200 :body "ab" :headers {"Content-Length" "1234"}} "close" true)
+                     "content-length: 2\r\n"))
+  (is (str/includes? (response/render {:status 200 :headers {"Content-Length" "1234"}} "close")
+                     "content-length: 0\r\n"))
   (let [out (response/render-head {:status 304} "close")]
     (is (not (str/includes? out "transfer-encoding")))
     (is (str/ends-with? out "connection: close\r\n\r\n")))
@@ -89,7 +98,15 @@
     (is (not (str/includes? out "empty")))
     (is (str/includes? out "x-ok: fine\r\n")))
   ;; a non-string value is rendered with str, and checked after that
-  (is (str/includes? (response/render {:body "" :headers {"X-Count" 3}}) "x-count: 3\r\n")))
+  (is (str/includes? (response/render {:body "" :headers {"X-Count" 3}}) "x-count: 3\r\n"))
+  ;; a keyword name is used by its name
+  (is (str/includes? (response/render {:body "" :headers {:x-kw "v"}}) "x-kw: v\r\n"))
+  ;; other control characters are refused too (RFC 9110 §5.5); HTAB is allowed
+  (let [out (response/render {:body "" :headers {"X-Bell" (str "a" (char 7)) "X-Del" (str "a" (char 127))
+                                                  "X-Tab" "a\tb"}})]
+    (is (not (str/includes? out "x-bell")))
+    (is (not (str/includes? out "x-del")))
+    (is (str/includes? out "x-tab: a\tb\r\n"))))
 
 (deftest render-connection-arity
   (is (str/includes? (response/render {:body "x"} "keep-alive") "connection: keep-alive\r\n"))
