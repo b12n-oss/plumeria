@@ -105,9 +105,12 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   stream fn never runs for one. A 1xx, `204` or `304` gets no body and no
   `Content-Length` or `Transfer-Encoding`, whatever the handler set
   (`response/bodyless-status?`). Igropyr's `http.sc` was the reference.
-- [ ] **`H.10` · Read `Connection` as a token list.** `keep-alive?` compares the
-  whole value, so `Connection: close, TE` reads as keep-alive. Igropyr's
-  `connection-has-token?` (`http.sc:701`).
+- [x] **`H.10` · Read `Connection` as a token list.** (done 2026-10-08)
+  `keep-alive?` compared the whole value, so `Connection: close, TE` read as
+  keep-alive. `parse/connection-tokens` splits every Connection line on commas
+  and combines repeated lines, so a `close` token anywhere closes and an
+  HTTP/1.0 `Keep-Alive, foo` keeps. Igropyr's `connection-has-token?` was the
+  reference.
 - [ ] **`H.11` · Refuse CR/LF in response header names and values**
   (response-splitting). Igropyr drops such a header (`header-safe?`,
   `http.sc:783-799`).

@@ -105,5 +105,15 @@
   (is (= {:length 0}   (parse/frame-body "GET / HTTP/1.0\r\nHost: x")))
   (is (= {:length 0}   (parse/frame-body "GET / HTTP/1.1\r\nHost: x"))))
 
+(deftest connection-tokens
+  ;; H.10: Connection is a comma-separated token list, case-insensitive, and
+  ;; repeated Connection lines combine (RFC 9110 §5.3, §7.6.1)
+  (is (= #{"close" "te"} (parse/connection-tokens "GET / HTTP/1.1\r\nConnection: close, TE")))
+  (is (= #{"keep-alive"} (parse/connection-tokens "GET / HTTP/1.0\r\nConnection: Keep-Alive")))
+  (is (= #{"keep-alive" "close"}
+         (parse/connection-tokens "GET / HTTP/1.1\r\nConnection: close\r\nHost: x\r\nconnection:keep-alive")))
+  (is (= #{"upgrade"} (parse/connection-tokens "GET / HTTP/1.1\r\nConnection: ,, Upgrade ,")))
+  (is (= #{} (parse/connection-tokens "GET / HTTP/1.1\r\nHost: x"))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.parse-test)]
   (when (pos? (+ fail error)) (System/exit 1)))

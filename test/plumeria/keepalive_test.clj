@@ -72,6 +72,29 @@
       (is (not (str/includes? resp "\r\n0\r\n\r\n")))     ; nor writes its terminator
       (is (= 4 (count (re-seq #"HTTP/1\.1 " resp)))))))
 
+(deftest connection-header-is-a-token-list
+  ;; H.10: "close, TE" must close, so the pipelined /b is never served; an
+  ;; HTTP/1.0 "Keep-Alive, foo" must keep, so its /d is.
+  (future (http/http-listen (+ PORT 6) (fn [req] {:status 200 :body (str "served " (:path req))})
+                            {:idle-ms 5000}))
+  (Thread/sleep 400)
+  (let [fd (client/connect "127.0.0.1" (+ PORT 6))]
+    (client/set-recv-timeout! fd 2000)
+    (client/send! fd (str "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close, TE\r\n\r\n"
+                          "GET /b HTTP/1.1\r\nHost: x\r\n\r\n"))
+    (let [resp (client/recv-all fd)]
+      (client/close fd)
+      (is (str/includes? resp "served /a"))
+      (is (not (str/includes? resp "served /b")))))
+  (let [fd (client/connect "127.0.0.1" (+ PORT 6))]
+    (client/set-recv-timeout! fd 2000)
+    (client/send! fd (str "GET /c HTTP/1.0\r\nConnection: Keep-Alive, foo\r\n\r\n"
+                          "GET /d HTTP/1.0\r\n\r\n"))
+    (let [resp (client/recv-all fd)]
+      (client/close fd)
+      (is (str/includes? resp "served /c"))
+      (is (str/includes? resp "served /d")))))
+
 ;; ALWAYS exit (the server future never returns) — 0 on success, 1 on failure.
 (let [{:keys [fail error]} (run-tests 'plumeria.keepalive-test)]
   (System/exit (if (pos? (+ fail error)) 1 0)))

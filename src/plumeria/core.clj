@@ -11,8 +11,7 @@
             [plumeria.conn :as conn]
             [plumeria.parse :as parse]
             [plumeria.response :as response]
-            [jolt.fibers :as fib]
-            [clojure.string :as str]))
+            [jolt.fibers :as fib]))
 
 (def ^:const MAX-HEAD 65536)
 (def ^:const MAX-BODY (* 10 1024 1024))
@@ -64,13 +63,15 @@
           (and @ok? (socket/write! client response/chunk-end)))))))
 
 (defn- keep-alive?
-  "Whether the connection may persist: HTTP/1.1 defaults keep unless Connection:
-  close; HTTP/1.0 requires Connection: keep-alive. Capped by :max-requests."
-  [parsed opts served]
+  "Whether the connection may persist: HTTP/1.1 defaults keep unless Connection
+  has a close token; HTTP/1.0 requires a keep-alive token. Connection is read as
+  a token list (parse/connection-tokens), so \"close, TE\" closes. Capped by
+  :max-requests."
+  [parsed head-str opts served]
   (and (< served (:max-requests opts))
-       (let [c (str/lower-case (get (:headers parsed) "connection" ""))]
-         (cond (= c "close") false
-               (= c "keep-alive") true
+       (let [tokens (parse/connection-tokens head-str)]
+         (cond (tokens "close") false
+               (tokens "keep-alive") true
                :else (= (:version parsed) "HTTP/1.1")))))
 
 ;; ---- per-connection read window -------------------------------------------
@@ -135,7 +136,7 @@
                            :else
                            (let [req     (assoc parsed :body (String. body "UTF-8"))
                                  resp    (try (handler req) (catch Exception _ {:status 500 :body "error"}))
-                                 keep    (keep-alive? parsed opts (inc served))
+                                 keep    (keep-alive? parsed head-str opts (inc served))
                                  conn-v  (if keep "keep-alive" "close")
                                  head?   (= "HEAD" (:method parsed))
                                  sent-ok (if (:stream resp)
