@@ -38,6 +38,76 @@
 (deftest status-501-reason
   (is (str/includes? (response/render {:status 501 :body ""}) "HTTP/1.1 501 Not Implemented\r\n")))
 
+(deftest server-status-reasons-and-unknown-status
+  ;; 408 and 505 are statuses the server itself sends; they rendered as "OK"
+  (is (str/includes? (response/render {:status 408 :body ""}) "HTTP/1.1 408 Request Timeout\r\n"))
+  (is (str/includes? (response/render {:status 505 :body ""}) "HTTP/1.1 505 HTTP Version Not Supported\r\n"))
+  (is (str/includes? (response/render {:status 503 :body ""}) "HTTP/1.1 503 Service Unavailable\r\n"))
+  (is (str/starts-with? (response/render {:status 299 :body ""}) "HTTP/1.1 299 \r\n"))
+  (is (str/starts-with? (response/render-head {:status 299} "close") "HTTP/1.1 299 \r\n")))
+
+(deftest bodyless-statuses-and-head
+  ;; H.9: 1xx, 204 and 304 never carry a body or framing headers
+  (doseq [s [204 304 101]]
+    (let [out (response/render {:status s :body "stray"
+                                :headers {"Content-Length" "5" "Transfer-Encoding" "chunked"}}
+                               "keep-alive")]
+      (is (str/ends-with? out "connection: keep-alive\r\n\r\n"))
+      (is (not (str/includes? out "stray")))
+      (is (not (str/includes? out "content-length")))
+      (is (not (str/includes? out "transfer-encoding")))))
+  ;; a HEAD response keeps GET's headers, Content-Length included, but no body
+  (let [out (response/render {:status 200 :body "hello"} "keep-alive" true)]
+    (is (str/includes? out "content-length: 5\r\n"))
+    (is (str/ends-with? out "\r\n\r\n")))
+  ;; a HEAD handler may skip building the body and give its length itself
+  (let [out (response/render {:status 200 :headers {"Content-Length" "1234"}} "close" true)]
+    (is (str/includes? out "content-length: 1234\r\n"))
+    (is (= 1 (count (re-seq #"content-length" out)))))
+  ;; ...but outside HEAD, or with a body, the framework's count still wins
+  (is (str/includes? (response/render {:status 200 :body "ab" :headers {"Content-Length" "1234"}} "close" true)
+                     "content-length: 2\r\n"))
+  (is (str/includes? (response/render {:status 200 :headers {"Content-Length" "1234"}} "close")
+                     "content-length: 0\r\n"))
+  (let [out (response/render-head {:status 304} "close")]
+    (is (not (str/includes? out "transfer-encoding")))
+    (is (str/ends-with? out "connection: close\r\n\r\n")))
+  (is (response/bodyless-status? 204))
+  (is (response/bodyless-status? 304))
+  (is (response/bodyless-status? 100))
+  (is (not (response/bodyless-status? 200)))
+  (is (not (response/bodyless-status? 404))))
+
+(deftest unsafe-response-headers-are-dropped
+  ;; H.11: a CR, LF or NUL in a header value, or a name that isn't a token,
+  ;; would let a handler (or the data it echoes) split the response
+  (doseq [out [(response/render {:body "x" :headers {"X-Evil" "a\r\nSet-Cookie: pwned=1"
+                                                     "Bad Name" "v"
+                                                     "X-Nul" (str "a" (char 0) "b")
+                                                     "X-Lf" "a\nb"
+                                                     "" "empty"
+                                                     "X-Ok" "fine"}})
+               (response/render-head {:status 200 :headers {"X-Evil" "a\r\nSet-Cookie: pwned=1"
+                                                            "X-Ok" "fine"}}
+                                     "close")]]
+    (is (not (str/includes? out "pwned")))
+    (is (not (str/includes? out "x-evil")))
+    (is (not (str/includes? out "bad name")))
+    (is (not (str/includes? out "x-nul")))
+    (is (not (str/includes? out "x-lf")))
+    (is (not (str/includes? out "empty")))
+    (is (str/includes? out "x-ok: fine\r\n")))
+  ;; a non-string value is rendered with str, and checked after that
+  (is (str/includes? (response/render {:body "" :headers {"X-Count" 3}}) "x-count: 3\r\n"))
+  ;; a keyword name is used by its name
+  (is (str/includes? (response/render {:body "" :headers {:x-kw "v"}}) "x-kw: v\r\n"))
+  ;; other control characters are refused too (RFC 9110 §5.5); HTAB is allowed
+  (let [out (response/render {:body "" :headers {"X-Bell" (str "a" (char 7)) "X-Del" (str "a" (char 127))
+                                                  "X-Tab" "a\tb"}})]
+    (is (not (str/includes? out "x-bell")))
+    (is (not (str/includes? out "x-del")))
+    (is (str/includes? out "x-tab: a\tb\r\n"))))
+
 (deftest render-connection-arity
   (is (str/includes? (response/render {:body "x"} "keep-alive") "connection: keep-alive\r\n"))
   (is (str/includes? (response/render {:body "x"} "close") "connection: close\r\n"))

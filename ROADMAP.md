@@ -19,7 +19,7 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   limits (400/413/431), a JSON ns (encode + decode), a routes-as-data
   router with path params, and streaming responses via chunked transfer-encoding
   with an `sse` Server-Sent Events helper.
-- **Tooling** — `clojure.test` suite (10 namespaces via `bb test`), a `curl`
+- **Tooling** — `clojure.test` suite (11 namespaces via `bb test`), a `curl`
   smoke gate, a leak spot-check, and the `bb` task runner.
 
 ## Near-term hardening (small, bounded — from the last review)
@@ -98,21 +98,51 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   window (wait for a first byte) still closes silently. A stalled body, which
   used to be closed silently, now gets `408`. Wire tests in `framing_test`
   include a client dripping one byte every 150 ms.
-- [ ] **`H.9` · No body on `HEAD`, `204` and `304` responses.** `render` always
-  writes the body, so a `HEAD` response with a body desyncs a keep-alive
-  connection. Igropyr's `http.sc` (`840-862`, `995-1040`, `811-819`) is a
-  reference. Found in the 2026-10-08 Igropyr review.
-- [ ] **`H.10` · Read `Connection` as a token list.** `keep-alive?` compares the
-  whole value, so `Connection: close, TE` reads as keep-alive. Igropyr's
-  `connection-has-token?` (`http.sc:701`).
-- [ ] **`H.11` · Refuse CR/LF in response header names and values**
-  (response-splitting). Igropyr drops such a header (`header-safe?`,
-  `http.sc:783-799`).
-- [ ] **`H.12` · Write timeout.** A write to a peer that stopped reading parks
-  its fiber indefinitely. Igropyr aborts a write after 30 s.
-- [ ] **`H.13` · Connection cap and graceful shutdown.** Nothing limits how many
-  connections are open at once, and the stop fn closes only the listening
-  socket; in-flight and idle keep-alive connections aren't drained.
+- [x] **`H.9` · No body on `HEAD`, `204` and `304` responses.** (done
+  2026-10-08) `render` used to write the body every time, so a `HEAD` response
+  with a body desynced a keep-alive connection. A `HEAD` answer now keeps GET's
+  headers, `Content-Length` included, with no body, and a streaming handler's
+  stream fn never runs for one. A HEAD handler that leaves `:body` empty can
+  set `Content-Length` itself and it is kept. The 413 and body-408 rejects
+  respect HEAD too. A 1xx, `204` or `304` gets no body and no
+  `Content-Length` or `Transfer-Encoding`, whatever the handler set
+  (`response/bodyless-status?`). Igropyr's `http.sc` was the reference.
+- [x] **`H.10` · Read `Connection` as a token list.** (done 2026-10-08)
+  `keep-alive?` compared the whole value, so `Connection: close, TE` read as
+  keep-alive. `parse/connection-tokens` splits every Connection line on commas
+  and combines repeated lines, so a `close` token anywhere closes and an
+  HTTP/1.0 `Keep-Alive, foo` keeps. Igropyr's `connection-has-token?` was the
+  reference.
+- [x] **`H.11` · Refuse CR/LF in response header names and values**
+  (response splitting). (done 2026-10-08) `render` and `render-head` drop a
+  handler header whose name isn't a token or whose value holds a control
+  character other than HTAB (CR, LF and NUL included), the way Igropyr's
+  `header-safe?` does. The drop is silent: there is no logging layer yet.
+  Values go through `str` first, and a keyword name is used by its `name`.
+- [x] **`H.12` · Write timeout.** (done 2026-10-08) A write to a peer that
+  stopped reading parked its fiber forever, because `jolt.socket` writes have
+  no timeout. Writes now go out in 64 KB slices, each with a deadline of
+  `:write-ms` (30 s, as in Igropyr), and one reaper fiber per server closes a
+  socket whose slice runs past it, which wakes the parked write. It bounds a
+  write that makes no progress, not a long download: `jolt.socket` copies
+  each array into native memory byte by byte (about 4 MB/s, measured
+  2026-10-08), so a whole-response deadline would cut off a healthy client
+  fetching a large body. `lifecycle_test` covers a stalled reader and a slow
+  reader that keeps reading.
+- [x] **`H.13` · Connection cap and graceful shutdown.** (done 2026-10-08)
+  Past `:max-connections` (default 1024) open at once, a new connection gets
+  `503` and is closed; a client that already sent its request may see a reset
+  instead, since the request is never read. The stop fn now drains: it closes
+  the listening socket and every idle keep-alive connection, lets in-flight
+  requests finish with `Connection: close` for up to `:drain-ms` (default
+  10 s, or `(stop! ms)`), closes whatever is left, and answers whether
+  everything finished in time. An idle connection that receives its first byte
+  just as it's closed loses that request, which HTTP clients retry for
+  idempotent methods; so does one whose bytes are still in the kernel buffer,
+  unread. A connection accepted while the drain runs is closed at once rather
+  than served. Known gap: `socket/accept!` answers nil on any failure,
+  so an `EMFILE` (out of descriptors) ends the accept loop instead of being
+  retried.
 
 ## HTTP feature completeness (deferred by the arc's scope)
 
@@ -128,9 +158,9 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   the handler or a failed write) closes the connection without a terminator
   and without keep-alive; there's no way to retroactively change an
   already-sent status line. `response/sse` is a thin helper on top for
-  Server-Sent Events. Known gap: no write-timeout — a peer that stops reading
-  can park a streaming fiber inside `tcp/write!` indefinitely (same class of
-  gap as `F.3`'s idle-timer caveat). Known gap #2: `Transfer-Encoding: chunked`
+  Server-Sent Events. A peer that stops reading used to park a streaming
+  fiber indefinitely; since `H.12` each chunk write has a deadline. Known gap:
+  `Transfer-Encoding: chunked`
   is sent unconditionally regardless of the request's HTTP version — this is
   invalid for an HTTP/1.0 client (RFC 7230 §3.3.1); the streaming path doesn't
   yet check request version before choosing chunked encoding (see `F.2b`

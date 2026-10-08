@@ -10,9 +10,11 @@
   :stream mechanism. Both render and render-head take the framework-chosen
   Connection value (\"close\" or \"keep-alive\", passed in by the caller —
   plumeria.core decides keep-alive vs close per HTTP/1.1 rules); header
-  names are lower-cased (valid — HTTP header names are case-insensitive), and
-  framework framing headers (content-length/transfer-encoding, connection)
-  always WIN over user-supplied headers. A non-string body is coerced via str.
+  names are lower-cased (valid — HTTP header names are case-insensitive), a
+  header whose name isn't a token or whose value holds CR, LF or NUL is dropped
+  (no response splitting), and framework framing headers
+  (content-length/transfer-encoding, connection) always WIN over user-supplied
+  headers. A non-string body is coerced via str.
   The json helper encodes a value via plumeria.json and sets
   Content-Type: application/json; the sse helper wraps :stream to frame
   Server-Sent Events (Content-Type: text/event-stream)."
@@ -20,41 +22,92 @@
             [plumeria.json :as json]))
 
 (def ^:private reasons
-  {200 "OK" 400 "Bad Request" 404 "Not Found"
-   413 "Payload Too Large" 431 "Request Header Fields Too Large"
-   500 "Internal Server Error" 501 "Not Implemented"})
+  {100 "Continue" 101 "Switching Protocols"
+   200 "OK" 201 "Created" 202 "Accepted" 204 "No Content"
+   301 "Moved Permanently" 302 "Found" 303 "See Other" 304 "Not Modified"
+   307 "Temporary Redirect" 308 "Permanent Redirect"
+   400 "Bad Request" 401 "Unauthorized" 403 "Forbidden" 404 "Not Found"
+   405 "Method Not Allowed" 408 "Request Timeout" 409 "Conflict"
+   413 "Payload Too Large" 415 "Unsupported Media Type" 429 "Too Many Requests"
+   431 "Request Header Fields Too Large"
+   500 "Internal Server Error" 501 "Not Implemented" 502 "Bad Gateway"
+   503 "Service Unavailable" 504 "Gateway Timeout" 505 "HTTP Version Not Supported"})
+
+(defn- status-line
+  "The status line for `status`. A status with no known reason phrase gets an
+  empty one (RFC 9112 §4 allows it) rather than a misleading \"OK\"."
+  [status]
+  (str "HTTP/1.1 " status " " (get reasons status "") "\r\n"))
+
+(def ^:private field-name-re #"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+(defn- safe-header?
+  "Whether a response header can go on the wire as given: the name a token
+  (RFC 9110 §5.1) and the value free of control characters other than HTAB
+  (§5.5). CR and LF could split the response (H.11), so render drops such a
+  header, as Igropyr's header-safe? does."
+  [[k v]]
+  (and (re-matches field-name-re k)
+       (not (some (fn [ch] (let [c (int ch)] (or (and (< c 32) (not= c 9)) (= c 127)))) v))))
+
+(defn- user-headers
+  "The handler's :headers as {lower-cased-name string-value}, minus any header
+  safe-header? refuses. A keyword name is used by its name, and values go
+  through str first, so a number is fine."
+  [headers]
+  (into {} (comp (map (fn [[k v]] [(str/lower-case (if (keyword? k) (name k) (str k))) (str v)]))
+                 (filter safe-header?))
+        (or headers {})))
+
+(defn bodyless-status?
+  "True for a status whose response never has a body (RFC 9110 §15): any 1xx,
+  204 and 304. Such a response carries no Content-Length or Transfer-Encoding
+  either, and anything a handler put in :body is dropped."
+  [status]
+  (or (<= 100 status 199) (= 204 status) (= 304 status)))
 
 (defn render-head
   "Status line + header block ending in the blank line, no body, for a
   streaming response `resp` (a map with :status and optional :headers). Same
   framework-framing-wins behavior as render, but emits Transfer-Encoding:
-  chunked in place of Content-Length — a stream's total length isn't known
-  ahead of time."
+  chunked in place of Content-Length, since a stream's total length isn't known
+  ahead of time. A bodyless status gets neither."
   [resp connection]
   (let [{:keys [status headers]} resp
         status (or status 200)
-        base   {"transfer-encoding" "chunked" "connection" connection}
-        user-hs (into {} (map (fn [[k v]] [(str/lower-case k) v]) (or headers {})))
-        hs     (merge (dissoc user-hs "content-length") base)]
-    (str "HTTP/1.1 " status " " (get reasons status "OK") "\r\n"
+        base   (if (bodyless-status? status)
+                 {"connection" connection}
+                 {"transfer-encoding" "chunked" "connection" connection})
+        hs     (merge (dissoc (user-headers headers) "content-length" "transfer-encoding") base)]
+    (str (status-line status)
          (apply str (map (fn [[k v]] (str k ": " v "\r\n")) hs))
          "\r\n")))
 
 (defn render
   "Render `resp` (a map or bare string body) to an HTTP/1.1 response string.
   `connection` is the framework-controlled Connection header value (\"close\" |
-  \"keep-alive\"); it always wins over a user header."
+  \"keep-alive\"); it always wins over a user header. `head?` (default false)
+  renders the answer to a HEAD request: the same headers, Content-Length
+  included, and no body. A HEAD handler that skips building the body can give
+  the length itself: with an empty :body, its own Content-Length is kept. A
+  bodyless status (see bodyless-status?) gets no body and no Content-Length."
   ([resp] (render resp "close"))
-  ([resp connection]
+  ([resp connection] (render resp connection false))
+  ([resp connection head?]
    (let [{:keys [status headers body]} (if (string? resp) {:status 200 :body resp} resp)
-         status (or status 200)
-         body   (str body)
-         base   {"content-length" (str (alength (.getBytes body "UTF-8"))) "connection" connection}
-         user-hs (into {} (map (fn [[k v]] [(str/lower-case k) v]) (or headers {})))
-         hs     (merge (dissoc user-hs "transfer-encoding") base)]
-     (str "HTTP/1.1 " status " " (get reasons status "OK") "\r\n"
+         status   (or status 200)
+         body     (str body)
+         no-body? (bodyless-status? status)
+         user-hs  (user-headers headers)
+         user-cl  (when (and head? (= "" body)) (get user-hs "content-length"))
+         base     (cond
+                    no-body? {"connection" connection}
+                    user-cl  {"content-length" user-cl "connection" connection}
+                    :else    {"content-length" (str (alength (.getBytes body "UTF-8"))) "connection" connection})
+         hs       (merge (dissoc user-hs "content-length" "transfer-encoding") base)]
+     (str (status-line status)
           (apply str (map (fn [[k v]] (str k ": " v "\r\n")) hs))
-          "\r\n" body))))
+          "\r\n" (when-not (or head? no-body?) body)))))
 
 (defn json
   "A JSON response encoding `data` (default status 200): sets

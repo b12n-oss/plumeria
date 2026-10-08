@@ -9,6 +9,8 @@
             [clojure.string :as str]))
 
 (def ^:const PORT 18097)
+(def ^:const HEAD-PORT 18140)                          ; clear of every other test's ports
+(def ^:const TOKENS-PORT 18141)
 
 (deftest two-requests-one-connection
   (future (http/http-listen PORT (fn [req] {:status 200 :body (str "path=" (:path req))})
@@ -42,6 +44,58 @@
       (client/close fd)
       (is (str/includes? resp "500"))                  ; got the 500 fallback
       (is (not (str/includes? resp "served /b"))))))   ; /b NOT served -> connection closed
+
+(deftest head-and-bodyless-responses-keep-framing
+  ;; H.9: a HEAD response, a 204 whose handler set a body, a HEAD of a
+  ;; streaming response, then a GET, all pipelined on one connection. A body on
+  ;; any of the first three would be read as the start of the next response.
+  (future (http/http-listen HEAD-PORT
+                            (fn [req]
+                              (case (:path req)
+                                "/empty" {:status 204 :body "stray"}
+                                "/s"     {:status 200 :stream (fn [write!] (write! "streamed"))}
+                                {:status 200 :body (str "body of " (:path req))}))
+                            {:idle-ms 5000}))
+  (Thread/sleep 400)
+  (let [fd (client/connect "127.0.0.1" HEAD-PORT)]
+    (client/set-recv-timeout! fd 2000)
+    (client/send! fd (str "HEAD /h HTTP/1.1\r\nHost: x\r\n\r\n"
+                          "GET /empty HTTP/1.1\r\nHost: x\r\n\r\n"
+                          "HEAD /s HTTP/1.1\r\nHost: x\r\n\r\n"
+                          "GET /g HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+    (let [resp (client/recv-all fd)]
+      (client/close fd)
+      (is (not (str/includes? resp "body of /h")))
+      (is (str/includes? resp "content-length: 10\r\n"))  ; HEAD keeps GET's length
+      (is (not (str/includes? resp "stray")))
+      (is (str/includes? resp "HTTP/1.1 204 No Content\r\n"))
+      (is (str/ends-with? resp "\r\n\r\nbody of /g"))
+      (is (not (str/includes? resp "streamed")))            ; HEAD never runs the stream
+      (is (not (str/includes? resp "\r\n0\r\n\r\n")))     ; nor writes its terminator
+      (is (= 4 (count (re-seq #"HTTP/1\.1 " resp)))))))
+
+(deftest connection-header-is-a-token-list
+  ;; H.10: "close, TE" must close, so the pipelined /b is never served; an
+  ;; HTTP/1.0 "Keep-Alive, foo" must keep, so its /d is.
+  (future (http/http-listen TOKENS-PORT (fn [req] {:status 200 :body (str "served " (:path req))})
+                            {:idle-ms 5000}))
+  (Thread/sleep 400)
+  (let [fd (client/connect "127.0.0.1" TOKENS-PORT)]
+    (client/set-recv-timeout! fd 2000)
+    (client/send! fd (str "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close, TE\r\n\r\n"
+                          "GET /b HTTP/1.1\r\nHost: x\r\n\r\n"))
+    (let [resp (client/recv-all fd)]
+      (client/close fd)
+      (is (str/includes? resp "served /a"))
+      (is (not (str/includes? resp "served /b")))))
+  (let [fd (client/connect "127.0.0.1" TOKENS-PORT)]
+    (client/set-recv-timeout! fd 2000)
+    (client/send! fd (str "GET /c HTTP/1.0\r\nConnection: Keep-Alive, foo\r\n\r\n"
+                          "GET /d HTTP/1.0\r\n\r\n"))
+    (let [resp (client/recv-all fd)]
+      (client/close fd)
+      (is (str/includes? resp "served /c"))
+      (is (str/includes? resp "served /d")))))
 
 ;; ALWAYS exit (the server future never returns) — 0 on success, 1 on failure.
 (let [{:keys [fail error]} (run-tests 'plumeria.keepalive-test)]

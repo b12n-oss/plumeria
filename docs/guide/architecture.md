@@ -31,7 +31,10 @@ handler, including one built by `router`.
 ## Concurrency model
 
 `http-listen` binds a `ServerSocket`, runs the accept loop on a fiber, and
-spawns one more fiber (`jolt.fibers/spawn`) for every accepted connection.
+spawns one more fiber (`jolt.fibers/spawn`) for every accepted connection. It
+keeps a registry of open connections, which the connection cap
+(`:max-connections`, `503` past it), the write-deadline reaper and the stop
+fn's drain all read.
 
 Jolt runs fibers on a pool of **carrier** OS threads, one per CPU core by
 default (`jolt.fibers/carrier-count`). A fiber stays on the carrier it started
@@ -98,6 +101,26 @@ These are deadlines rather than per-read timeouts on purpose. With a plain
 restart the clock each time and hold the connection forever. Igropyr uses the
 same two-clock split (a gap timeout before the request, a deadline from its
 first byte).
+
+### Write deadline
+
+`jolt.socket` writes have no timeout, so a client that stops reading would
+park a write forever once the kernel buffers fill. Every write goes out in
+64 KB slices, and each slice stamps a deadline of `:write-ms` in the
+connection's registry entry. One reaper fiber per server closes any socket
+whose slice has run past it, and closing a socket wakes the write parked on
+it, which then answers `false`. The deadline is per slice rather than per
+response because `jolt.socket` copies each array into native memory one byte
+at a time, roughly 4 MB/s, so a deadline on the whole response would cut off
+a healthy client fetching a large body.
+
+### Stopping
+
+The stop fn closes the listening socket, then sets the server's `stopping`
+flag, so every in-flight request is answered with `Connection: close`. It
+closes each connection that is idle, meaning its window is armed and no byte
+of a request has arrived, and keeps checking every 10 ms until the registry is
+empty or `:drain-ms` runs out. At that point it closes whatever is left.
 
 ## What went away with libuv
 

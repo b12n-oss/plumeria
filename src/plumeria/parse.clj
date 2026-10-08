@@ -74,6 +74,22 @@
                                    (when (vector? r) r)))
                                (rest lines)))})))
 
+(defn connection-tokens
+  "The options of every Connection header line in the request head STRING, as a
+  set of lower-cased tokens. Connection is a comma-separated list (RFC 9110
+  §7.6.1) and repeated lines combine (§5.3), so \"close, TE\" holds \"close\".
+  Empty list elements are skipped."
+  [head]
+  (into #{}
+        (comp (keep (fn [l]
+                      (let [r (parse-header-line l)]
+                        (when (and (vector? r) (= "connection" (first r))) (second r)))))
+              (mapcat (fn [v] (str/split v #",")))
+              (map str/trim)
+              (remove str/blank?)
+              (map str/lower-case))
+        (rest (str/split head #"\r\n"))))
+
 (defn- bare-eol?
   "True if head string `s` contains a bare CR (a CR not immediately followed by
   LF) or a bare LF (an LF not part of a CRLF pair) — a line-terminator smuggling

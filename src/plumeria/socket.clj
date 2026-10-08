@@ -37,14 +37,16 @@
        (catch Exception _ :eof)))))
 
 (defn write!
-  "Write all of `bytes`; true on success, false on any failure."
-  [^Socket s ^bytes bytes]
-  (try
-    (let [out (.getOutputStream s)]
-      (.write out bytes)
-      (.flush out)
-      true)
-    (catch Exception _ false)))
+  "Write all of `bytes`, or the `len` bytes from `off`; true on success, false
+  on any failure."
+  ([^Socket s ^bytes bytes] (write! s bytes 0 (alength bytes)))
+  ([^Socket s ^bytes bytes off len]
+   (try
+     (let [out (.getOutputStream s)]
+       (.write out bytes (int off) (int len))
+       (.flush out)
+       true)
+     (catch Exception _ false))))
 
 (defn close! [s]
   (try (.close s) (catch Exception _ nil))
