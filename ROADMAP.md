@@ -98,10 +98,13 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   window (wait for a first byte) still closes silently. A stalled body, which
   used to be closed silently, now gets `408`. Wire tests in `framing_test`
   include a client dripping one byte every 150 ms.
-- [ ] **`H.9` · No body on `HEAD`, `204` and `304` responses.** `render` always
-  writes the body, so a `HEAD` response with a body desyncs a keep-alive
-  connection. Igropyr's `http.sc` (`840-862`, `995-1040`, `811-819`) is a
-  reference. Found in the 2026-10-08 Igropyr review.
+- [x] **`H.9` · No body on `HEAD`, `204` and `304` responses.** (done
+  2026-10-08) `render` used to write the body every time, so a `HEAD` response
+  with a body desynced a keep-alive connection. A `HEAD` answer now keeps GET's
+  headers, `Content-Length` included, with no body, and a streaming handler's
+  stream fn never runs for one. A 1xx, `204` or `304` gets no body and no
+  `Content-Length` or `Transfer-Encoding`, whatever the handler set
+  (`response/bodyless-status?`). Igropyr's `http.sc` was the reference.
 - [ ] **`H.10` · Read `Connection` as a token list.** `keep-alive?` compares the
   whole value, so `Connection: close, TE` reads as keep-alive. Igropyr's
   `connection-has-token?` (`http.sc:701`).

@@ -24,25 +24,33 @@
   "Render `resp` with the given Connection value and write it. Returns true only
   if it rendered normally AND the write succeeded; false if render threw (a
   500/close fallback was sent) OR socket/write! reported a synchronous failure — in
-  either case the caller must NOT keep the connection alive."
-  [client resp connection]
-  (let [ok?  (atom true)
-        wire (try (response/render resp connection)
-                  (catch Exception _
-                    (reset! ok? false)
-                    (response/render {:status 500 :body "error"} "close")))]
-    (and (socket/write! client (.getBytes wire "UTF-8")) @ok?)))
+  either case the caller must NOT keep the connection alive. `head?` renders
+  the answer to a HEAD request (headers only)."
+  ([client resp connection] (write-resp! client resp connection false))
+  ([client resp connection head?]
+   (let [ok?  (atom true)
+         wire (try (response/render resp connection head?)
+                   (catch Exception _
+                     (reset! ok? false)
+                     (response/render {:status 500 :body "error"} "close")))]
+     (and (socket/write! client (.getBytes wire "UTF-8")) @ok?))))
 
 (defn- write-stream!
   "Write a streaming response: the header block, then (:stream resp) driven
   via a write! closure that chunk-encodes each call, then the terminator.
   Returns true only if every step succeeded — same true/false contract as
-  write-resp!, consumed identically by the keep-alive gate in serve-connection."
-  [client resp connection]
+  write-resp!, consumed identically by the keep-alive gate in serve-connection.
+  A HEAD request or a bodyless status writes the header block alone and never
+  runs the stream fn."
+  [client resp connection head?]
   (let [head (try (response/render-head resp connection)
                   (catch Exception _ ::render-failed))]
-    (if (= head ::render-failed)
+    (cond
+      (= head ::render-failed)
       (do (write-resp! client {:status 500 :body "error"} "close") false)
+      (or head? (response/bodyless-status? (or (:status resp) 200)))
+      (socket/write! client (.getBytes head "UTF-8"))
+      :else
       (if-not (socket/write! client (.getBytes head "UTF-8"))
         false
         (let [ok?    (atom true)
@@ -129,9 +137,10 @@
                                  resp    (try (handler req) (catch Exception _ {:status 500 :body "error"}))
                                  keep    (keep-alive? parsed opts (inc served))
                                  conn-v  (if keep "keep-alive" "close")
+                                 head?   (= "HEAD" (:method parsed))
                                  sent-ok (if (:stream resp)
-                                           (write-stream! client resp conn-v)
-                                           (write-resp! client resp conn-v))]
+                                           (write-stream! client resp conn-v head?)
+                                           (write-resp! client resp conn-v head?))]
                              (when (and keep sent-ok) (recur (inc served)))))))))))))
          (finally
            ;; close on EVERY exit path, including an unanticipated throw from the

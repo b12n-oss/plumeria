@@ -46,6 +46,29 @@
   (is (str/starts-with? (response/render {:status 299 :body ""}) "HTTP/1.1 299 \r\n"))
   (is (str/starts-with? (response/render-head {:status 299} "close") "HTTP/1.1 299 \r\n")))
 
+(deftest bodyless-statuses-and-head
+  ;; H.9: 1xx, 204 and 304 never carry a body or framing headers
+  (doseq [s [204 304 101]]
+    (let [out (response/render {:status s :body "stray"
+                                :headers {"Content-Length" "5" "Transfer-Encoding" "chunked"}}
+                               "keep-alive")]
+      (is (str/ends-with? out "connection: keep-alive\r\n\r\n"))
+      (is (not (str/includes? out "stray")))
+      (is (not (str/includes? out "content-length")))
+      (is (not (str/includes? out "transfer-encoding")))))
+  ;; a HEAD response keeps GET's headers, Content-Length included, but no body
+  (let [out (response/render {:status 200 :body "hello"} "keep-alive" true)]
+    (is (str/includes? out "content-length: 5\r\n"))
+    (is (str/ends-with? out "\r\n\r\n")))
+  (let [out (response/render-head {:status 304} "close")]
+    (is (not (str/includes? out "transfer-encoding")))
+    (is (str/ends-with? out "connection: close\r\n\r\n")))
+  (is (response/bodyless-status? 204))
+  (is (response/bodyless-status? 304))
+  (is (response/bodyless-status? 100))
+  (is (not (response/bodyless-status? 200)))
+  (is (not (response/bodyless-status? 404))))
+
 (deftest render-connection-arity
   (is (str/includes? (response/render {:body "x"} "keep-alive") "connection: keep-alive\r\n"))
   (is (str/includes? (response/render {:body "x"} "close") "connection: close\r\n"))

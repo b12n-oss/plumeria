@@ -37,18 +37,27 @@
   [status]
   (str "HTTP/1.1 " status " " (get reasons status "") "\r\n"))
 
+(defn bodyless-status?
+  "True for a status whose response never has a body (RFC 9110 §15): any 1xx,
+  204 and 304. Such a response carries no Content-Length or Transfer-Encoding
+  either, and anything a handler put in :body is dropped."
+  [status]
+  (or (<= 100 status 199) (= 204 status) (= 304 status)))
+
 (defn render-head
   "Status line + header block ending in the blank line, no body, for a
   streaming response `resp` (a map with :status and optional :headers). Same
   framework-framing-wins behavior as render, but emits Transfer-Encoding:
-  chunked in place of Content-Length — a stream's total length isn't known
-  ahead of time."
+  chunked in place of Content-Length, since a stream's total length isn't known
+  ahead of time. A bodyless status gets neither."
   [resp connection]
   (let [{:keys [status headers]} resp
         status (or status 200)
-        base   {"transfer-encoding" "chunked" "connection" connection}
+        base   (if (bodyless-status? status)
+                 {"connection" connection}
+                 {"transfer-encoding" "chunked" "connection" connection})
         user-hs (into {} (map (fn [[k v]] [(str/lower-case k) v]) (or headers {})))
-        hs     (merge (dissoc user-hs "content-length") base)]
+        hs     (merge (dissoc user-hs "content-length" "transfer-encoding") base)]
     (str (status-line status)
          (apply str (map (fn [[k v]] (str k ": " v "\r\n")) hs))
          "\r\n")))
@@ -56,18 +65,25 @@
 (defn render
   "Render `resp` (a map or bare string body) to an HTTP/1.1 response string.
   `connection` is the framework-controlled Connection header value (\"close\" |
-  \"keep-alive\"); it always wins over a user header."
+  \"keep-alive\"); it always wins over a user header. `head?` (default false)
+  renders the answer to a HEAD request: the same headers, Content-Length
+  included, and no body. A bodyless status (see bodyless-status?) gets no body
+  and no Content-Length."
   ([resp] (render resp "close"))
-  ([resp connection]
+  ([resp connection] (render resp connection false))
+  ([resp connection head?]
    (let [{:keys [status headers body]} (if (string? resp) {:status 200 :body resp} resp)
-         status (or status 200)
-         body   (str body)
-         base   {"content-length" (str (alength (.getBytes body "UTF-8"))) "connection" connection}
-         user-hs (into {} (map (fn [[k v]] [(str/lower-case k) v]) (or headers {})))
-         hs     (merge (dissoc user-hs "transfer-encoding") base)]
+         status   (or status 200)
+         body     (str body)
+         no-body? (bodyless-status? status)
+         base     (if no-body?
+                    {"connection" connection}
+                    {"content-length" (str (alength (.getBytes body "UTF-8"))) "connection" connection})
+         user-hs  (into {} (map (fn [[k v]] [(str/lower-case k) v]) (or headers {})))
+         hs       (merge (dissoc user-hs "content-length" "transfer-encoding") base)]
      (str (status-line status)
           (apply str (map (fn [[k v]] (str k ": " v "\r\n")) hs))
-          "\r\n" body))))
+          "\r\n" (when-not (or head? no-body?) body)))))
 
 (defn json
   "A JSON response encoding `data` (default status 200): sets
