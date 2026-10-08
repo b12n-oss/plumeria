@@ -1,0 +1,65 @@
+name: CI
+
+# ---------------------------------------------------------------------------
+# Runs on pull requests and pushes to main, plus manual dispatch.
+#
+# Two runners on purpose: jolt.io-poller parks fibers on kqueue on macOS and
+# on epoll on Linux, so the wire tests (keepalive, framing, stream, sse,
+# lifecycle) exercise a different poller on each.
+# ---------------------------------------------------------------------------
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      jolt-version:
+        description: "jolt version to install (blank = the pinned JOLT_VERSION below)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  # Pinned so a jolt release published overnight can't turn CI red on a tree
+  # nobody touched. plumeria needs >= 0.8.15 and is tested on 0.8.19. Bump it
+  # in its own commit. A workflow_dispatch run with the jolt-version input
+  # tries a candidate without moving the pin.
+  JOLT_VERSION: ${{ inputs.jolt-version || '0.8.19' }}
+
+jobs:
+  test:
+    name: doctor · test · smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: jlt-commons/setup-jolt@v1
+        with:
+          version: ${{ env.JOLT_VERSION }}
+
+      # bb runs the tasks in bb.edn, which shell out to jolt.
+      - uses: DeLaGuardo/setup-clojure@13.6.1
+        with:
+          bb: 1.12.196
+
+      - name: Doctor
+        run: bb doctor
+
+      # Each test ns prints "Ran N tests ..." and exits non-zero on failure;
+      # bb test runs all of them and exits 1 naming the failed ones.
+      - name: Test
+        run: bb test
+
+      # Starts the hello server on :18090 and curls it.
+      - name: Smoke
+        run: bb smoke
