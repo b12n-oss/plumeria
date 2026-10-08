@@ -69,6 +69,28 @@
   (is (not (response/bodyless-status? 200)))
   (is (not (response/bodyless-status? 404))))
 
+(deftest unsafe-response-headers-are-dropped
+  ;; H.11: a CR, LF or NUL in a header value, or a name that isn't a token,
+  ;; would let a handler (or the data it echoes) split the response
+  (doseq [out [(response/render {:body "x" :headers {"X-Evil" "a\r\nSet-Cookie: pwned=1"
+                                                     "Bad Name" "v"
+                                                     "X-Nul" (str "a" (char 0) "b")
+                                                     "X-Lf" "a\nb"
+                                                     "" "empty"
+                                                     "X-Ok" "fine"}})
+               (response/render-head {:status 200 :headers {"X-Evil" "a\r\nSet-Cookie: pwned=1"
+                                                            "X-Ok" "fine"}}
+                                     "close")]]
+    (is (not (str/includes? out "pwned")))
+    (is (not (str/includes? out "x-evil")))
+    (is (not (str/includes? out "bad name")))
+    (is (not (str/includes? out "x-nul")))
+    (is (not (str/includes? out "x-lf")))
+    (is (not (str/includes? out "empty")))
+    (is (str/includes? out "x-ok: fine\r\n")))
+  ;; a non-string value is rendered with str, and checked after that
+  (is (str/includes? (response/render {:body "" :headers {"X-Count" 3}}) "x-count: 3\r\n")))
+
 (deftest render-connection-arity
   (is (str/includes? (response/render {:body "x"} "keep-alive") "connection: keep-alive\r\n"))
   (is (str/includes? (response/render {:body "x"} "close") "connection: close\r\n"))

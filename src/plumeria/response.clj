@@ -10,9 +10,11 @@
   :stream mechanism. Both render and render-head take the framework-chosen
   Connection value (\"close\" or \"keep-alive\", passed in by the caller —
   plumeria.core decides keep-alive vs close per HTTP/1.1 rules); header
-  names are lower-cased (valid — HTTP header names are case-insensitive), and
-  framework framing headers (content-length/transfer-encoding, connection)
-  always WIN over user-supplied headers. A non-string body is coerced via str.
+  names are lower-cased (valid — HTTP header names are case-insensitive), a
+  header whose name isn't a token or whose value holds CR, LF or NUL is dropped
+  (no response splitting), and framework framing headers
+  (content-length/transfer-encoding, connection) always WIN over user-supplied
+  headers. A non-string body is coerced via str.
   The json helper encodes a value via plumeria.json and sets
   Content-Type: application/json; the sse helper wraps :stream to frame
   Server-Sent Events (Content-Type: text/event-stream)."
@@ -37,6 +39,24 @@
   [status]
   (str "HTTP/1.1 " status " " (get reasons status "") "\r\n"))
 
+(def ^:private field-name-re #"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+(defn- safe-header?
+  "Whether a response header can go on the wire as given: the name a token
+  (RFC 9110 §5.1) and the value free of CR, LF and NUL. Anything else could
+  split the response (H.11), so render drops it, as Igropyr's header-safe? does."
+  [[k v]]
+  (and (re-matches field-name-re k)
+       (not (some (fn [ch] (or (= ch \return) (= ch \newline) (= ch (char 0)))) v))))
+
+(defn- user-headers
+  "The handler's :headers as {lower-cased-name string-value}, minus any header
+  safe-header? refuses. Values go through str first, so a number is fine."
+  [headers]
+  (into {} (comp (map (fn [[k v]] [(str/lower-case (str k)) (str v)]))
+                 (filter safe-header?))
+        (or headers {})))
+
 (defn bodyless-status?
   "True for a status whose response never has a body (RFC 9110 §15): any 1xx,
   204 and 304. Such a response carries no Content-Length or Transfer-Encoding
@@ -56,8 +76,7 @@
         base   (if (bodyless-status? status)
                  {"connection" connection}
                  {"transfer-encoding" "chunked" "connection" connection})
-        user-hs (into {} (map (fn [[k v]] [(str/lower-case k) v]) (or headers {})))
-        hs     (merge (dissoc user-hs "content-length" "transfer-encoding") base)]
+        hs     (merge (dissoc (user-headers headers) "content-length" "transfer-encoding") base)]
     (str (status-line status)
          (apply str (map (fn [[k v]] (str k ": " v "\r\n")) hs))
          "\r\n")))
@@ -79,8 +98,7 @@
          base     (if no-body?
                     {"connection" connection}
                     {"content-length" (str (alength (.getBytes body "UTF-8"))) "connection" connection})
-         user-hs  (into {} (map (fn [[k v]] [(str/lower-case k) v]) (or headers {})))
-         hs       (merge (dissoc user-hs "content-length" "transfer-encoding") base)]
+         hs       (merge (dissoc (user-headers headers) "content-length" "transfer-encoding") base)]
      (str (status-line status)
           (apply str (map (fn [[k v]] (str k ": " v "\r\n")) hs))
           "\r\n" (when-not (or head? no-body?) body)))))

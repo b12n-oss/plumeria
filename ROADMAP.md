@@ -111,9 +111,10 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   and combines repeated lines, so a `close` token anywhere closes and an
   HTTP/1.0 `Keep-Alive, foo` keeps. Igropyr's `connection-has-token?` was the
   reference.
-- [ ] **`H.11` · Refuse CR/LF in response header names and values**
-  (response-splitting). Igropyr drops such a header (`header-safe?`,
-  `http.sc:783-799`).
+- [x] **`H.11` · Refuse CR/LF in response header names and values**
+  (response splitting). (done 2026-10-08) `render` and `render-head` drop a
+  handler header whose name isn't a token or whose value holds CR, LF or NUL,
+  the way Igropyr's `header-safe?` does. Values go through `str` first.
 - [ ] **`H.12` · Write timeout.** A write to a peer that stopped reading parks
   its fiber indefinitely. Igropyr aborts a write after 30 s.
 - [ ] **`H.13` · Connection cap and graceful shutdown.** Nothing limits how many
