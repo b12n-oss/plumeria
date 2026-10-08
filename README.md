@@ -24,7 +24,8 @@ Written in **Clojure on the Jolt runtime (Chez Scheme)**, not the JVM.
        :headers {"Content-Type" "text/plain"}
        :body (str "you asked for " (:path req) "\n")})))
 ;; $ curl http://127.0.0.1:18090/hi   ->   you asked for /hi
-;; (stop!) closes the listening socket; http-listen itself returns at once.
+;; http-listen returns at once. (stop!) stops accepting, lets in-flight requests
+;; finish, closes idle connections, and returns once they are all gone.
 ```
 
 ## Requirements
@@ -88,7 +89,7 @@ jolt -m routed-server      # routing + JSON demo; curl http://127.0.0.1:18090/js
 
 # test suite (absolute paths + JOLT_PWD, so a source-mode bin/jolt, which
 # cd's into its checkout, still finds this project)
-for t in socket parse response conn json router keepalive framing stream sse; do
+for t in socket parse response conn json router keepalive framing stream sse lifecycle; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
 ```
@@ -117,6 +118,20 @@ by `:idle-ms` (15 s by default), and running out closes the connection without a
 response. From the first byte, the rest of the head and the whole body must
 arrive within `:request-ms` (30 s by default), or the client gets `408`. So a
 client that drips one byte at a time can't hold a connection open.
+
+Responses are checked on the way out. A `HEAD` request gets the headers a GET
+would get and no body, and a `1xx`, `204` or `304` gets no body at all. A
+handler header whose value holds CR, LF or NUL, or whose name isn't a token, is
+dropped rather than written. `Connection` is read as a token list, so
+`close, TE` closes.
+
+A write to a client that stopped reading gives up after `:write-ms` (30 s by
+default) without progress and closes the connection. Past `:max-connections`
+(1024 by default) open at once, a new connection gets `503` and is closed. The
+stop fn drains: it closes the listening socket and every idle keep-alive
+connection, lets in-flight requests finish with `Connection: close` for up to
+`:drain-ms` (10 s by default, or pass a number to `stop!`), then closes the
+rest. It answers `true` when everything finished in time.
 
 ## More
 

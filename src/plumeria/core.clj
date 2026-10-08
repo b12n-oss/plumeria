@@ -18,21 +18,25 @@
 (def ^:const IDLE-MS 15000)
 (def ^:const REQUEST-MS 30000)
 (def ^:const MAX-REQUESTS 100)
+(def ^:const WRITE-MS 30000)
+(def ^:const MAX-CONNECTIONS 1024)
+(def ^:const DRAIN-MS 10000)
 
 (defn- write-resp!
-  "Render `resp` with the given Connection value and write it. Returns true only
+  "Render `resp` with the given Connection value and write it with `send!` (a
+  (fn [bytes]) answering true/false, see deadline-writer). Returns true only
   if it rendered normally AND the write succeeded; false if render threw (a
-  500/close fallback was sent) OR socket/write! reported a synchronous failure — in
-  either case the caller must NOT keep the connection alive. `head?` renders
-  the answer to a HEAD request (headers only)."
-  ([client resp connection] (write-resp! client resp connection false))
-  ([client resp connection head?]
+  500/close fallback was sent) OR the write failed — in either case the caller
+  must NOT keep the connection alive. `head?` renders the answer to a HEAD
+  request (headers only)."
+  ([send! resp connection] (write-resp! send! resp connection false))
+  ([send! resp connection head?]
    (let [ok?  (atom true)
          wire (try (response/render resp connection head?)
                    (catch Exception _
                      (reset! ok? false)
                      (response/render {:status 500 :body "error"} "close")))]
-     (and (socket/write! client (.getBytes wire "UTF-8")) @ok?))))
+     (and (send! (.getBytes wire "UTF-8")) @ok?))))
 
 (defn- write-stream!
   "Write a streaming response: the header block, then (:stream resp) driven
@@ -41,26 +45,26 @@
   write-resp!, consumed identically by the keep-alive gate in serve-connection.
   A HEAD request or a bodyless status writes the header block alone and never
   runs the stream fn."
-  [client resp connection head?]
+  [send! resp connection head?]
   (let [head (try (response/render-head resp connection)
                   (catch Exception _ ::render-failed))]
     (cond
       (= head ::render-failed)
-      (do (write-resp! client {:status 500 :body "error"} "close") false)
+      (do (write-resp! send! {:status 500 :body "error"} "close") false)
       (or head? (response/bodyless-status? (or (:status resp) 200)))
-      (socket/write! client (.getBytes head "UTF-8"))
+      (send! (.getBytes head "UTF-8"))
       :else
-      (if-not (socket/write! client (.getBytes head "UTF-8"))
+      (if-not (send! (.getBytes head "UTF-8"))
         false
         (let [ok?    (atom true)
               write! (fn [data]
                        (when-let [framed (response/chunk data)]
-                         (when-not (socket/write! client framed)
+                         (when-not (send! framed)
                            (reset! ok? false)
                            (throw (ex-info "stream write failed" {})))))]
           (try ((:stream resp) write!) (catch Exception _ (reset! ok? false)))
           ;; `and` short-circuits: chunk-end is never attempted once ok? is false.
-          (and @ok? (socket/write! client response/chunk-end)))))))
+          (and @ok? (send! response/chunk-end)))))))
 
 (defn- keep-alive?
   "Whether the connection may persist: HTTP/1.1 defaults keep unless Connection
@@ -88,15 +92,66 @@
 (defn- disarm-window! [window] (reset! window nil))
 (defn- request-started? [window] (boolean (:started-at @window)))
 
+;; ---- write deadline (H.12) ------------------------------------------------
+;; jolt.socket writes have no timeout, so a peer that stops reading would park
+;; a write forever once the kernel buffers fill. Writes go out in slices, each
+;; stamping a deadline in the connection's registry entry, and one reaper fiber
+;; per server closes a socket whose slice has run past it; closing wakes the
+;; parked write, which then answers false. So :write-ms bounds a write that
+;; makes no progress, not a long download: jolt.socket copies each array into
+;; native memory byte by byte (about 4 MB/s on an M1 Pro, 2026-10-08), so a
+;; whole-body deadline would cut off a healthy client fetching a large body.
+(def ^:private ^:const WRITE-SLICE 65536)
+
+(defn- deadline-writer
+  "A (fn [bytes]) that writes like socket/write! (true/false), WRITE-SLICE
+  bytes at a time, with the connection's :write-until stamped for the reaper
+  while each slice is written."
+  [client {:keys [write-until]} write-ms]
+  (fn [^bytes bytes]
+    (let [n (alength bytes)]
+      (loop [off 0]
+        (if (>= off n)
+          true
+          (let [len (min WRITE-SLICE (- n off))]
+            (reset! write-until (+ (System/currentTimeMillis) write-ms))
+            (if (try (socket/write! client bytes off len)
+                     (finally (reset! write-until nil)))
+              (recur (+ off len))
+              false)))))))
+
+(defn- reap-overdue-writes! [conns]
+  (let [now (System/currentTimeMillis)]
+    (doseq [{:keys [client write-until]} (vals @conns)]
+      (when-let [t @write-until]
+        (when (> now t) (socket/close! client))))))
+
+(defn- start-reaper!
+  "Check every connection's write deadline a few times per :write-ms (at most
+  every 250 ms), until the server has stopped and every connection is gone."
+  [{:keys [conns stopping]} write-ms]
+  (let [tick (max 10 (min 250 (quot write-ms 4)))]
+    (fib/spawn
+     (fn []
+       (loop []
+         (Thread/sleep tick)
+         (reap-overdue-writes! conns)
+         (when-not (and @stopping (empty? @conns)) (recur)))))))
+
 (def ^:private reject-text
   {400 "bad request" 408 "request timeout" 501 "not implemented"
    505 "http version not supported"})
 
 ;; ---- the connection loop --------------------------------------------------
-(defn- serve-connection [client handler opts]
+(defn- serve-connection
+  "Serve `entry`'s client on its own fiber. `entry` ({:client :window
+  :write-until}) is the connection's registry entry under `id` in the
+  server's :conns; the fiber removes it on the way out."
+  [id entry handler opts {:keys [conns stopping]}]
   (fib/spawn
    (fn []
-     (let [window (atom nil)
+     (let [{:keys [client window]} entry
+           send!  (deadline-writer client entry (:write-ms opts))
            rdr    (conn/from-client client window)]
        (try
          (loop [served 0]
@@ -106,19 +161,19 @@
                (= head :eof) nil                           ; peer closed
                (= head :timeout)                           ; a window ran out
                (when (request-started? window)             ; idle: close silently
-                 (write-resp! client {:status 408 :body (reject-text 408)} "close"))
+                 (write-resp! send! {:status 408 :body (reject-text 408)} "close"))
                (= head :bad-terminator)
-               (write-resp! client {:status 400 :body "bad request"} "close")
+               (write-resp! send! {:status 400 :body "bad request"} "close")
                (= head :too-large)
-               (write-resp! client {:status 431 :body "request header fields too large"} "close")
+               (write-resp! send! {:status 431 :body "request header fields too large"} "close")
                :else
                (let [head-str (String. head "UTF-8")
                      parsed   (parse/parse-head head-str)]
                  (if (nil? parsed)
-                   (write-resp! client {:status 400 :body "bad request"} "close")
+                   (write-resp! send! {:status 400 :body "bad request"} "close")
                    (let [framing (parse/frame-body head-str)]
                      (if-let [s (:reject framing)]
-                       (write-resp! client
+                       (write-resp! send!
                                     {:status s :body (reject-text s "bad request")}
                                     "close")
                        (let [clen (:length framing)
@@ -130,41 +185,101 @@
                          (cond
                            (= body :eof) nil
                            (= body :timeout)
-                           (write-resp! client {:status 408 :body (reject-text 408)} "close")
+                           (write-resp! send! {:status 408 :body (reject-text 408)} "close")
                            (= body :too-large)
-                           (write-resp! client {:status 413 :body "payload too large"} "close")
+                           (write-resp! send! {:status 413 :body "payload too large"} "close")
                            :else
                            (let [req     (assoc parsed :body (String. body "UTF-8"))
                                  resp    (try (handler req) (catch Exception _ {:status 500 :body "error"}))
-                                 keep    (keep-alive? parsed head-str opts (inc served))
+                                 keep    (and (not @stopping)            ; a draining server closes after this response
+                                              (keep-alive? parsed head-str opts (inc served)))
                                  conn-v  (if keep "keep-alive" "close")
                                  head?   (= "HEAD" (:method parsed))
                                  sent-ok (if (:stream resp)
-                                           (write-stream! client resp conn-v head?)
-                                           (write-resp! client resp conn-v head?))]
+                                           (write-stream! send! resp conn-v head?)
+                                           (write-resp! send! resp conn-v head?))]
                              (when (and keep sent-ok) (recur (inc served)))))))))))))
          (finally
            ;; close on EVERY exit path, including an unanticipated throw from the
            ;; handler loop, so no path leaks the connection's socket.
-           (socket/close! client)))))))
+           (socket/close! client)
+           (swap! conns dissoc id)))))))
+
+;; ---- connection cap and graceful stop (H.13) -------------------------------
+(defn- refuse!
+  "Answer 503 and close, on a fiber of its own so the accept loop never waits.
+  The request (if any) is never read, so a client that already sent one may
+  see a reset in place of the 503; either way it is refused."
+  [client]
+  (fib/spawn
+   (fn []
+     (socket/write! client (.getBytes (response/render {:status 503 :body "service unavailable"}
+                                                       "close")
+                                      "UTF-8"))
+     (socket/close! client))))
+
+(defn- idle?
+  "Whether a connection is waiting for its next request: the window is armed
+  (see arm-window!) and no byte of a request has arrived."
+  [{:keys [window]}]
+  (let [w @window] (boolean (and w (nil? (:started-at w))))))
+
+(defn- drain!
+  "Stop accepting, close idle connections, and give in-flight requests
+  `drain-ms` to finish (each closes after its response, since keep-alive is
+  off once :stopping is set). A connection that goes idle meanwhile is closed
+  on the next pass. Past the deadline, every remaining connection is closed.
+  Answers true when every connection finished in time, false otherwise."
+  [ss {:keys [conns stopping]} drain-ms]
+  (socket/close! ss)
+  (reset! stopping true)
+  (let [deadline (+ (System/currentTimeMillis) drain-ms)]
+    (loop []
+      (doseq [e (vals @conns)]
+        (when (idle? e) (socket/close! (:client e))))
+      (cond
+        (empty? @conns) true
+        (>= (System/currentTimeMillis) deadline)
+        (do (doseq [e (vals @conns)] (socket/close! (:client e)))
+            false)
+        :else (do (Thread/sleep 10) (recur))))))
 
 (defn http-listen
   "Listen on `port` and serve each connection with (handler req) on its own
   fiber, keep-alive by HTTP/1.1 rules. `opts` may set :max-head :max-body
   :idle-ms (wait for a request's first byte; expiry closes silently)
   :request-ms (from a request's first byte to its last; expiry answers 408)
-  :max-requests. Returns at once with a 0-arg stop fn: it closes the
-  listening socket, which ends the accept loop; connections already accepted
-  finish on their own fibers."
+  :max-requests, :write-ms (how long one write may wait on a peer that isn't
+  reading; expiry closes the connection), :max-connections (past it a new
+  connection gets 503 and is closed) and :drain-ms (the stop fn's default
+  grace period).
+
+  Returns at once with a stop fn. (stop!) or (stop! drain-ms) closes the
+  listening socket, closes idle keep-alive connections, lets in-flight
+  requests finish (each answered with Connection: close) for up to drain-ms,
+  then closes whatever is left. It blocks until then and answers true when
+  every connection finished in time."
   ([port handler] (http-listen port handler {}))
   ([port handler opts]
-   (let [opts (merge {:max-head MAX-HEAD :max-body MAX-BODY :idle-ms IDLE-MS
-                      :request-ms REQUEST-MS :max-requests MAX-REQUESTS} opts)
-         ss   (socket/listen! "0.0.0.0" port)]
+   (let [opts   (merge {:max-head MAX-HEAD :max-body MAX-BODY :idle-ms IDLE-MS
+                        :request-ms REQUEST-MS :max-requests MAX-REQUESTS
+                        :write-ms WRITE-MS :max-connections MAX-CONNECTIONS
+                        :drain-ms DRAIN-MS} opts)
+         ss     (socket/listen! "0.0.0.0" port)
+         server {:conns (atom {}) :stopping (atom false)}
+         ids    (atom 0)]
+     (start-reaper! server (:write-ms opts))
      (fib/spawn
       (fn []
         (loop []
           (when-let [client (socket/accept! ss)]
-            (serve-connection client handler opts)
+            (if (>= (count @(:conns server)) (:max-connections opts))
+              (refuse! client)
+              (let [id    (swap! ids inc)
+                    entry {:client client :window (atom nil) :write-until (atom nil)}]
+                (swap! (:conns server) assoc id entry)
+                (serve-connection id entry handler opts server)))
             (recur)))))
-     (fn stop! [] (socket/close! ss)))))
+     (fn stop!
+       ([] (stop! (:drain-ms opts)))
+       ([drain-ms] (drain! ss server drain-ms))))))

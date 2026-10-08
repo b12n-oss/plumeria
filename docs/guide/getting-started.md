@@ -22,7 +22,7 @@ If you use [Babashka](https://babashka.org/), `bb doctor` checks that your
 
 ```sh
 cd plumeria
-bb test                              # all 10 namespaces
+bb test                              # all 11 namespaces
 bb test socket                       # just one
 ```
 
@@ -31,7 +31,7 @@ Without `bb`, run each test file with `jolt run`. Pass an absolute path and set
 checkout) still finds this repo's `deps.edn`:
 
 ```sh
-for t in socket parse response conn json router keepalive framing stream sse; do
+for t in socket parse response conn json router keepalive framing stream sse lifecycle; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
 # each prints: Ran N tests. ... 0 failures, 0 errors.
@@ -83,9 +83,11 @@ jolt -m routed-server
 ```
 
 See `examples/routed_server.clj`. `http-listen` takes an opts map
-(`{:max-head :max-body :idle-ms :request-ms :max-requests}`) to tune the
-defaults. It
-returns at once with a stop fn; call it to close the listening socket.
+(`{:max-head :max-body :idle-ms :request-ms :max-requests :write-ms
+:max-connections :drain-ms}`) to tune the defaults. It returns at once with a
+stop fn. Calling it stops accepting, lets in-flight requests finish, closes
+idle connections, and returns `true` once they're all gone (or `false` if some
+were still running when `:drain-ms` ran out and had to be closed).
 
 ## Where to go next
 
