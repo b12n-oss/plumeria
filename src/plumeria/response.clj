@@ -1,0 +1,127 @@
+(ns plumeria.response
+  "Pure HTTP/1.1 response renderer. Data in, wire string/bytes out — no I/O.
+
+  render emits a complete response (headers + body) with a correct (UTF-8
+  byte-count) Content-Length. render-head emits just the status line + headers
+  for a STREAMING response (Transfer-Encoding: chunked in place of
+  Content-Length) — paired with chunk (wire-encode one chunk of a
+  chunked-transfer body) and chunk-end (the terminating zero-length chunk) for
+  a handler that writes its body incrementally via plumeria.core's
+  :stream mechanism. Both render and render-head take the framework-chosen
+  Connection value (\"close\" or \"keep-alive\", passed in by the caller —
+  plumeria.core decides keep-alive vs close per HTTP/1.1 rules); header
+  names are lower-cased (valid — HTTP header names are case-insensitive), and
+  framework framing headers (content-length/transfer-encoding, connection)
+  always WIN over user-supplied headers. A non-string body is coerced via str.
+  The json helper encodes a value via plumeria.json and sets
+  Content-Type: application/json; the sse helper wraps :stream to frame
+  Server-Sent Events (Content-Type: text/event-stream)."
+  (:require [clojure.string :as str]
+            [plumeria.json :as json]))
+
+(def ^:private reasons
+  {200 "OK" 400 "Bad Request" 404 "Not Found"
+   413 "Payload Too Large" 431 "Request Header Fields Too Large"
+   500 "Internal Server Error" 501 "Not Implemented"})
+
+(defn render-head
+  "Status line + header block ending in the blank line, no body, for a
+  streaming response `resp` (a map with :status and optional :headers). Same
+  framework-framing-wins behavior as render, but emits Transfer-Encoding:
+  chunked in place of Content-Length — a stream's total length isn't known
+  ahead of time."
+  [resp connection]
+  (let [{:keys [status headers]} resp
+        status (or status 200)
+        base   {"transfer-encoding" "chunked" "connection" connection}
+        user-hs (into {} (map (fn [[k v]] [(str/lower-case k) v]) (or headers {})))
+        hs     (merge (dissoc user-hs "content-length") base)]
+    (str "HTTP/1.1 " status " " (get reasons status "OK") "\r\n"
+         (apply str (map (fn [[k v]] (str k ": " v "\r\n")) hs))
+         "\r\n")))
+
+(defn render
+  "Render `resp` (a map or bare string body) to an HTTP/1.1 response string.
+  `connection` is the framework-controlled Connection header value (\"close\" |
+  \"keep-alive\"); it always wins over a user header."
+  ([resp] (render resp "close"))
+  ([resp connection]
+   (let [{:keys [status headers body]} (if (string? resp) {:status 200 :body resp} resp)
+         status (or status 200)
+         body   (str body)
+         base   {"content-length" (str (alength (.getBytes body "UTF-8"))) "connection" connection}
+         user-hs (into {} (map (fn [[k v]] [(str/lower-case k) v]) (or headers {})))
+         hs     (merge (dissoc user-hs "transfer-encoding") base)]
+     (str "HTTP/1.1 " status " " (get reasons status "OK") "\r\n"
+          (apply str (map (fn [[k v]] (str k ": " v "\r\n")) hs))
+          "\r\n" body))))
+
+(defn json
+  "A JSON response encoding `data` (default status 200): sets
+  Content-Type: application/json and the encoded body."
+  ([data] (json 200 data))
+  ([status data]
+   {:status status
+    :headers {"Content-Type" "application/json"}
+    :body (json/encode data)}))
+
+;; ---- chunked transfer-encoding (streaming responses) ----
+
+(defn- int->hex
+  "n (a non-negative int) as a lowercase hex string, no leading zeros."
+  [n]
+  (if (zero? n)
+    "0"
+    (loop [n n acc '()]
+      (if (zero? n)
+        (apply str acc)
+        (recur (quot n 16) (cons (nth "0123456789abcdef" (rem n 16)) acc))))))
+
+(defn chunk
+  "Wire-encode one chunk of a chunked-transfer-encoded body: hex-size CRLF,
+  the UTF-8 bytes of `data` (coerced via str, same as render's body), CRLF.
+  Returns nil for empty data — NOT a zero-length chunk. A zero-length chunk IS
+  the wire's end-of-body terminator (see chunk-end); emitting one mid-stream
+  would end the body early while the connection keeps writing after it,
+  corrupting the framing for whatever comes next."
+  [data]
+  (let [body (.getBytes (str data) "UTF-8")
+        n    (alength body)]
+    (when (pos? n)
+      (let [size (.getBytes (str (int->hex n) "\r\n") "UTF-8")
+            crlf (.getBytes "\r\n" "UTF-8")
+            out  (byte-array (+ (alength size) n (alength crlf)))]
+        (dotimes [i (alength size)] (aset out i (aget size i)))
+        (dotimes [i n] (aset out (+ (alength size) i) (aget body i)))
+        (dotimes [i (alength crlf)] (aset out (+ (alength size) n i) (aget crlf i)))
+        out))))
+
+(def chunk-end
+  "The terminating chunk for a chunked-transfer body: a bare 0\\r\\n\\r\\n, no
+  trailer fields."
+  (.getBytes "0\r\n\r\n" "UTF-8"))
+
+;; ---- Server-Sent Events (a thin helper over :stream) ----
+
+(defn- sse-frame
+  "Format one SSE event map ({:data ... :event :id :retry}, only :data
+  required) into wire text: optional event:/id:/retry: lines, then one data:
+  line per \\n-split segment of :data (a multi-line payload needs one data:
+  line each per the SSE spec), then the blank-line terminator the spec
+  requires between events."
+  [{:keys [data event id retry]}]
+  (str (when event (str "event: " event "\n"))
+       (when id    (str "id: " id "\n"))
+       (when retry (str "retry: " retry "\n"))
+       (apply str (map (fn [line] (str "data: " line "\n")) (str/split (str data) #"\n" -1)))
+       "\n"))
+
+(defn sse
+  "A streaming SSE (text/event-stream) response. stream-fn is (fn [send!] ...);
+  send! takes an event map {:data ... :event :id :retry} (only :data required)
+  and writes one SSE-framed event immediately. Sets Content-Type:
+  text/event-stream and Cache-Control: no-cache."
+  [stream-fn]
+  {:status 200
+   :headers {"Content-Type" "text/event-stream" "Cache-Control" "no-cache"}
+   :stream (fn [write!] (stream-fn (fn [event] (write! (sse-frame event)))))})

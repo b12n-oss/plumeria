@@ -1,0 +1,185 @@
+# Plumeria roadmap
+
+Where the project is and what's deliberately deferred. This consolidates the
+"deferred / not yet" notes scattered across `README.md`,
+`docs/guide/architecture.md`, and the design specs — it is not a schedule.
+
+Entries are coded for easy reference: **`H.n`** near-term hardening,
+**`F.n`** HTTP features, **`A.n`** the actor track. Cite them like `H.3`.
+
+## Shipped
+
+- **Non-blocking I/O core** — `plumeria.socket` over Jolt's `jolt.socket`
+  (`java.net.Socket`/`ServerSocket` that park a fiber on Jolt's kqueue/epoll
+  poller), one `jolt.fibers` fiber per connection. Moved off libuv and the
+  branch-only `jolt.fiber` on 2026-10-08; needs jolt >= 0.8.15.
+- **HTTP** — `plumeria.{parse,conn,response,json,router,core}`:
+  complete-request framing, a **keep-alive HTTP/1.1** server with a
+  per-connection **idle timeout** (a read deadline), request size
+  limits (400/413/431), a JSON ns (encode + decode), a routes-as-data
+  router with path params, and streaming responses via chunked transfer-encoding
+  with an `sse` Server-Sent Events helper.
+- **Tooling** — `clojure.test` suite (10 namespaces via `bb test`), a `curl`
+  smoke gate, a leak spot-check, and the `bb` task runner.
+
+## Near-term hardening (small, bounded — from the last review)
+
+> **`request-framing-hardening` (`H.1`–`H.4`) shipped 2026-07-24** (pure
+> `parse/frame-body`, RFC-7230 §3.3.3); **`H.6` (header-line parsing) shipped
+> 2026-07-24; `H.5` (arm→park race, via a jolt.fiber wakeup permit) shipped
+> 2026-07-24; `H.7` (field-name `tchar` + bare `CR`/`LF` in the head) shipped
+> 2026-07-25; `H.7b` (pure bare-`LF` terminator in `read-head!`) shipped
+> 2026-07-26**, unblocked by a recurring-idle-timer retry mitigation for the
+> jolt-core/libuv lost-wakeup it exposed (below). All near-term hardening
+> (`H.1`–`H.7b`) is now shipped, and `F.2` (streaming) shipped 2026-07-30. The
+> remaining open items are `H.9`–`H.13`, `F.1`/`F.2b`/`F.4b`/`F.6`/`F.7` and
+> the `A.1`/`A.2` actor track below.
+>
+> The 2026-10-08 port to `jolt.socket` removed the mechanisms `H.5` and `H.7b`'s
+> mitigation relied on (the `jolt.fiber` wakeup permit, the recurring libuv idle
+> timer); the hand-written park/wake they protected no longer exists. Their
+> entries below describe the code as it was.
+
+- [x] **`H.1` · Persisted 400/413/431 wire test.** (done 2026-07-24 — `framing_test`,
+  wire-level via `plumeria.test-client`; also covers `501` + a stalled-body idle-close.)
+- [x] **`H.2` · Force-close on a synchronous `tcp/write!` failure.** (done 2026-07-24 —
+  `write-resp!` returns `(and (tcp/write! …) @ok?)`; the loop closes on a dead socket.)
+- [x] **`H.3` · Robust `Content-Length` parsing.** (done 2026-07-24 — `frame-body`:
+  OWS-trim + digit check; invalid/negative → `400`; duplicate `Content-Length` → `400`.)
+- [x] **`H.4` · `Transfer-Encoding` request bodies rejected with `501`.** (done 2026-07-24;
+  actual dechunking is deferred — `F.1`.)
+- [x] **`H.5` · Close the residual arm→park race in `tcp/read!`.** (done 2026-07-24 —
+  jolt.fiber wakeup permit. `tcp/read!`, `fire-interrupt!`, `write!` and `close!`
+  wake the parked fiber via `jolt.fiber/unpark`, which records a one-shot permit
+  if the fiber hasn't parked yet; the next `park` consumes it, making
+  check-and-park atomic against Jolt's preemptive scheduler — no residual window.
+  The `resolved?` CAS still does winner-selection. See jolt
+  `docs/superpowers/plans/2026-07-24-jolt-fiber-wakeup-permit-h5.md`.)
+- [x] **`H.6` · Reject whitespace-before-colon headers (`400`).** (done 2026-07-24 —
+  a shared `parse/parse-header-line` splits on the first colon and validates the
+  field-name: whitespace-before-colon and empty-name → `400` (a WS-colon
+  `Transfer-Encoding` is `400`, not `501`); a no-OWS-after-colon header like
+  `Content-Length:5` now parses. Closes the residual TE/CL bypass.)
+- [x] **`H.7` · Strict header line-terminator + field-name char validation.**
+  (done 2026-07-25 — the two `H.6`-review follow-ons: (a) a **bare `CR`/`LF`
+  anywhere in the head** (a bare-LF header smuggled inside a value; RFC 9112 §2.2)
+  now → `400` via `parse/bare-eol?` in `frame-body`, closing the mixed-terminator
+  smuggling case; (b) **field-names validated as RFC-7230 `1*tchar`**
+  (`parse/tchar?`), so form-feed / vertical-tab / NUL / separators in a name → `400`,
+  no longer silently dropped. Header **value** char validation stays deferred.)
+- [x] **`H.7b` · Recognize a pure bare-`LF` blank-line terminator in `read-head!`**
+  (added scope beyond the original `H.7`): so a request with no `CRLFCRLF` at all
+  gets a clean `400` instead of the existing timeout/431. (done 2026-07-26 —
+  was BLOCKED: its wire test deterministically triggered a confirmed
+  jolt-core/libuv lost-wakeup, up to 93%/run under this exact composition.
+  Unblocked by a defense-in-depth mitigation, not a root-cause fix: the idle
+  timer is now recurring and `tcp/fire-interrupt!` unparks unconditionally on
+  every fire instead of only the CAS-winning one, so a lost wakeup gets
+  retried instead of hanging the event loop forever. Validated with 250/250
+  statistically clean runs against the exact hang-triggering composition
+  (well past the 200+-run bar the investigation set). The underlying
+  jolt-core/Chez defect itself remains unpinned — see the design notes
+  kept outside this repo for the full root-cause
+  narrative and the "Two fix directions" this mitigation
+  implements. Coverage caveat: the retry only protects `read!`'s park sites
+  (every parked read in this server has an idle timer wrapping it); `write!`
+  and `close!` park on their own local flag with no recurring-retry coverage,
+  so the same underlying race striking one of those paths would not be
+  caught by this mitigation.)
+
+- [x] **`H.8` · Parser gaps found against `jolt-lang/ring-chez-adapter` and
+  Igropyr.** (done 2026-10-08) The request line must be exactly three tokens
+  separated by single spaces, with a token method and an `HTTP/d.d` version
+  (`parse/request-line`), else `400`. A well-formed but unsupported version gets
+  `505`. A header line with no colon, including an obs-fold continuation, gets
+  `400` instead of being dropped. A request now has its own deadline: from its
+  first byte, the rest of the head and the body must arrive within
+  `:request-ms` (default 30 s) or the client gets `408`; the separate `:idle-ms`
+  window (wait for a first byte) still closes silently. A stalled body, which
+  used to be closed silently, now gets `408`. Wire tests in `framing_test`
+  include a client dripping one byte every 150 ms.
+- [ ] **`H.9` · No body on `HEAD`, `204` and `304` responses.** `render` always
+  writes the body, so a `HEAD` response with a body desyncs a keep-alive
+  connection. Igropyr's `http.sc` (`840-862`, `995-1040`, `811-819`) is a
+  reference. Found in the 2026-10-08 Igropyr review.
+- [ ] **`H.10` · Read `Connection` as a token list.** `keep-alive?` compares the
+  whole value, so `Connection: close, TE` reads as keep-alive. Igropyr's
+  `connection-has-token?` (`http.sc:701`).
+- [ ] **`H.11` · Refuse CR/LF in response header names and values**
+  (response-splitting). Igropyr drops such a header (`header-safe?`,
+  `http.sc:783-799`).
+- [ ] **`H.12` · Write timeout.** A write to a peer that stopped reading parks
+  its fiber indefinitely. Igropyr aborts a write after 30 s.
+- [ ] **`H.13` · Connection cap and graceful shutdown.** Nothing limits how many
+  connections are open at once, and the stop fn closes only the listening
+  socket; in-flight and idle keep-alive connections aren't drained.
+
+## HTTP feature completeness (deferred by the arc's scope)
+
+- [ ] **`F.1` · Chunked transfer-encoding** — request and response.
+- [x] **`F.2` · Streaming responses** — (done 2026-07-30 — HTTP/1.1 chunked
+  transfer-encoding on the response side. A handler returns
+  `{:status 200 :stream (fn [write!] ...)}` instead of `:body`;
+  `plumeria.core/write-stream!` writes the header block
+  (`Transfer-Encoding: chunked`), drives `write!` (chunk-encoded via
+  `plumeria.response/chunk`), then the terminator. Keep-alive is
+  preserved — the chunk terminator makes the boundary well-defined regardless
+  of whether the client reuses the connection. A mid-stream exception (from
+  the handler or a failed write) closes the connection without a terminator
+  and without keep-alive; there's no way to retroactively change an
+  already-sent status line. `response/sse` is a thin helper on top for
+  Server-Sent Events. Known gap: no write-timeout — a peer that stops reading
+  can park a streaming fiber inside `tcp/write!` indefinitely (same class of
+  gap as `F.3`'s idle-timer caveat). Known gap #2: `Transfer-Encoding: chunked`
+  is sent unconditionally regardless of the request's HTTP version — this is
+  invalid for an HTTP/1.0 client (RFC 7230 §3.3.1); the streaming path doesn't
+  yet check request version before choosing chunked encoding (see `F.2b`
+  below). Design: kept outside this repo.)
+- [ ] **`F.2b` · Streaming: HTTP/1.0-safe fallback** — split out from `F.2`'s
+  known gap #2. `write-stream!`/`render-head` should detect a non-HTTP/1.1
+  request and degrade to `Connection: close` + unchunked (close-delimited)
+  body instead of `Transfer-Encoding: chunked`, which HTTP/1.0 clients don't
+  understand.
+- [ ] **`F.3` · Keep-alive refinement** — the idle timer is armed once per read phase; a
+  client dribbling a request across many reads could evade the timeout
+  mid-request (the "idle between requests" case is fully covered).
+- [x] **`F.4` · Router: path params** — (done 2026-07-27 — `:name`-style
+  colon-prefixed path segments, e.g. `/users/:id`, captured into a new
+  `:path-params` request key with keyword keys and raw undecoded string
+  values. Exact matches always win over param matches, regardless of route
+  declaration order. Wildcard/catch-all routes (`/files/*`) remain
+  deferred — see the still-open item below. Design: kept outside this
+  repo.)
+- [ ] **`F.4b` · Router: wildcard/catch-all routes** — split out from the
+  original `F.4` line now that named params are done; no `/files/*`-style
+  catch-all yet.
+- [x] **`F.5` · JSON decoding** — (done 2026-07-26 — `plumeria.json/decode`,
+  a minimal single-pass recursive-descent parser mirroring `encode`'s existing
+  style. Objects decode to maps with STRING keys (no keywordize option).
+  Not fully RFC 8259-compliant by design: leading zeros in numbers are
+  accepted, duplicate object keys resolve last-wins. `\uXXXX` surrogate
+  pairs ARE joined into the correct astral codepoint (an unpaired surrogate
+  throws), and a number that overflows to Infinity/NaN throws rather than
+  producing an unencodable value. Malformed input always
+  throws `ex-info`. No request-handling integration — handlers call
+  `(json/decode (:body req))` themselves, same as `encode`/`response/json`.
+  Design: kept outside this repo.)
+- [ ] **`F.6` · WebSocket upgrade.**
+- [ ] **`F.7` · TLS (`https://`).**
+
+## Bigger track — the actor kernel (Layer B)
+
+The HTTP server is a plain fiber-per-connection with **no supervisor**. The
+Igropyr-era design for this (`jolt.fiber` actor kernel) is stranded with that
+branch. `jlt-commons/ensemble` now provides Erlang/OTP-style processes,
+`gen_server` and supervisors (including `:simple-one-for-one`) on `jolt.fibers`,
+and is the likely foundation; as of 2026-10-08 it is untagged and needs
+`jolt.fibers/kill!`, which no jolt release has yet.
+
+- [ ] **`A.1` · Actor kernel** — gen-server, mailboxes, links / monitors.
+- [ ] **`A.2` · Supervised worker pool** for the HTTP server (fault tolerance) — depends
+  on `A.1`. This is what would make the server production-grade under handler crashes.
+
+## Sources
+
+- Arc plans and design notes are kept outside this repository.

@@ -1,0 +1,93 @@
+# Getting started
+
+Plumeria is a Clojure library for a **keep-alive HTTP/1.1 server with one
+[Jolt](https://github.com/jolt-lang/jolt) fiber per connection**. It runs on
+the **Jolt runtime (Chez Scheme)**, not the JVM.
+
+## 1. Install prerequisites
+
+**Jolt 0.8.15 or newer**, for `jolt.socket`, `jolt.fibers` and read timeouts on a
+fiber (it's tested on 0.8.19). Nothing else is needed: no libuv, no native
+libraries.
+
+```sh
+brew install jolt-lang/jolt/jolt     # or see the Jolt README for other installs
+jolt --version
+```
+
+If you use [Babashka](https://babashka.org/), `bb doctor` checks that your
+`jolt` has what this library needs.
+
+## 2. Run the tests
+
+```sh
+cd plumeria
+bb test                              # all 10 namespaces
+bb test socket                       # just one
+```
+
+Without `bb`, run each test file with `jolt run`. Pass an absolute path and set
+`JOLT_PWD="$PWD"`, so that a source-mode `bin/jolt` (which changes into its own
+checkout) still finds this repo's `deps.edn`:
+
+```sh
+for t in socket parse response conn json router keepalive framing stream sse; do
+  JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
+done
+# each prints: Ran N tests. ... 0 failures, 0 errors.
+```
+
+## 3. A minimal echo server
+
+The building block is `plumeria.socket`: `listen!`, `accept!`, `read!`,
+`write!` and `close!`. Called on a fiber, the ones that could block park the
+fiber instead, and Jolt resumes it when the socket is ready. So the code below
+reads like plain blocking code, yet one process can hold many connections
+without a thread for each.
+
+```clojure
+(ns my.echo
+  (:require [plumeria.socket :as socket]
+            [jolt.fibers :as fib]))
+
+(defn -main [& _]
+  (let [server (socket/listen! "0.0.0.0" 18091)]
+    (println "echo server on 18091")
+    (loop []
+      (when-let [client (socket/accept! server)]   ; parks until a client connects
+        (fib/spawn                                   ; one fiber per connection
+         (fn []
+           (let [data (socket/read! client 5000)]    ; parks until data, :eof, or 5 s
+             (when-not (= data :eof)
+               (socket/write! client data))          ; parks until written
+             (socket/close! client))))
+        (recur)))))
+```
+
+Run it with `jolt -m my.echo`, then `printf ping | nc 127.0.0.1 18091`.
+
+`read!` answers the bytes it read, or `:eof` when the peer closed, the read
+failed, or the timeout passed. `write!` answers `true` or `false`. Neither
+throws, so a handler branches on the value.
+
+## 4. A keep-alive, routed HTTP server
+
+`plumeria.core/http-listen` does the accept loop and the per-connection
+fibers for you, and serves many requests per connection (HTTP/1.1 keep-alive, an
+idle timeout, request-size limits), dispatched through `plumeria.router`:
+
+```sh
+jolt -m routed-server
+# curl http://127.0.0.1:18090/       -> home
+# curl http://127.0.0.1:18090/json   -> {"ok":true,"items":[1,2,3]}
+```
+
+See `examples/routed_server.clj`. `http-listen` takes an opts map
+(`{:max-head :max-body :idle-ms :request-ms :max-requests}`) to tune the
+defaults. It
+returns at once with a stop fn; call it to close the listening socket.
+
+## Where to go next
+
+- [architecture.md](architecture.md): the layers, the concurrency model, and
+  the invariants.

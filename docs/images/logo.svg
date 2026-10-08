@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="title">
+  <title id="title">Plumeria</title>
+  <!-- A plumeria seen from above. Five broad petals overlap
+       in a pinwheel, cream with a pink blush at the edges and a yellow heart. -->
+  <defs>
+    <!-- one petal pointing up from the centre, leaning right (the pinwheel) -->
+    <path id="petal" d="M64 64 C55 59 46 48 49 37.5 C52 28 63 24.5 71.5 27.5 C80.5 31 83 41.5 78 50 C74 56.5 69 61 64 64 Z"/>
+    <radialGradient id="blush" cx="64" cy="64" r="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0.12" stop-color="#FFC93C"/>
+      <stop offset="0.38" stop-color="#FFF4DC"/>
+      <stop offset="0.78" stop-color="#FDE3E8"/>
+      <stop offset="1" stop-color="#F6A9BE"/>
+    </radialGradient>
+  </defs>
+
+  <!-- scaled up from the 64,64 centre so the flower fills the frame -->
+  <g transform="translate(64 64) scale(1.5) translate(-64 -64)">
+  <!-- petals, drawn in pinwheel order so each overlaps the next -->
+  <g fill="url(#blush)" stroke="#E58AA6" stroke-width="0.9" stroke-linejoin="round">
+    <use href="#petal" transform="rotate(0 64 64)"/>
+    <use href="#petal" transform="rotate(72 64 64)"/>
+    <use href="#petal" transform="rotate(144 64 64)"/>
+    <use href="#petal" transform="rotate(216 64 64)"/>
+    <use href="#petal" transform="rotate(288 64 64)"/>
+  </g>
+  <!-- the centre where the petals meet -->
+  <circle cx="64" cy="64" r="4.2" fill="#F2A900"/>
+  <circle cx="64" cy="64" r="2" fill="#D98200"/>
+  </g>
+</svg>

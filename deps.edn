@@ -1,0 +1,2 @@
+{:paths ["src" "examples" "test"]
+ :aliases {:test {:extra-paths ["test"]}}}

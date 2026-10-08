@@ -1,0 +1,93 @@
+(ns plumeria.response-test
+  "P3.T2 gate: the pure HTTP/1.1 response renderer."
+  (:require [clojure.test :refer [deftest is run-tests]]
+            [plumeria.response :as response]
+            [clojure.string :as str]))
+
+(deftest renders-map-and-string
+  (let [out (response/render {:status 200 :body "hi"})]
+    (is (str/includes? out "HTTP/1.1 200 OK\r\n"))
+    (is (str/includes? out "content-length: 2\r\n"))
+    (is (str/includes? out "connection: close\r\n"))
+    (is (str/ends-with? out "\r\n\r\nhi")))
+  (let [out (response/render "hi")]
+    (is (str/includes? out "HTTP/1.1 200 OK\r\n"))
+    (is (str/includes? out "content-length: 2\r\n"))
+    (is (str/ends-with? out "\r\n\r\nhi"))))
+
+(deftest content-length-is-utf8-bytes
+  (is (str/includes? (response/render {:body "é"}) "content-length: 2\r\n")))
+
+(deftest headers-merge-and-framing-wins
+  (is (str/includes? (response/render {:body "x" :headers {"Content-Type" "text/html"}})
+                     "content-type: text/html\r\n"))
+  (let [out (response/render {:body "x" :headers {"Connection" "keep-alive" "Content-Length" "999"}})]
+    (is (str/includes? out "connection: close\r\n"))
+    (is (str/includes? out "content-length: 1\r\n"))
+    (is (not (str/includes? out "keep-alive"))))
+  ; regression: a caller-supplied Transfer-Encoding must not leak alongside
+  ; render's Content-Length framing (double-framing bug class, cf. render-head)
+  (let [out (response/render {:body "x" :headers {"Transfer-Encoding" "chunked"}})]
+    (is (str/includes? out "content-length: 1\r\n"))
+    (is (not (str/includes? out "transfer-encoding")))))
+
+(deftest known-status-reason-phrases
+  (is (str/includes? (response/render {:status 413 :body ""}) "HTTP/1.1 413 Payload Too Large\r\n"))
+  (is (str/includes? (response/render {:status 431 :body ""}) "HTTP/1.1 431 Request Header Fields Too Large\r\n")))
+
+(deftest status-501-reason
+  (is (str/includes? (response/render {:status 501 :body ""}) "HTTP/1.1 501 Not Implemented\r\n")))
+
+(deftest render-connection-arity
+  (is (str/includes? (response/render {:body "x"} "keep-alive") "connection: keep-alive\r\n"))
+  (is (str/includes? (response/render {:body "x"} "close") "connection: close\r\n"))
+  (is (str/includes? (response/render {:body "x"}) "connection: close\r\n")))
+
+(deftest json-helper
+  (let [out (response/render (response/json {:ok true}))]
+    (is (str/includes? out "content-type: application/json\r\n"))
+    (is (str/includes? out "\r\n\r\n{\"ok\":true}")))
+  (is (= 201 (:status (response/json 201 {:id 1})))))
+
+(deftest chunk-encodes-and-skips-empty
+  (is (= "2\r\nhi\r\n" (String. (response/chunk "hi") "UTF-8")))
+  (is (= "3\r\nfoo\r\n" (String. (response/chunk "foo") "UTF-8")))
+  (is (= "ff\r\n" (subs (String. (response/chunk (apply str (repeat 255 "x"))) "UTF-8") 0 4)))
+  (is (= "100\r\n" (subs (String. (response/chunk (apply str (repeat 256 "x"))) "UTF-8") 0 5)))
+  (is (nil? (response/chunk "")))
+  (is (nil? (response/chunk nil)))
+  (is (= "0\r\n\r\n" (String. response/chunk-end "UTF-8"))))
+
+(deftest render-head-emits-chunked-framing
+  (let [out (response/render-head {:status 200} "close")]
+    (is (str/includes? out "HTTP/1.1 200 OK\r\n"))
+    (is (str/includes? out "transfer-encoding: chunked\r\n"))
+    (is (str/includes? out "connection: close\r\n"))
+    (is (not (str/includes? out "content-length")))
+    (is (str/ends-with? out "\r\n\r\n")))
+  (let [out (response/render-head {:status 200 :headers {"Content-Type" "text/event-stream"
+                                                         "Transfer-Encoding" "identity"}}
+                                  "keep-alive")]
+    (is (str/includes? out "content-type: text/event-stream\r\n"))
+    (is (str/includes? out "transfer-encoding: chunked\r\n"))    ; framework framing wins
+    (is (not (str/includes? out "identity")))
+    (is (str/includes? out "connection: keep-alive\r\n")))
+  (is (str/includes? (response/render-head {:status 404} "close") "HTTP/1.1 404 Not Found\r\n"))
+  ; regression: caller-supplied Content-Length is stripped
+  (let [out (response/render-head {:status 200 :headers {"Content-Length" "42"}} "close")]
+    (is (not (str/includes? out "content-length")))))
+
+(deftest sse-frames-events-and-sets-headers
+  (let [calls (atom [])
+        resp  (response/sse (fn [send!]
+                              (send! {:data "hello"})
+                              (send! {:event "tick" :id "1" :data "a\nb"})))]
+    (is (= 200 (:status resp)))
+    (is (= "text/event-stream" (get (:headers resp) "Content-Type")))
+    (is (= "no-cache" (get (:headers resp) "Cache-Control")))
+    ((:stream resp) (fn [data] (swap! calls conj data)))
+    (is (= "data: hello\n\n" (first @calls)))
+    (is (= "event: tick\nid: 1\ndata: a\ndata: b\n\n" (second @calls)))))
+
+(let [{:keys [fail error]} (run-tests 'plumeria.response-test)]
+  (when (pos? (+ fail error)) (System/exit 1)))

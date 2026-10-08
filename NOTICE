@@ -1,0 +1,26 @@
+Plumeria
+Copyright © 2026 Burin Choomnuan
+
+Licensed under the Eclipse Public License 2.0 (see LICENSE).
+
+Acknowledgements
+
+Igropyr (https://github.com/guenchi/Igropyr), Copyright 2018-2026 guenchi,
+licensed under the Apache License 2.0, is the design this project grew out of.
+Its event-loop and HTTP layers (libuv.sc, http.sc) were the reference for the
+first version of this project, and its request-framing rules are a reference for
+the parser hardening here. Plumeria does not include Igropyr source code.
+
+Jolt (https://github.com/jolt-lang/jolt), licensed under the Eclipse Public
+License 2.0, is the runtime this library runs on. Its jolt.socket and
+jolt.fibers provide the non-blocking sockets and fibers, and the first version
+of this project productionized the libuv spike in Jolt's examples (since removed
+from this project).
+
+ring-chez-adapter (https://github.com/jolt-lang/ring-chez-adapter), licensed
+under the Eclipse Public License 2.0, is a reference for HTTP parser
+hardening.
+
+The botanical plate in docs/images/plumeria-1794.jpg (Plumeria rubra, drawn
+by Sydenham Edwards for William Curtis's Botanical Magazine, plate 279, 1794)
+is in the public domain.

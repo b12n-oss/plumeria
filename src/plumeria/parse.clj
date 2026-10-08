@@ -1,0 +1,140 @@
+(ns plumeria.parse
+  "Pure HTTP/1.1 request parser: request line + headers + Content-Length body.
+  parse-head parses the head alone (for framing, which reads Content-Length
+  before the body arrives); request parses a full request string."
+  (:require [clojure.string :as str]))
+
+(def ^:private tchar-specials (set "!#$%&'*+-.^_`|~"))
+
+(defn- tchar?
+  "RFC-7230 §3.2.6 token char: ALPHA / DIGIT / one of !#$%&'*+-.^_`|~."
+  [ch]
+  (or (<= 48 (int ch) 57)     ; 0-9
+      (<= 65 (int ch) 90)     ; A-Z
+      (<= 97 (int ch) 122)    ; a-z
+      (contains? tchar-specials ch)))
+
+(defn- parse-header-line
+  "Parse one header line into [lowercased-field-name, OWS-trimmed field-value].
+  Splits on the FIRST colon (RFC-7230 §3.2: the field-name is the token before
+  the first colon; the space after the colon is optional OWS, so `Foo:bar` is
+  valid). Returns :invalid when the field-name is empty or contains any non-tchar
+  character (§3.2 field-name = 1*tchar — this subsumes whitespace before the
+  colon, §3.2.4, since SP/HT are not tchars); such a message MUST be rejected 400.
+  Also :invalid when the line has no colon at all, which includes an obs-fold
+  continuation line (RFC 9112 §5.2: a server MUST reject obs-fold or replace it;
+  this one rejects)."
+  [l]
+  (let [c (str/index-of l ":")]
+    (if (nil? c)
+      :invalid
+      (let [name (subs l 0 c)]
+        (if (and (seq name) (every? tchar? name))
+          [(str/lower-case name) (str/trim (subs l (inc c)))]
+          :invalid)))))
+
+(def ^:private version-re
+  "RFC 9112 §2.3 HTTP-version = HTTP-name \"/\" DIGIT \".\" DIGIT, HTTP-name
+  case-sensitive."
+  (re-pattern "HTTP/[0-9][.][0-9]"))
+
+(def ^:private supported-versions #{"HTTP/1.0" "HTTP/1.1"})
+
+(defn- request-line
+  "Split a request line into [method target version], or nil unless it is
+  exactly three non-empty tokens separated by single spaces (RFC 9112 §3), with
+  a token (1*tchar) method and a well-formed HTTP-version."
+  [line]
+  (let [sp1 (str/index-of line " ")
+        sp2 (when sp1 (str/index-of line " " (inc sp1)))]
+    (when (and sp1 sp2 (nil? (str/index-of line " " (inc sp2))))
+      (let [method (subs line 0 sp1)
+            target (subs line (inc sp1) sp2)
+            version (subs line (inc sp2))]
+        (when (and (seq method) (every? tchar? method)
+                   (seq target)
+                   (re-matches version-re version))
+          [method target version])))))
+
+(defn parse-head
+  "Parse the request head STRING (request line + headers; no body, no trailing
+  CRLFCRLF) into {:method :path :version :headers {lc-name value}}, or nil on a
+  malformed request line (see request-line). A well-formed but unsupported
+  version still parses; frame-body answers it 505. Each header line is parsed
+  via parse-header-line (split on the first colon; value OWS-trimmed). Malformed
+  header lines (a non-tchar char in the field-name, an empty name, or no colon)
+  are dropped from the map — frame-body is the layer that rejects them with 400."
+  [head]
+  (let [lines (str/split head #"\r\n")
+        rl    (request-line (first lines))]
+    (when rl
+      {:method (nth rl 0) :path (nth rl 1) :version (nth rl 2)
+       :headers (into {} (keep (fn [l]
+                                 (let [r (parse-header-line l)]
+                                   (when (vector? r) r)))
+                               (rest lines)))})))
+
+(defn- bare-eol?
+  "True if head string `s` contains a bare CR (a CR not immediately followed by
+  LF) or a bare LF (an LF not part of a CRLF pair) — a line-terminator smuggling
+  vector (RFC 9112 §2.2). One O(n) pass: CRLF pairs are skipped, so any CR without
+  a following LF, or any LF reached directly, is bare."
+  [s]
+  (let [n (count s)]
+    (loop [i 0]
+      (if (>= i n)
+        false
+        (let [ch (nth s i)]
+          (cond
+            (= ch \return) (if (and (< (inc i) n) (= (nth s (inc i)) \newline))
+                             (recur (+ i 2))
+                             true)
+            (= ch \newline) true
+            :else (recur (inc i))))))))
+
+(defn frame-body
+  "RFC-7230 §3.3.3 body framing for a request head STRING (as parse-head receives
+  it). Returns {:length n} (read n body bytes) or {:reject status}. Rules, in
+  order: any bare CR/LF anywhere in the head (RFC 9112 §2.2, line-terminator
+  smuggling) -> {:reject 400}; any header line with a malformed field-name (a
+  non-tchar char or an empty name, §3.2) or no colon at all (incl. obs-fold)
+  -> {:reject 400}; a well-formed but unsupported HTTP version (anything but
+  HTTP/1.0 and HTTP/1.1) -> {:reject 505}; any well-formed
+  Transfer-Encoding header -> {:reject 501} (no transfer coding supported); two or
+  more Content-Length headers -> {:reject 400} (duplicate — a smuggling vector); a
+  single Content-Length that isn't a non-negative integer -> {:reject 400}; no
+  Content-Length -> {:length 0}. Scans the RAW head lines (not the deduped headers
+  map) so it can see duplicates."
+  [head]
+  (if (bare-eol? head)
+    {:reject 400}
+    (let [lines  (rest (str/split head #"\r\n"))
+          parsed (map parse-header-line lines)]
+      (cond
+        (some (fn [r] (= r :invalid)) parsed) {:reject 400}
+        (let [rl (request-line (first (str/split head #"\r\n")))]
+          (and rl (not (supported-versions (nth rl 2)))))
+        {:reject 505}
+        :else
+        (let [named (filter vector? parsed)
+              te?   (some (fn [[k _]] (= k "transfer-encoding")) named)
+              cls   (keep (fn [[k v]] (when (= k "content-length") v)) named)]
+          (cond
+            te?                {:reject 501}
+            (>= (count cls) 2) {:reject 400}
+            (empty? cls)       {:length 0}
+            :else
+            (let [v (first cls)]                       ; parse-header-line already OWS-trimmed
+              (if (and (seq v) (every? (fn [ch] (<= 48 (int ch) 57)) (seq v)))
+                (if-let [n (parse-long v)] {:length n} {:reject 400})   ; all-digits but overflows long -> 400
+                {:reject 400}))))))))
+
+(defn request
+  "Parse a full HTTP request STRING into {:method :path :version :headers :body},
+  or nil on a malformed request line."
+  [text]
+  (let [idx  (str/index-of text "\r\n\r\n")
+        head (if idx (subs text 0 idx) text)
+        body (if idx (subs text (+ idx 4)) "")]
+    (when-let [parsed (parse-head head)]
+      (assoc parsed :body body))))

@@ -1,0 +1,134 @@
+# Architecture
+
+Plumeria is an HTTP/1.1 server whose connection code reads like blocking code
+(`(let [b (read! c)] (write! c b) (close! c))`) while never holding an OS thread
+per connection. Each connection runs on a Jolt fiber, and the sockets underneath
+are non-blocking: a call that would block parks the fiber, and Jolt resumes it
+when the socket is ready.
+
+## The layers
+
+```mermaid
+flowchart TD
+    socket["plumeria.socket<br/>listen! / accept! / read! / write! / close!<br/>over jolt.socket (java.net.Socket / ServerSocket)"]
+    conn["plumeria.conn<br/>buffered reader: read-head! / read-body!<br/>(complete-request framing, leftover bytes kept)"]
+    parse["plumeria.parse<br/>parse-head (request line + headers) + request (+ body)"]
+    json["plumeria.json<br/>minimal JSON encode/decode"]
+    response["plumeria.response<br/>HTTP/1.1 response renderer (+ json helper)"]
+    router["plumeria.router<br/>routes-as-data dispatch + path params, 404 on miss"]
+    core["plumeria.core<br/>http-listen: accept loop + a fiber per connection"]
+
+    socket --> conn --> core
+    parse --> core
+    json --> response --> core
+    router -.->|handler| core
+```
+
+Each layer only touches the one below it. Only `socket` touches `java.net`;
+`core` orchestrates `conn` (framing), `parse`, and `response`, and serves any
+handler, including one built by `router`.
+
+## Concurrency model
+
+`http-listen` binds a `ServerSocket`, runs the accept loop on a fiber, and
+spawns one more fiber (`jolt.fibers/spawn`) for every accepted connection.
+
+Jolt runs fibers on a pool of **carrier** OS threads, one per CPU core by
+default (`jolt.fibers/carrier-count`). A fiber stays on the carrier it started
+on, and the scheduler preempts it on a timer so a busy fiber can't starve the
+others on its carrier. Different carriers run truly in parallel, so two
+connections can be handled at the same instant on different cores.
+
+What makes a socket call cheap is `jolt.socket`. Its sockets are non-blocking
+file descriptors; when `accept`, `read` or `write` would block, it registers
+the fd with `jolt.io-poller` (kqueue on macOS, epoll on Linux) and **parks the
+fiber**. A single poller thread watches every registered fd and resumes the
+fiber when its socket is ready. Other parking operations work the same way:
+`Thread/sleep`, channel ops, `deref`, locks.
+
+Two consequences follow, and both are rules for anyone changing this code:
+
+- A **blocking foreign call** on a connection fiber (raw `recv` through
+  `jolt.ffi`, a blocking C library) doesn't park. It pins the carrier and stalls
+  every fiber queued on it. Handlers must stick to parking operations.
+- Because connections run in parallel, **shared mutable state must be
+  thread-safe**: atoms, or `locking`/`ReentrantLock`, which Jolt keeps correct
+  across a park.
+
+## Request lifecycle (keep-alive)
+
+`plumeria.core/serve-connection` runs a per-connection **loop**, not a
+single request: `plumeria.conn/read-head!` (a complete request head, up
+to the terminating CRLFCRLF) → `plumeria.parse/parse-head` →
+`plumeria.parse/frame-body` (the RFC-7230 §3.3.3 body-framing decision —
+a non-`tchar` header field-name (or empty) → `400`, a bare `CR`/`LF` anywhere in
+the head → `400`, `Transfer-Encoding` → `501`, invalid/duplicate `Content-Length`
+→ `400`, else a byte length; header lines are split on the first colon by a shared
+`parse-header-line`, so a no-OWS `Content-Length:5` parses correctly) → (if a
+body) `conn/read-body!` → the handler →
+`plumeria.response/render` → write → either read the next request
+(keep-alive) or close. Framing — turning the stream of `socket/read!` chunks into
+"one complete request, keep the leftover bytes for the next one" — lives
+entirely in `conn`, not in `core`.
+
+Keep-alive follows HTTP/1.1 rules: persist unless the request sends
+`Connection: close`; an HTTP/1.0 request must send `Connection: keep-alive` to
+persist. A connection is also capped at `:max-requests`. Request-size limits
+(`:max-head` / `:max-body`) bound the request itself — a head with no
+terminator inside `:max-head`, or a body past `:max-body`, gets a
+`431`/`413` and the loop ends with `Connection: close`.
+
+### Two clocks: an idle window and a request deadline
+
+Each connection holds a small **window**, and every read honours it.
+`arm-window!` sets it before each request: until the request's first bytes
+arrive, a read may wait only until `now + :idle-ms`. Running out closes the
+connection without a response, since no request was made.
+
+The first bytes of the request start a second clock. From then on, every read
+for the rest of the head and the whole body may wait only until
+`first-byte + :request-ms`. Running out answers `408 Request Timeout` and closes.
+Bytes of a pipelined next request already in the buffer start that clock at
+once. `conn/from-client` turns the time left into each read's socket timeout,
+and answers `:timeout` (rather than `:eof`, which means the peer closed) when a
+window runs out.
+
+These are deadlines rather than per-read timeouts on purpose. With a plain
+`setSoTimeout` on every read, a client sending one byte every few seconds would
+restart the clock each time and hold the connection forever. Igropyr uses the
+same two-clock split (a gap timeout before the request, a deadline from its
+first byte).
+
+## What went away with libuv
+
+Until October 2026 the socket layer was libuv over `jolt.ffi`, driven by a
+`jolt.fiber` namespace from a branch build of Jolt. That design needed rules
+which no longer apply, because Jolt now does the parking itself:
+
+- **`without-preemption` around every `uv_run`**, so a timer interrupt couldn't
+  switch fibers inside a libuv callback's C frame.
+- **A park/resume handshake** with a one-shot wakeup permit (`H.5`), so a
+  callback firing before the fiber parked wasn't lost.
+- **Manual memory discipline**: every `foreign-callable`, buffer, request and
+  handle freed at a defined point, handles torn down with `uv_close`.
+- **libuv's read cases** (`nread` > 0, == 0, < 0) handled explicitly.
+- **An interruptible read plus a recurring idle timer**, because closing a
+  socket couldn't unblock a parked read, and a still-unexplained
+  jolt-core/libuv lost wakeup (`H.7b`) needed retries.
+
+The design notes and the investigation of that lost wakeup are kept outside
+this repository.
+
+## Testing model
+
+Tests are plain `clojure.test` scripts run with `jolt run`, each ending with a
+run-and-exit tail. `socket_test` covers the socket layer directly: concurrent
+echo round trips on fibers, a read timing out to `:eof`, `:eof` on a closed
+peer, `accept!` after close, and `write!` to a closed socket. The wire tests
+(`keepalive`, `framing`, `stream`, `sse`) start a real `http-listen` and drive it
+with `plumeria.test-client`, a small `java.net.Socket` client that sends raw
+request bytes and reads raw response bytes, so a test sees exactly what went
+on the wire. The client deliberately uses `jolt.socket` too: a raw-FFI socket
+client in the same process as a `jolt.socket` server broke the exchange
+(2026-10-08, not yet root-caused). See [getting-started.md](getting-started.md)
+to run the suite.

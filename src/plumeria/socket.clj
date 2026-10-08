@@ -1,0 +1,51 @@
+(ns plumeria.socket
+  "The socket layer, over Jolt's own jolt.socket (java.net.Socket /
+  ServerSocket on non-blocking fds). Called on a fiber, accept/read/write park
+  the fiber on jolt.io-poller (kqueue/epoll) instead of blocking its carrier;
+  called on an OS thread, they block that thread. No libuv, no callbacks, no
+  manual buffer frees, no interrupt tokens: an idle bound is a read deadline
+  (setSoTimeout), and a timed-out read answers :eof like a closed peer."
+  (:require [jolt.socket])
+  (:import (java.net ServerSocket Socket InetSocketAddress SocketTimeoutException)
+           (java.util Arrays)))
+
+(def ^:const READ-CHUNK 65536)
+
+(defn listen!
+  "A ServerSocket bound to host:port with `backlog`."
+  ([host port] (listen! host port 128))
+  ([host port backlog]
+   (doto (ServerSocket.)
+     (.bind (InetSocketAddress. ^String host (int port)) (int backlog)))))
+
+(defn accept!
+  "The next connection, or nil once the server socket is closed."
+  [^ServerSocket ss]
+  (try (.accept ss) (catch Exception _ nil)))
+
+(defn read!
+  "The next chunk of bytes (non-empty byte array), or :eof when the peer closed,
+  the read failed, or `timeout-ms` (when given, > 0) elapsed with nothing read."
+  ([^Socket s] (read! s 0))
+  ([^Socket s timeout-ms]
+   (let [buf (byte-array READ-CHUNK)]
+     (try
+       (.setSoTimeout s (int (max 0 timeout-ms)))
+       (let [n (.read (.getInputStream s) buf)]
+         (if (pos? n) (Arrays/copyOf buf n) :eof))
+       (catch SocketTimeoutException _ :eof)
+       (catch Exception _ :eof)))))
+
+(defn write!
+  "Write all of `bytes`; true on success, false on any failure."
+  [^Socket s ^bytes bytes]
+  (try
+    (let [out (.getOutputStream s)]
+      (.write out bytes)
+      (.flush out)
+      true)
+    (catch Exception _ false)))
+
+(defn close! [s]
+  (try (.close s) (catch Exception _ nil))
+  nil)

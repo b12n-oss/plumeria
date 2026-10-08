@@ -1,0 +1,164 @@
+<p align="center"><img src="docs/images/logo.svg" alt="Plumeria logo: a five-petalled plumeria flower, cream with pink edges and a yellow centre" width="128"></p>
+
+# Plumeria
+
+A keep-alive HTTP/1.1 server with one [Jolt](https://github.com/jolt-lang/jolt)
+fiber per connection. Each connection runs on a lightweight fiber and uses
+ordinary blocking-style socket calls, but the socket underneath is non-blocking:
+when a read or write would block, Jolt parks the fiber on its kqueue/epoll
+poller and resumes it once the socket is ready. So there's no OS thread per
+connection and nothing blocks a carrier thread.
+
+It started out on libuv through a branch build of Jolt. Since October 2026 it
+runs on the sockets and fibers that Jolt itself ships.
+
+Written in **Clojure on the Jolt runtime (Chez Scheme)**, not the JVM.
+
+```clojure
+(require '[plumeria.core :as http])
+
+(def stop!
+  (http/http-listen 18090
+    (fn [req]
+      {:status 200
+       :headers {"Content-Type" "text/plain"}
+       :body (str "you asked for " (:path req) "\n")})))
+;; $ curl http://127.0.0.1:18090/hi   ->   you asked for /hi
+;; (stop!) closes the listening socket; http-listen itself returns at once.
+```
+
+## Requirements
+
+- **Jolt 0.8.15 or newer**, for `jolt.socket`, `jolt.fibers` and read timeouts on
+  a fiber. Tested on 0.8.19. Nothing else: no libuv, no native libraries.
+
+## Layers
+
+```mermaid
+flowchart TD
+    socket["plumeria.socket<br/>listen! / accept! / read! / write! / close! over jolt.socket"]
+    conn["plumeria.conn<br/>per-connection buffered reader (complete-request framing)"]
+    parse["plumeria.parse<br/>pure request parser (request line + headers + body)"]
+    json["plumeria.json<br/>minimal JSON encode/decode"]
+    response["plumeria.response<br/>pure HTTP/1.1 response renderer (+ json helper)"]
+    router["plumeria.router<br/>routes-as-data dispatch + path params, 404 on miss"]
+    core["plumeria.core<br/>http-listen: a fiber per connection, keep-alive loop + idle window, request deadline + size limits"]
+
+    socket --> conn --> core
+    parse --> core
+    json --> response --> core
+    router -.->|handler| core
+```
+
+Called on a fiber, `accept!`, `read!` and `write!` park that fiber until the
+socket is ready, so a handler reads like blocking code but never holds a carrier
+thread. Each read waits only for the time left on the connection's clock: the
+idle window while waiting for a request, then a deadline running from the
+request's first byte (see the hardening notes below).
+
+**Streaming responses** — HTTP/1.1 chunked transfer-encoding on the response side.
+A handler returns `{:status 200 :stream (fn [write!] ...)}` instead of `:body`;
+`core/write-stream!` writes the chunked-transfer-encoded header block, drives
+`write!` (chunk-encoded via `response/chunk`), then the terminator. Keep-alive
+is preserved. A thin `response/sse` Server-Sent Events helper is available on top.
+
+## Run it
+
+With [Babashka](https://babashka.org/) (`bb`) — the task wrappers handle the
+`JOLT_PWD` + absolute-path plumbing for you:
+
+```sh
+bb doctor        # check jolt is new enough (jolt.socket + jolt.fibers)
+bb test          # run the test suite   (bb test socket -> just one ns)
+bb smoke         # end-to-end curl gate  => HTTP-SMOKE OK (covers keep-alive reuse)
+bb leak-check    # 200-request RSS-stability spot-check
+bb serve         # run the demo server on :18090
+bb tasks         # list everything       (bb info -> grouped cheat-sheet)
+```
+
+The tasks use `jolt` from your PATH. Set `JOLT=/path/to/jolt` to use another
+one, such as a source checkout's `bin/jolt`.
+
+<details><summary>…or the raw <code>jolt</code> commands (no bb)</summary>
+
+```sh
+./script/smoke.sh          # curl gate  => HTTP-SMOKE OK
+jolt -m hello-server       # demo server; curl http://127.0.0.1:18090/hi
+jolt -m routed-server      # routing + JSON demo; curl http://127.0.0.1:18090/json
+
+# test suite (absolute paths + JOLT_PWD, so a source-mode bin/jolt, which
+# cd's into its checkout, still finds this project)
+for t in socket parse response conn json router keepalive framing stream sse; do
+  JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
+done
+```
+</details>
+
+## Not yet (deferred to follow-on work)
+
+Chunked transfer-encoding *request bodies* (a chunked request is currently
+rejected with `501`; response-side streaming is supported — see Layers above),
+WebSocket upgrade, a supervised worker pool, TLS (`https://`), and
+wildcard/catch-all routes (named path params — `/users/:id` — are supported;
+the router doesn't yet have a `/files/*`-style catch-all).
+
+Request framing is hardened against smuggling (RFC-7230 §3.3.3: `Transfer-Encoding`
+→ `501`, invalid/duplicate `Content-Length` → `400`; a non-`tchar` header
+field-name — form-feed / vertical-tab / separators / whitespace-before-colon, or
+empty — → `400`; a bare `CR`/`LF` anywhere in the head (RFC 9112 §2.2) → `400`;
+a pure bare-`LF` blank-line terminator with no `CRLFCRLF` at all → `400`), with
+wire-level tests. The request line must be exactly `METHOD SP target SP
+HTTP/d.d` with a token method, or it gets `400`. An unsupported but well-formed
+version such as `HTTP/9.9` gets `505`. A header line with no colon, including
+an obs-fold continuation, gets `400`.
+
+Two clocks bound each connection. Waiting for a request's first byte is bounded
+by `:idle-ms` (15 s by default), and running out closes the connection without a
+response. From the first byte, the rest of the head and the whole body must
+arrive within `:request-ms` (30 s by default), or the client gets `408`. So a
+client that drips one byte at a time can't hold a connection open.
+
+## More
+
+- [`docs/guide/getting-started.md`](docs/guide/getting-started.md): install, run, a minimal echo server.
+- [`docs/guide/architecture.md`](docs/guide/architecture.md): the concurrency model, how a connection parks on its socket, the idle window and request deadline.
+- [`ROADMAP.md`](ROADMAP.md): what's shipped and what's deliberately deferred.
+
+## Acknowledgements
+
+Plumeria grew out of [Igropyr](https://github.com/guenchi/Igropyr) by guenchi, a
+fault-tolerant, high-concurrency backend framework for Chez Scheme
+(Apache-2.0). Igropyr's `libuv.sc` and `http.sc` were the reference for this
+project's first version, and its request-framing rules are a reference for the
+parser hardening here. No Igropyr code is included.
+
+It runs on [Jolt](https://github.com/jolt-lang/jolt) (EPL-2.0), whose
+`jolt.socket` and `jolt.fibers` do the non-blocking work. The first version
+productionized the libuv spike in Jolt's examples, on a branch build of Jolt;
+in October 2026 it moved onto the sockets and fibers Jolt ships, and the HTTP
+layer carried over unchanged.
+
+[ring-chez-adapter](https://github.com/jolt-lang/ring-chez-adapter) (EPL-2.0)
+is a reference for HTTP parser hardening.
+
+## The name
+
+A plumeria, or frangipani, is a tropical tree with thick, fragrant flowers of
+five waxy petals that overlap in a pinwheel. The petals are often cream with a
+yellow centre, and *Plumeria rubra* blushes pink to red toward the edges.
+
+<p align="center"><img src="docs/images/plumeria-1794.jpg" alt="Botanical plate of Plumeria rubra: clusters of pink and white five-petalled flowers with yellow centres above a long green leaf" width="240"></p>
+
+*Plumeria rubra* by Sydenham Edwards, from William Curtis's *Botanical
+Magazine*, plate 279 (1794). Public domain, via
+[Wikimedia Commons](https://commons.wikimedia.org/wiki/File:The_Botanical_Magazine,_Plate_279_(Volume_8,_1794).png).
+The logo in `docs/images/logo.svg` was drawn for this project.
+
+## License
+
+Copyright © 2026 Burin Choomnuan
+
+This program and the accompanying materials are made available under the
+terms of the Eclipse Public License 2.0 which is available at
+http://www.eclipse.org/legal/epl-2.0. See [LICENSE](LICENSE) and
+[NOTICE](NOTICE).
