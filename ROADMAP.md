@@ -31,9 +31,9 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
 > 2026-07-25; `H.7b` (pure bare-`LF` terminator in `read-head!`) shipped
 > 2026-07-26**, unblocked by a recurring-idle-timer retry mitigation for the
 > jolt-core/libuv lost-wakeup it exposed (below). All near-term hardening
-> (`H.1`–`H.7b`) is now shipped, and `F.2` (streaming) shipped 2026-07-30. The
-> remaining open items are `H.9`–`H.13`, `F.1`/`F.2b`/`F.4b`/`F.6`/`F.7` and
-> the `A.1`/`A.2` actor track below.
+> (`H.1`–`H.7b`) is now shipped, and `F.2` (streaming) shipped 2026-07-30.
+> `H.8`–`H.13` shipped 2026-10-08. The remaining open items are `H.14`,
+> `F.1`/`F.2b`/`F.4b`/`F.6`/`F.7` and the `A.1`/`A.2` actor track below.
 >
 > The 2026-10-08 port to `jolt.socket` removed the mechanisms `H.5` and `H.7b`'s
 > mitigation relied on (the `jolt.fiber` wakeup permit, the recurring libuv idle
@@ -142,7 +142,13 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   unread. A connection accepted while the drain runs is closed at once rather
   than served. Known gap: `socket/accept!` answers nil on any failure,
   so an `EMFILE` (out of descriptors) ends the accept loop instead of being
-  retried.
+  retried. That gap is now `H.14`.
+- [ ] **`H.14` · Keep accepting after a transient `accept` failure.** Split out
+  of `H.13`'s known gap. `socket/accept!` answers nil on any failure, and the
+  accept loop reads nil as "the listening socket closed", so one `EMFILE` (out
+  of file descriptors) or `ECONNABORTED` stops the server accepting for good,
+  with nothing logged. `accept!` should tell a closed listener apart from a
+  failed accept, and the loop should back off and retry the second.
 
 ## HTTP feature completeness (deferred by the arc's scope)
 
@@ -170,9 +176,11 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   request and degrade to `Connection: close` + unchunked (close-delimited)
   body instead of `Transfer-Encoding: chunked`, which HTTP/1.0 clients don't
   understand.
-- [ ] **`F.3` · Keep-alive refinement** — the idle timer is armed once per read phase; a
-  client dribbling a request across many reads could evade the timeout
-  mid-request (the "idle between requests" case is fully covered).
+- [x] **`F.3` · Keep-alive refinement** — closed 2026-10-08, superseded by `H.8`.
+  The worry was a client dribbling a request across many reads to evade a
+  per-read idle timer. Since `H.8` the request has its own deadline from its
+  first byte (`:request-ms`), and `framing_test` drips one byte every 150 ms to
+  check that the client gets `408`.
 - [x] **`F.4` · Router: path params** — (done 2026-07-27 — `:name`-style
   colon-prefixed path segments, e.g. `/users/:id`, captured into a new
   `:path-params` request key with keyword keys and raw undecoded string
@@ -180,6 +188,13 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   declaration order. Wildcard/catch-all routes (`/files/*`) remain
   deferred — see the still-open item below. Design: kept outside this
   repo.)
+- [x] **`F.4c` · Router: HEAD, 405 and OPTIONS** — (done 2026-10-08) A `HEAD`
+  request with no `HEAD` route used to get the router's 404, so `H.9`'s HEAD
+  handling never reached a routed app. It now falls back to the `GET` route
+  (the handler sees `:method "HEAD"`). A path with routes for other methods
+  answers `405` with an `Allow` header instead of 404, and `OPTIONS` on such a
+  path answers `204` with `Allow`; an explicit `HEAD` or `OPTIONS` route wins
+  over both. New helpers: `PATCH`, `HEAD`, `OPTIONS`. `OPTIONS *` stays 404.
 - [ ] **`F.4b` · Router: wildcard/catch-all routes** — split out from the
   original `F.4` line now that named params are done; no `/files/*`-style
   catch-all yet.

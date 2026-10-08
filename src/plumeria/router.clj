@@ -2,8 +2,11 @@
   "Routes-as-data dispatch. A route is a [method path handler] triple. Path
   segments starting with `:` are params, captured into :path-params on the
   request map (keyword-keyed); (router routes) builds a handler that
-  dispatches, exact matches always winning over param matches, 404 on a
-  miss. Wildcard routes remain deferred.
+  dispatches, exact matches always winning over param matches. A HEAD
+  request with no HEAD route falls back to the GET route. A path with routes
+  but none for the method answers 405 with an Allow header, or 204 with Allow
+  for OPTIONS; a path with no routes at all answers 404. Wildcard routes
+  remain deferred.
 
   Trailing-slash note: exact matches are literal string comparison (`/foo/`
   and `/foo` are different keys), but param matching splits on `/` via
@@ -23,6 +26,9 @@
 (defn POST   [path handler] ["POST" path handler])
 (defn PUT    [path handler] ["PUT" path handler])
 (defn DELETE [path handler] ["DELETE" path handler])
+(defn PATCH  [path handler] ["PATCH" path handler])
+(defn HEAD   [path handler] ["HEAD" path handler])
+(defn OPTIONS [path handler] ["OPTIONS" path handler])
 
 (defn- param-seg? [seg] (str/starts-with? seg ":"))
 
@@ -47,13 +53,47 @@
                 :else (reduced nil)))
             {} (map vector (:segments entry) req-segments))))
 
+(defn- find-route
+  "[handler path-params] for the route answering `method` on the path, or nil:
+  the exact table first, then the param routes in declaration order."
+  [exact-table param-routes method match-path req-segments]
+  (if-let [h (get exact-table [method match-path])]
+    [h {}]
+    (some (fn [entry]
+            (when (= (:method entry) method)
+              (when-let [params (match-param-route entry req-segments)]
+                [(:handler entry) params])))
+          param-routes)))
+
+(defn- path-methods
+  "The set of methods that have a route matching the path."
+  [exact-table param-routes match-path req-segments]
+  (into (into #{} (keep (fn [[[m p] _]] (when (= p match-path) m))) exact-table)
+        (keep (fn [entry] (when (match-param-route entry req-segments) (:method entry))))
+        param-routes))
+
+(defn- allow-header
+  "The Allow value for `methods`: OPTIONS always (the router answers it), HEAD
+  whenever GET is there (HEAD falls back to GET), sorted."
+  [methods]
+  (str/join ", " (sort (cond-> (conj methods "OPTIONS")
+                         (methods "GET") (conj "HEAD")))))
+
 (defn router
   "Build a handler fn: exact [method path] match tried first (always wins
   over a param match, regardless of route declaration order); on a miss,
   scan param routes (paths with `:name` segments) for one whose method and
   segment shape match, capturing param values under :path-params (keyword
   keys, raw undecoded strings). The match path is the request path with any
-  query string (?…) stripped. 404 on a miss. Wildcards remain deferred.
+  query string (?…) stripped. Wildcards remain deferred.
+
+  When no route answers the method: a HEAD request retries the lookup as
+  GET (the handler still sees :method \"HEAD\"; plumeria.core drops the
+  body). Failing that, the methods with a route matching the path decide
+  the answer: none is 404; otherwise OPTIONS gets 204 and any other method
+  405, both with an Allow header listing those methods plus OPTIONS, and
+  HEAD when GET is there. An explicit HEAD or OPTIONS route always wins over
+  these automatic answers.
 
   A route that declares params (has a `:name` segment) is registered ONLY
   as a param route, never also as an exact-table entry for its own literal
@@ -64,17 +104,19 @@
   (let [exact-table  (into {} (map (fn [[m p h]] [[m p] h]) (remove route->param-entry routes)))
         param-routes (vec (keep route->param-entry routes))]
     (fn [req]
-      (let [path       (:path req)
-            q          (str/index-of path "?")
-            match-path (if q (subs path 0 q) path)]
-        (if-let [h (get exact-table [(:method req) match-path])]
-          (h (assoc req :path-params {}))
-          (let [req-segments (path->segments match-path)]
-            (if-let [{:keys [handler] :as hit}
-                     (some (fn [entry]
-                             (when (= (:method entry) (:method req))
-                               (when-let [params (match-param-route entry req-segments)]
-                                 (assoc entry :params params))))
-                           param-routes)]
-              (handler (assoc req :path-params (:params hit)))
-              {:status 404 :body "not found"})))))))
+      (let [method       (:method req)
+            path         (:path req)
+            q            (str/index-of path "?")
+            match-path   (if q (subs path 0 q) path)
+            req-segments (path->segments match-path)
+            hit          (or (find-route exact-table param-routes method match-path req-segments)
+                             (when (= "HEAD" method)
+                               (find-route exact-table param-routes "GET" match-path req-segments)))]
+        (if-let [[handler params] hit]
+          (handler (assoc req :path-params params))
+          (let [methods (path-methods exact-table param-routes match-path req-segments)]
+            (cond
+              (empty? methods)     {:status 404 :body "not found"}
+              (= "OPTIONS" method) {:status 204 :headers {"Allow" (allow-header methods)}}
+              :else                {:status 405 :headers {"Allow" (allow-header methods)}
+                                    :body "method not allowed"})))))))

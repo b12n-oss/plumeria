@@ -10,7 +10,7 @@
   (is (= "home" (:body (app {:method "GET" :path "/"}))))
   (is (= "hi"   (:body (app {:method "POST" :path "/echo" :body "hi"}))))
   (is (= 404    (:status (app {:method "GET" :path "/nope"}))))     ; no path
-  (is (= 404    (:status (app {:method "DELETE" :path "/"}))))      ; method mismatch
+  (is (= 405    (:status (app {:method "DELETE" :path "/"}))))      ; method mismatch
   (is (= "home" (:body (app {:method "GET" :path "/?x=1"}))))         ; query stripped -> matches "/"
   (is (= "hi"   (:body (app {:method "POST" :path "/echo?a=b" :body "hi"})))))
 
@@ -29,7 +29,7 @@
   (is (= 404 (:status (param-app {:method "GET" :path "/users/42/extra"}))))                 ; extra segment
   (is (= 404 (:status (param-app {:method "GET" :path "/users/"}))))                         ; empty segment rejected
   (is (= "user-42" (:body (param-app {:method "GET" :path "/users/42?x=1"}))))               ; query stripped
-  (is (= 404 (:status (param-app {:method "POST" :path "/users/42"}))))                      ; wrong method
+  (is (= 405 (:status (param-app {:method "POST" :path "/users/42"}))))                      ; wrong method
   (is (= {} (:path-params-seen (param-app {:method "GET" :path "/"}))))                      ; exact match (0-seg) -> {}
   (is (= {} (:path-params-seen (param-app {:method "GET" :path "/users/new"}))))             ; exact match (2-seg) -> {}
   (is (= "user-:id" (:body (param-app {:method "GET" :path "/users/:id"})))))                ; a param route's own literal pattern text is never registered as an exact-table entry (final-review fix) -- it still gets matched as a param request, receiving its declared param, instead of silently hitting an exact entry with empty :path-params
@@ -41,6 +41,52 @@
 (deftest exact-beats-param-regardless-of-declaration-order
   (is (= "exact-new" (:body (reordered-app {:method "GET" :path "/users/new"}))))
   (is (= "param-7" (:body (reordered-app {:method "GET" :path "/users/7"})))))
+
+;; ---- HEAD fallback, 405 + Allow, automatic OPTIONS ---------------------------
+(def method-app
+  (r/router [(r/GET "/" (fn [req] {:status 200 :body (str "get " (:method req))}))
+             (r/POST "/" (fn [_] {:status 201 :body "posted"}))
+             (r/GET "/users/:id" (fn [req] {:status 200 :body (str "user " (:id (:path-params req)) " " (:method req))}))
+             (r/PUT "/users/:id" (fn [_] {:status 200 :body "put"}))
+             (r/PATCH "/users/:id" (fn [_] {:status 200 :body "patched"}))
+             (r/DELETE "/items" (fn [_] {:status 204}))
+             (r/GET "/h" (fn [_] {:status 200 :body "get h"}))
+             (r/HEAD "/h" (fn [_] {:status 200 :body "explicit head"}))
+             (r/OPTIONS "/o" (fn [_] {:status 200 :body "explicit options"}))
+             (r/GET "/o" (fn [_] {:status 200 :body "get o"}))]))
+
+(defn- allow [resp] (get-in resp [:headers "Allow"]))
+
+(deftest helpers-build-route-triples
+  (is (= "PATCH"   (first (r/PATCH "/x" identity))))
+  (is (= "HEAD"    (first (r/HEAD "/x" identity))))
+  (is (= "OPTIONS" (first (r/OPTIONS "/x" identity)))))
+
+(deftest head-falls-back-to-get
+  (is (= "get HEAD" (:body (method-app {:method "HEAD" :path "/"}))))                  ; exact GET
+  (is (= "user 7 HEAD" (:body (method-app {:method "HEAD" :path "/users/7"}))))        ; param GET
+  (is (= "explicit head" (:body (method-app {:method "HEAD" :path "/h"}))))            ; explicit HEAD wins
+  (is (= 404 (:status (method-app {:method "HEAD" :path "/nope"}))))
+  (is (= 405 (:status (method-app {:method "HEAD" :path "/items"})))))                 ; no GET to fall back to
+
+(deftest method-mismatch-is-405-with-allow
+  (let [resp (method-app {:method "DELETE" :path "/"})]
+    (is (= 405 (:status resp)))
+    (is (= "method not allowed" (:body resp)))
+    (is (= "GET, HEAD, OPTIONS, POST" (allow resp))))
+  (is (= "GET, HEAD, OPTIONS, PATCH, PUT" (allow (method-app {:method "POST" :path "/users/9"}))))
+  (is (= "DELETE, OPTIONS" (allow (method-app {:method "GET" :path "/items"}))))       ; no GET, so no HEAD
+  (is (= "GET, HEAD, OPTIONS" (allow (method-app {:method "PUT" :path "/h"}))))         ; explicit HEAD not listed twice
+  (is (= 405 (:status (method-app {:method "DELETE" :path "/?q=1"}))))                 ; query stripped
+  (is (= 404 (:status (method-app {:method "DELETE" :path "/nope"})))))                ; no route for the path
+
+(deftest options-answers-automatically
+  (let [resp (method-app {:method "OPTIONS" :path "/users/3"})]
+    (is (= 204 (:status resp)))
+    (is (= "GET, HEAD, OPTIONS, PATCH, PUT" (allow resp))))
+  (is (= "explicit options" (:body (method-app {:method "OPTIONS" :path "/o"}))))     ; explicit route wins
+  (is (= 404 (:status (method-app {:method "OPTIONS" :path "/nope"}))))
+  (is (= 404 (:status (method-app {:method "OPTIONS" :path "*"})))))                   ; asterisk-form not supported
 
 (let [{:keys [fail error]} (run-tests 'plumeria.router-test)]
   (when (pos? (+ fail error)) (System/exit 1)))
