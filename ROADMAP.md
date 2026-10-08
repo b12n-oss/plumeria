@@ -20,7 +20,10 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   router with path params, and streaming responses via chunked transfer-encoding
   with an `sse` Server-Sent Events helper.
 - **Tooling** — `clojure.test` suite (11 namespaces via `bb test`), a `curl`
-  smoke gate, a leak spot-check, and the `bb` task runner.
+  smoke gate, a leak spot-check, and the `bb` task runner. A GitHub Actions
+  workflow (`.github/workflows/ci.yml`) runs `bb doctor`, `bb test` and
+  `bb smoke` on Ubuntu (epoll) and macOS (kqueue) with jolt pinned to 0.8.19,
+  through `jlt-commons/setup-jolt`. Added 2026-10-08; it hasn't run yet.
 
 ## Near-term hardening (small, bounded — from the last review)
 
