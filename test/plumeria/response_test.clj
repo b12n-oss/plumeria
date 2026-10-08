@@ -38,6 +38,14 @@
 (deftest status-501-reason
   (is (str/includes? (response/render {:status 501 :body ""}) "HTTP/1.1 501 Not Implemented\r\n")))
 
+(deftest server-status-reasons-and-unknown-status
+  ;; 408 and 505 are statuses the server itself sends; they rendered as "OK"
+  (is (str/includes? (response/render {:status 408 :body ""}) "HTTP/1.1 408 Request Timeout\r\n"))
+  (is (str/includes? (response/render {:status 505 :body ""}) "HTTP/1.1 505 HTTP Version Not Supported\r\n"))
+  (is (str/includes? (response/render {:status 503 :body ""}) "HTTP/1.1 503 Service Unavailable\r\n"))
+  (is (str/starts-with? (response/render {:status 299 :body ""}) "HTTP/1.1 299 \r\n"))
+  (is (str/starts-with? (response/render-head {:status 299} "close") "HTTP/1.1 299 \r\n")))
+
 (deftest render-connection-arity
   (is (str/includes? (response/render {:body "x"} "keep-alive") "connection: keep-alive\r\n"))
   (is (str/includes? (response/render {:body "x"} "close") "connection: close\r\n"))

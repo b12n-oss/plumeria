@@ -20,9 +20,22 @@
             [plumeria.json :as json]))
 
 (def ^:private reasons
-  {200 "OK" 400 "Bad Request" 404 "Not Found"
-   413 "Payload Too Large" 431 "Request Header Fields Too Large"
-   500 "Internal Server Error" 501 "Not Implemented"})
+  {100 "Continue" 101 "Switching Protocols"
+   200 "OK" 201 "Created" 202 "Accepted" 204 "No Content"
+   301 "Moved Permanently" 302 "Found" 303 "See Other" 304 "Not Modified"
+   307 "Temporary Redirect" 308 "Permanent Redirect"
+   400 "Bad Request" 401 "Unauthorized" 403 "Forbidden" 404 "Not Found"
+   405 "Method Not Allowed" 408 "Request Timeout" 409 "Conflict"
+   413 "Payload Too Large" 415 "Unsupported Media Type" 429 "Too Many Requests"
+   431 "Request Header Fields Too Large"
+   500 "Internal Server Error" 501 "Not Implemented" 502 "Bad Gateway"
+   503 "Service Unavailable" 504 "Gateway Timeout" 505 "HTTP Version Not Supported"})
+
+(defn- status-line
+  "The status line for `status`. A status with no known reason phrase gets an
+  empty one (RFC 9112 §4 allows it) rather than a misleading \"OK\"."
+  [status]
+  (str "HTTP/1.1 " status " " (get reasons status "") "\r\n"))
 
 (defn render-head
   "Status line + header block ending in the blank line, no body, for a
@@ -36,7 +49,7 @@
         base   {"transfer-encoding" "chunked" "connection" connection}
         user-hs (into {} (map (fn [[k v]] [(str/lower-case k) v]) (or headers {})))
         hs     (merge (dissoc user-hs "content-length") base)]
-    (str "HTTP/1.1 " status " " (get reasons status "OK") "\r\n"
+    (str (status-line status)
          (apply str (map (fn [[k v]] (str k ": " v "\r\n")) hs))
          "\r\n")))
 
@@ -52,7 +65,7 @@
          base   {"content-length" (str (alength (.getBytes body "UTF-8"))) "connection" connection}
          user-hs (into {} (map (fn [[k v]] [(str/lower-case k) v]) (or headers {})))
          hs     (merge (dissoc user-hs "transfer-encoding") base)]
-     (str "HTTP/1.1 " status " " (get reasons status "OK") "\r\n"
+     (str (status-line status)
           (apply str (map (fn [[k v]] (str k ": " v "\r\n")) hs))
           "\r\n" body))))
 
