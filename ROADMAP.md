@@ -33,7 +33,7 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
 > jolt-core/libuv lost-wakeup it exposed (below). All near-term hardening
 > (`H.1`–`H.7b`) is now shipped, and `F.2` (streaming) shipped 2026-07-30.
 > `H.8`–`H.13` shipped 2026-10-08. The remaining open items are `H.14`,
-> `F.1`/`F.2b`/`F.4b`/`F.6`/`F.7` and the `A.1`/`A.2` actor track below.
+> `F.1`/`F.2b`/`F.6`/`F.7` and the `A.1`/`A.2` actor track below.
 >
 > The 2026-10-08 port to `jolt.socket` removed the mechanisms `H.5` and `H.7b`'s
 > mitigation relied on (the `jolt.fiber` wakeup permit, the recurring libuv idle
@@ -185,8 +185,8 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   colon-prefixed path segments, e.g. `/users/:id`, captured into a new
   `:path-params` request key with keyword keys and raw undecoded string
   values. Exact matches always win over param matches, regardless of route
-  declaration order. Wildcard/catch-all routes (`/files/*`) remain
-  deferred — see the still-open item below. Design: kept outside this
+  declaration order. Wildcard/catch-all routes were left to
+  `F.4b`, shipped 2026-10-08. Design: kept outside this
   repo.)
 - [x] **`F.4c` · Router: HEAD, 405 and OPTIONS** — (done 2026-10-08) A `HEAD`
   request with no `HEAD` route used to get the router's 404, so `H.9`'s HEAD
@@ -195,9 +195,13 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   answers `405` with an `Allow` header instead of 404, and `OPTIONS` on such a
   path answers `204` with `Allow`; an explicit `HEAD` or `OPTIONS` route wins
   over both. New helpers: `PATCH`, `HEAD`, `OPTIONS`. `OPTIONS *` stays 404.
-- [ ] **`F.4b` · Router: wildcard/catch-all routes** — split out from the
-  original `F.4` line now that named params are done; no `/files/*`-style
-  catch-all yet.
+- [x] **`F.4b` · Router: wildcard/catch-all routes** — (done 2026-10-08) A final
+  `*name` segment captures the rest of the path, one or more segments joined
+  by `/` and left undecoded, under `:path-params {:name …}`; it can follow
+  literal and `:param` segments (`/u/:id/files/*rest`). Exact routes win over
+  param routes, which win over catch-alls, whatever the declaration order.
+  `/files` and `/files/` don't match `/files/*path`. A `*` segment that isn't
+  last, or has no name, throws when the router is built.
 - [x] **`F.5` · JSON decoding** — (done 2026-07-26 — `plumeria.json/decode`,
   a minimal single-pass recursive-descent parser mirroring `encode`'s existing
   style. Objects decode to maps with STRING keys (no keywordize option).

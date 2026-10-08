@@ -15,7 +15,7 @@ flowchart TD
     parse["plumeria.parse<br/>parse-head (request line + headers) + request (+ body)"]
     json["plumeria.json<br/>minimal JSON encode/decode"]
     response["plumeria.response<br/>HTTP/1.1 response renderer (+ json helper)"]
-    router["plumeria.router<br/>routes-as-data dispatch + path params, 404/405 on miss"]
+    router["plumeria.router<br/>routes-as-data dispatch + path params + *catch-all, 404/405 on miss"]
     core["plumeria.core<br/>http-listen: accept loop + a fiber per connection"]
 
     socket --> conn --> core

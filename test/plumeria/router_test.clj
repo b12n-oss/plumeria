@@ -88,5 +88,48 @@
   (is (= 404 (:status (method-app {:method "OPTIONS" :path "/nope"}))))
   (is (= 404 (:status (method-app {:method "OPTIONS" :path "*"})))))                   ; asterisk-form not supported
 
+;; ---- F.4b *splat catch-all routes ----------------------------------------------
+(defn- echo-params [req] {:status 200 :body (pr-str (:path-params req))})
+
+(def splat-app
+  (r/router [(r/GET "/files/*path" echo-params)
+             (r/GET "/files/readme" (fn [_] {:status 200 :body "exact readme"}))
+             (r/GET "/files/:name/info" (fn [_] {:status 200 :body "param info"}))
+             (r/GET "/u/:id/files/*rest" echo-params)
+             (r/PUT "/files/*path" (fn [_] {:status 200 :body "put file"}))]))
+
+(defn- body-of [method path] (:body (splat-app {:method method :path path})))
+
+(deftest splat-captures-the-rest-of-the-path
+  (is (= "{:path \"a.txt\"}" (body-of "GET" "/files/a.txt")))                        ; one segment
+  (is (= "{:path \"a/b/c.txt\"}" (body-of "GET" "/files/a/b/c.txt")))                ; several, raw
+  (is (= "{:path \"a%20b\"}" (body-of "GET" "/files/a%20b?x=1")))                    ; undecoded, query stripped
+  (is (= "{:id \"7\", :rest \"x/y\"}" (body-of "GET" "/u/7/files/x/y")))             ; param then splat
+  (is (= "put file" (body-of "PUT" "/files/a/b")))
+  (is (= "{:path \"a/b\"}" (body-of "HEAD" "/files/a/b"))))                          ; HEAD falls back
+
+(deftest splat-needs-at-least-one-segment
+  (is (= 404 (:status (splat-app {:method "GET" :path "/files"}))))
+  (is (= 404 (:status (splat-app {:method "GET" :path "/files/"}))))
+  (is (= 404 (:status (splat-app {:method "GET" :path "/u//files/x"})))))              ; empty param still rejected
+
+(deftest exact-and-param-beat-splat
+  (is (= "exact readme" (body-of "GET" "/files/readme")))
+  (is (= "param info" (body-of "GET" "/files/x/info")))
+  (let [reordered (r/router [(r/GET "/files/*path" echo-params)
+                             (r/GET "/files/:name" (fn [_] {:status 200 :body "param"}))])]
+    (is (= "param" (:body (reordered {:method "GET" :path "/files/one"}))))
+    (is (= "{:path \"one/two\"}" (:body (reordered {:method "GET" :path "/files/one/two"}))))))
+
+(deftest splat-routes-count-for-405-and-options
+  (let [resp (splat-app {:method "DELETE" :path "/files/a/b"})]
+    (is (= 405 (:status resp)))
+    (is (= "GET, HEAD, OPTIONS, PUT" (allow resp))))
+  (is (= 204 (:status (splat-app {:method "OPTIONS" :path "/files/z"})))))
+
+(deftest bad-splat-patterns-fail-at-build-time
+  (is (thrown? Exception (r/router [(r/GET "/files/*path/more" echo-params)])))       ; not last
+  (is (thrown? Exception (r/router [(r/GET "/files/*" echo-params)]))))               ; no name
+
 (let [{:keys [fail error]} (run-tests 'plumeria.router-test)]
   (when (pos? (+ fail error)) (System/exit 1)))

@@ -1,12 +1,13 @@
 (ns plumeria.router
   "Routes-as-data dispatch. A route is a [method path handler] triple. Path
   segments starting with `:` are params, captured into :path-params on the
-  request map (keyword-keyed); (router routes) builds a handler that
-  dispatches, exact matches always winning over param matches. A HEAD
+  request map (keyword-keyed). A final `*name` segment is a catch-all: it
+  captures the rest of the path (one or more segments, joined by `/`) under
+  :name. (router routes) builds a handler that dispatches, exact matches
+  always winning over param matches and param matches over catch-alls. A HEAD
   request with no HEAD route falls back to the GET route. A path with routes
   but none for the method answers 405 with an Allow header, or 204 with Allow
-  for OPTIONS; a path with no routes at all answers 404. Wildcard routes
-  remain deferred.
+  for OPTIONS; a path with no routes at all answers 404.
 
   Trailing-slash note: exact matches are literal string comparison (`/foo/`
   and `/foo` are different keys), but param matching splits on `/` via
@@ -19,7 +20,8 @@
   to `/users/new` hits the exact handler, but `/users/new/` (trailing slash)
   MISSES the exact table and falls through to the param handler instead,
   with `:path-params {:id \"new\"}` — a different handler entirely, not just
-  a normalized version of the same match."
+  a normalized version of the same match. A catch-all inherits the quirk:
+  `/files/a/` captures \"a\", and `/files/` doesn't match `/files/*path`."
   (:require [clojure.string :as str]))
 
 (defn GET    [path handler] ["GET" path handler])
@@ -31,31 +33,62 @@
 (defn OPTIONS [path handler] ["OPTIONS" path handler])
 
 (defn- param-seg? [seg] (str/starts-with? seg ":"))
+(defn- splat-seg? [seg] (str/starts-with? seg "*"))
 
 (defn- path->segments [path]
-  (str/split path #"/"))
+  (vec (str/split path #"/")))
 
-(defn- route->param-entry [[method path handler]]
-  (when (some param-seg? (path->segments path))
-    {:method method :segments (path->segments path) :handler handler}))
+(defn- check-splat!
+  "Throw unless every `*` segment of the route is named and last."
+  [path segments]
+  (doseq [[i seg] (map-indexed vector segments)]
+    (when (and (splat-seg? seg) (or (= "*" seg) (not= i (dec (count segments)))))
+      (throw (ex-info (str "bad route " path ": a catch-all must be a named *segment, and the last one")
+                      {:path path})))))
+
+(defn- route->param-entry
+  "nil for an all-literal route (it goes in the exact table); else
+  {:method :segments :splat :handler}, where :splat is the catch-all's
+  keyword (its segment removed from :segments) or nil."
+  [[method path handler]]
+  (let [segs (path->segments path)]
+    (check-splat! path segs)
+    (when (some (some-fn param-seg? splat-seg?) segs)
+      (let [splat (when (splat-seg? (peek segs)) (keyword (subs (peek segs) 1)))]
+        {:method method :segments (if splat (pop segs) segs) :splat splat :handler handler}))))
+
+(defn- match-segments
+  "The captured {:param-name value} map when route-segs and req-segs (same
+  length) match segment by segment, else nil. A param needs a non-empty
+  segment."
+  [route-segs req-segs]
+  (reduce (fn [params [route-seg req-seg]]
+            (cond
+              (and (param-seg? route-seg) (seq req-seg))
+              (assoc params (keyword (subs route-seg 1)) req-seg)
+              (= route-seg req-seg) params
+              :else (reduced nil)))
+          {} (map vector route-segs req-segs)))
 
 (defn- match-param-route
   "nil if entry's segment shape doesn't match req-segments; else the
-  captured {:param-name value} map (possibly empty, for an all-literal
-  entry — though route->param-entry only creates entries with >=1 param)."
+  captured params. A catch-all entry matches when its leading segments do
+  and at least one non-empty segment is left over, captured raw (joined by
+  `/`) under its :splat key."
   [entry req-segments]
-  (when (= (count (:segments entry)) (count req-segments))
-    (reduce (fn [params [route-seg req-seg]]
-              (cond
-                (and (param-seg? route-seg) (seq req-seg))
-                (assoc params (keyword (subs route-seg 1)) req-seg)
-                (= route-seg req-seg) params
-                :else (reduced nil)))
-            {} (map vector (:segments entry) req-segments))))
+  (let [segs (:segments entry) n (count segs)]
+    (if-let [splat (:splat entry)]
+      (let [rest-segs (drop n req-segments)]
+        (when (and (> (count req-segments) n) (some seq rest-segs))
+          (when-let [params (match-segments segs (take n req-segments))]
+            (assoc params splat (str/join "/" rest-segs)))))
+      (when (= n (count req-segments))
+        (match-segments segs req-segments)))))
 
 (defn- find-route
   "[handler path-params] for the route answering `method` on the path, or nil:
-  the exact table first, then the param routes in declaration order."
+  the exact table first, then the param routes (catch-alls last, otherwise
+  in declaration order)."
   [exact-table param-routes method match-path req-segments]
   (if-let [h (get exact-table [method match-path])]
     [h {}]
@@ -84,8 +117,10 @@
   over a param match, regardless of route declaration order); on a miss,
   scan param routes (paths with `:name` segments) for one whose method and
   segment shape match, capturing param values under :path-params (keyword
-  keys, raw undecoded strings). The match path is the request path with any
-  query string (?…) stripped. Wildcards remain deferred.
+  keys, raw undecoded strings); catch-all (`*name`) routes are tried after
+  every other param route. The match path is the request path with any
+  query string (?…) stripped. A catch-all that isn't the last segment, or
+  has no name, throws ex-info here, when the router is built.
 
   When no route answers the method: a HEAD request retries the lookup as
   GET (the handler still sees :method \"HEAD\"; plumeria.core drops the
@@ -102,7 +137,8 @@
   path happens to equal the route's own pattern string."
   [routes]
   (let [exact-table  (into {} (map (fn [[m p h]] [[m p] h]) (remove route->param-entry routes)))
-        param-routes (vec (keep route->param-entry routes))]
+        entries      (keep route->param-entry routes)
+        param-routes (into (vec (remove :splat entries)) (filter :splat entries))]
     (fn [req]
       (let [method       (:method req)
             path         (:path req)
