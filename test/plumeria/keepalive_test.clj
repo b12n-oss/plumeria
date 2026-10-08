@@ -5,12 +5,14 @@
   keep-alive loop."
   (:require [clojure.test :refer [deftest is run-tests]]
             [plumeria.core :as http]
+            [plumeria.router :as r]
             [plumeria.test-client :as client]
             [clojure.string :as str]))
 
 (def ^:const PORT 18097)
 (def ^:const HEAD-PORT 18140)                          ; clear of every other test's ports
 (def ^:const TOKENS-PORT 18141)
+(def ^:const ROUTER-PORT 18142)
 
 (deftest two-requests-one-connection
   (future (http/http-listen PORT (fn [req] {:status 200 :body (str "path=" (:path req))})
@@ -96,6 +98,34 @@
       (client/close fd)
       (is (str/includes? resp "served /c"))
       (is (str/includes? resp "served /d")))))
+
+(deftest head-through-the-router
+  ;; A HEAD to a GET route used to be the router's 404. Now it falls back to
+  ;; the GET handler and core drops the body, keeping GET's Content-Length;
+  ;; a 405, an automatic OPTIONS 204 and a GET follow on the same connection
+  ;; to prove the framing held.
+  (future (http/http-listen ROUTER-PORT
+                            (r/router [(r/GET "/r" (fn [_] {:status 200 :body "routed body"}))])
+                            {:idle-ms 5000}))
+  (Thread/sleep 400)
+  (let [fd (client/connect "127.0.0.1" ROUTER-PORT)]
+    (client/set-recv-timeout! fd 2000)
+    (client/send! fd (str "HEAD /r HTTP/1.1\r\nHost: x\r\n\r\n"
+                          "DELETE /r HTTP/1.1\r\nHost: x\r\n\r\n"
+                          "OPTIONS /r HTTP/1.1\r\nHost: x\r\n\r\n"
+                          "GET /r HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+    (let [resp (client/recv-all fd)]
+      (client/close fd)
+      (is (str/starts-with? resp "HTTP/1.1 200 OK\r\n"))
+      (is (str/includes? resp "content-length: 11\r\n"))
+      (is (str/includes? resp "HTTP/1.1 405 Method Not Allowed\r\n"))
+      (is (= 2 (count (re-seq #"allow: GET, HEAD, OPTIONS\r\n" resp))))  ; the 405 and the 204
+      (is (str/includes? resp "HTTP/1.1 204 No Content\r\n"))
+      (let [i (str/index-of resp "204 No Content")]          ; the 204's header block
+        (is (not (str/includes? (subs resp i (str/index-of resp "\r\n\r\n" i)) "content-length"))))
+      (is (= 1 (count (re-seq #"routed body" resp))))       ; only the GET carries it
+      (is (str/ends-with? resp "\r\n\r\nrouted body"))
+      (is (= 4 (count (re-seq #"HTTP/1\.1 " resp)))))))
 
 ;; ALWAYS exit (the server future never returns) — 0 on success, 1 on failure.
 (let [{:keys [fail error]} (run-tests 'plumeria.keepalive-test)]

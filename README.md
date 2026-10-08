@@ -42,7 +42,7 @@ flowchart TD
     parse["plumeria.parse<br/>pure request parser (request line + headers + body)"]
     json["plumeria.json<br/>minimal JSON encode/decode"]
     response["plumeria.response<br/>pure HTTP/1.1 response renderer (+ json helper)"]
-    router["plumeria.router<br/>routes-as-data dispatch + path params, 404 on miss"]
+    router["plumeria.router<br/>routes-as-data dispatch + path params + *catch-all, 404/405 on miss"]
     core["plumeria.core<br/>http-listen: a fiber per connection, keep-alive loop + idle window, request deadline + size limits"]
 
     socket --> conn --> core
@@ -99,9 +99,7 @@ done
 
 Chunked transfer-encoding *request bodies* (a chunked request is currently
 rejected with `501`; response-side streaming is supported — see Layers above),
-WebSocket upgrade, a supervised worker pool, TLS (`https://`), and
-wildcard/catch-all routes (named path params — `/users/:id` — are supported;
-the router doesn't yet have a `/files/*`-style catch-all).
+WebSocket upgrade, a supervised worker pool, and TLS (`https://`).
 
 Request framing is hardened against smuggling (RFC-7230 §3.3.3: `Transfer-Encoding`
 → `501`, invalid/duplicate `Content-Length` → `400`; a non-`tchar` header

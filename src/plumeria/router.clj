@@ -1,9 +1,13 @@
 (ns plumeria.router
   "Routes-as-data dispatch. A route is a [method path handler] triple. Path
   segments starting with `:` are params, captured into :path-params on the
-  request map (keyword-keyed); (router routes) builds a handler that
-  dispatches, exact matches always winning over param matches, 404 on a
-  miss. Wildcard routes remain deferred.
+  request map (keyword-keyed). A final `*name` segment is a catch-all: it
+  captures the rest of the path (one or more segments, joined by `/`) under
+  :name. (router routes) builds a handler that dispatches, exact matches
+  always winning over param matches and param matches over catch-alls. A HEAD
+  request with no HEAD route falls back to the GET route. A path with routes
+  but none for the method answers 405 with an Allow header, or 204 with Allow
+  for OPTIONS; a path with no routes at all answers 404.
 
   Trailing-slash note: exact matches are literal string comparison (`/foo/`
   and `/foo` are different keys), but param matching splits on `/` via
@@ -16,44 +20,129 @@
   to `/users/new` hits the exact handler, but `/users/new/` (trailing slash)
   MISSES the exact table and falls through to the param handler instead,
   with `:path-params {:id \"new\"}` — a different handler entirely, not just
-  a normalized version of the same match."
+  a normalized version of the same match. A catch-all inherits the quirk:
+  `/files/a/` captures \"a\", and `/files/` doesn't match `/files/*path`,
+  so a shorter catch-all such as `/*all` answers `/files/` with
+  {:all \"files\"}."
   (:require [clojure.string :as str]))
 
 (defn GET    [path handler] ["GET" path handler])
 (defn POST   [path handler] ["POST" path handler])
 (defn PUT    [path handler] ["PUT" path handler])
 (defn DELETE [path handler] ["DELETE" path handler])
+(defn PATCH  [path handler] ["PATCH" path handler])
+(defn HEAD   [path handler] ["HEAD" path handler])
+(defn OPTIONS [path handler] ["OPTIONS" path handler])
 
 (defn- param-seg? [seg] (str/starts-with? seg ":"))
+(defn- splat-seg?
+  "A catch-all segment: `*` then a name starting with a letter. Anything else
+  that starts with `*` other than a bare `*` (say `*.js`) stays a literal."
+  [seg]
+  (boolean (re-matches #"\*[A-Za-z].*" seg)))
 
 (defn- path->segments [path]
-  (str/split path #"/"))
+  (vec (str/split path #"/")))
 
-(defn- route->param-entry [[method path handler]]
-  (when (some param-seg? (path->segments path))
-    {:method method :segments (path->segments path) :handler handler}))
+(defn- check-splat!
+  "Throw unless every `*` segment of the route is named and last."
+  [path segments]
+  (doseq [[i seg] (map-indexed vector segments)]
+    (when (or (= "*" seg) (and (splat-seg? seg) (not= i (dec (count segments)))))
+      (throw (ex-info (str "bad route " path ": a catch-all must be a named *segment, and the last one")
+                      {:path path})))))
+
+(defn- route->param-entry
+  "nil for an all-literal route (it goes in the exact table); else
+  {:method :segments :splat :handler}, where :splat is the catch-all's
+  keyword (its segment removed from :segments) or nil."
+  [[method path handler]]
+  (let [segs (path->segments path)]
+    (check-splat! path segs)
+    (when (some (some-fn param-seg? splat-seg?) segs)
+      (let [splat (when (splat-seg? (peek segs)) (keyword (subs (peek segs) 1)))]
+        {:method method :segments (if splat (pop segs) segs) :splat splat :handler handler}))))
+
+(defn- match-segments
+  "The captured {:param-name value} map when route-segs and req-segs (same
+  length) match segment by segment, else nil. A param needs a non-empty
+  segment."
+  [route-segs req-segs]
+  (reduce (fn [params [route-seg req-seg]]
+            (cond
+              (and (param-seg? route-seg) (seq req-seg))
+              (assoc params (keyword (subs route-seg 1)) req-seg)
+              (= route-seg req-seg) params
+              :else (reduced nil)))
+          {} (map vector route-segs req-segs)))
 
 (defn- match-param-route
   "nil if entry's segment shape doesn't match req-segments; else the
-  captured {:param-name value} map (possibly empty, for an all-literal
-  entry — though route->param-entry only creates entries with >=1 param)."
+  captured params. A catch-all entry matches when its leading segments do
+  and the rest starts with a non-empty segment, captured raw (joined by
+  `/`) under its :splat key. Interior empty segments stay (`a//b`), but a
+  leading one would make the capture start with `/`, so it doesn't match."
   [entry req-segments]
-  (when (= (count (:segments entry)) (count req-segments))
-    (reduce (fn [params [route-seg req-seg]]
-              (cond
-                (and (param-seg? route-seg) (seq req-seg))
-                (assoc params (keyword (subs route-seg 1)) req-seg)
-                (= route-seg req-seg) params
-                :else (reduced nil)))
-            {} (map vector (:segments entry) req-segments))))
+  (let [segs (:segments entry) n (count segs)]
+    (if-let [splat (:splat entry)]
+      (let [rest-segs (drop n req-segments)]
+        (when (seq (first rest-segs))
+          (when-let [params (match-segments segs (take n req-segments))]
+            (assoc params splat (str/join "/" rest-segs)))))
+      (when (= n (count req-segments))
+        (match-segments segs req-segments)))))
+
+(defn- find-route
+  "[handler path-params] for the route answering one of `methods` on the path,
+  or nil. Tiers in order: the exact table, the param routes, the catch-alls;
+  within a tier `methods` are tried in order (HEAD before its GET fallback),
+  then routes in declaration order. So a better-matching GET route beats an
+  explicit HEAD route in a lower tier, as it would for a GET."
+  [exact-table tiers methods match-path req-segments]
+  (or (some (fn [m] (when-let [h (get exact-table [m match-path])] [h {}])) methods)
+      (some (fn [tier]
+              (some (fn [m]
+                      (some (fn [entry]
+                              (when (= (:method entry) m)
+                                (when-let [params (match-param-route entry req-segments)]
+                                  [(:handler entry) params])))
+                            tier))
+                    methods))
+            tiers)))
+
+(defn- path-methods
+  "The set of methods that have a route matching the path."
+  [exact-table tiers match-path req-segments]
+  (into (into #{} (keep (fn [[[m p] _]] (when (= p match-path) m))) exact-table)
+        (keep (fn [entry] (when (match-param-route entry req-segments) (:method entry))))
+        (apply concat tiers)))
+
+(defn- allow-header
+  "The Allow value for `methods`: OPTIONS always (the router answers it), HEAD
+  whenever GET is there (HEAD falls back to GET), sorted."
+  [methods]
+  (str/join ", " (sort (cond-> (conj methods "OPTIONS")
+                         (methods "GET") (conj "HEAD")))))
 
 (defn router
   "Build a handler fn: exact [method path] match tried first (always wins
   over a param match, regardless of route declaration order); on a miss,
   scan param routes (paths with `:name` segments) for one whose method and
   segment shape match, capturing param values under :path-params (keyword
-  keys, raw undecoded strings). The match path is the request path with any
-  query string (?…) stripped. 404 on a miss. Wildcards remain deferred.
+  keys, raw undecoded strings); catch-all (`*name`) routes are tried after
+  every other param route. The match path is the request path with any
+  query string (?…) stripped. A catch-all that isn't the last segment, or
+  has no name, throws ex-info here, when the router is built.
+
+  A HEAD request with no HEAD route falls back to the GET route, tier by
+  tier: an explicit HEAD route wins over a GET route in the same tier, and a
+  GET route in a higher tier wins over a HEAD route in a lower one (the
+  handler still sees :method \"HEAD\"; plumeria.core drops the body). When no
+  route answers, the methods with a route matching the path decide
+  the answer: none is 404; otherwise OPTIONS gets 204 and any other method
+  405, both with an Allow header listing those methods plus OPTIONS, and
+  HEAD when GET is there. An explicit HEAD or OPTIONS route always wins over
+  these automatic answers.
 
   A route that declares params (has a `:name` segment) is registered ONLY
   as a param route, never also as an exact-table entry for its own literal
@@ -62,19 +151,22 @@
   path happens to equal the route's own pattern string."
   [routes]
   (let [exact-table  (into {} (map (fn [[m p h]] [[m p] h]) (remove route->param-entry routes)))
-        param-routes (vec (keep route->param-entry routes))]
+        entries      (keep route->param-entry routes)
+        tiers        [(vec (remove :splat entries)) (vec (filter :splat entries))]]
     (fn [req]
-      (let [path       (:path req)
-            q          (str/index-of path "?")
-            match-path (if q (subs path 0 q) path)]
-        (if-let [h (get exact-table [(:method req) match-path])]
-          (h (assoc req :path-params {}))
-          (let [req-segments (path->segments match-path)]
-            (if-let [{:keys [handler] :as hit}
-                     (some (fn [entry]
-                             (when (= (:method entry) (:method req))
-                               (when-let [params (match-param-route entry req-segments)]
-                                 (assoc entry :params params))))
-                           param-routes)]
-              (handler (assoc req :path-params (:params hit)))
-              {:status 404 :body "not found"})))))))
+      (let [method       (:method req)
+            path         (:path req)
+            q            (str/index-of path "?")
+            match-path   (if q (subs path 0 q) path)
+            req-segments (path->segments match-path)
+            hit          (find-route exact-table tiers
+                                     (if (= "HEAD" method) ["HEAD" "GET"] [method])
+                                     match-path req-segments)]
+        (if-let [[handler params] hit]
+          (handler (assoc req :path-params params))
+          (let [methods (path-methods exact-table tiers match-path req-segments)]
+            (cond
+              (empty? methods)     {:status 404 :body "not found"}
+              (= "OPTIONS" method) {:status 204 :headers {"Allow" (allow-header methods)}}
+              :else                {:status 405 :headers {"Allow" (allow-header methods)}
+                                    :body "method not allowed"})))))))
