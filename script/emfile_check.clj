@@ -30,6 +30,8 @@
   (Thread/sleep 1500)                           ; past the longest accept backoff
   (let [after (get-ok?)]
     (println "before:" before "· held:" (count held) "· after freeing:" after)
-    (if (and before after (< (count held) 1000))
+    ;; held > 10: the fds really ran out under load, not at the first connect;
+    ;; held < 1000: they ran out at all (the ulimit took effect)
+    (if (and before after (< 10 (count held) 1000))
       (do (println "EMFILE-CHECK OK") (System/exit 0))
       (do (println "EMFILE-CHECK FAILED") (System/exit 1)))))
