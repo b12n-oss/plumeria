@@ -62,15 +62,23 @@ Two consequences follow, and both are rules for anyone changing this code:
 
 `plumeria.core/serve-connection` runs a per-connection **loop**, not a
 single request: `plumeria.conn/read-head!` (a complete request head, up
-to the terminating CRLFCRLF) → `plumeria.parse/parse-head` →
+to the terminating CRLFCRLF) → `plumeria.parse/parse-head` (which builds the Ring keys `:request-method`,
+`:uri`, `:query-string`, `:protocol` and `:headers`) →
 `plumeria.parse/frame-body` (the RFC-7230 §3.3.3 body-framing decision —
 a non-`tchar` header field-name (or empty) → `400`, a bare `CR`/`LF` anywhere in
 the head → `400`, `Transfer-Encoding` → `501`, invalid/duplicate `Content-Length`
 → `400`, else a byte length; header lines are split on the first colon by a shared
 `parse-header-line`, so a no-OWS `Content-Length:5` parses correctly) → (if a
-body) `conn/read-body!` → the handler →
-`plumeria.response/render` → write → either read the next request
-(keep-alive) or close. Framing — turning the stream of `socket/read!` chunks into
+body) `conn/read-body!` → `core` adds the socket-derived keys (`:scheme`,
+`:server-port`, `:server-name`, `:remote-addr`) and wraps the bytes as `:body`, a
+`ByteArrayInputStream` → the handler → a dispatch on
+`plumeria.response/body-kind` → write → either read the next request
+(keep-alive) or close. The body kind picks the writer: a `File` goes out with
+its length as `Content-Length`, an `InputStream` or a sequential collection is
+written as chunks (or close-delimited for HTTP/1.0), and everything else is
+rendered whole by `render-bytes`. A `:stream` fn in the response map takes the
+chunked path too. An `InputStream` body is closed in a `finally`, whichever way
+the response ended. Framing — turning the stream of `socket/read!` chunks into
 "one complete request, keep the leftover bytes for the next one" — lives
 entirely in `conn`, not in `core`.
 

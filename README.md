@@ -22,7 +22,7 @@ Written in **Clojure on the Jolt runtime (Chez Scheme)**, not the JVM.
     (fn [req]
       {:status 200
        :headers {"Content-Type" "text/plain"}
-       :body (str "you asked for " (:path req) "\n")})))
+       :body (str "you asked for " (:uri req) "\n")})))
 ;; $ curl http://127.0.0.1:18090/hi   ->   you asked for /hi
 ;; http-listen returns at once. (stop!) stops accepting, lets in-flight requests
 ;; finish, closes idle connections, and returns once they are all gone.
@@ -65,6 +65,62 @@ is preserved. An HTTP/1.0 client has no chunked coding, so it gets the raw
 bytes with `Connection: close`, and the body ends when the connection closes.
 A thin `response/sse` Server-Sent Events helper is available on top.
 
+## Requests and responses
+
+Handlers speak [Ring](https://github.com/ring-clojure/ring/blob/master/SPEC.md).
+The request map has these keys:
+
+| key | value |
+|---|---|
+| `:request-method` | lower-cased keyword: `:get`, `:post`, `:purge` |
+| `:uri` | the target up to the first `?`, raw (not percent-decoded); an absolute-form target is reduced to its path |
+| `:query-string` | the text after the first `?`, or `nil` without one |
+| `:protocol` | `"HTTP/1.1"` or `"HTTP/1.0"` |
+| `:scheme` | `:http` |
+| `:headers` | `{lower-cased-name value}`; repeated header lines are joined with `","` (Cookie included, as ring-jetty does) |
+| `:server-port`, `:server-name`, `:remote-addr` | from the accepted socket and the `Host` header (`"localhost"` without one) |
+| `:body` | always a `java.io.ByteArrayInputStream` over the raw bytes, empty when there is no body |
+
+So a handler reads a JSON body with `(json/decode (slurp (:body req)))`.
+`plumeria.router` adds `:path-params`, percent-decoded as UTF-8 (a bad escape
+answers `400`). Plumeria doesn't parse query strings or forms; ring-core's
+middleware does (below).
+
+A response is `{:status :headers :body}`. A header value may be a collection,
+which goes out as one line per element (`"Set-Cookie" ["a=1" "b=2"]`). The
+`:body` decides the framing:
+
+| `:body` | sent as |
+|---|---|
+| `nil`, a String, a `byte[]` | `Content-Length` (Strings as UTF-8) |
+| `java.io.File` | `Content-Length` from `.length`, streamed in 64 KB slices; a file that can't be opened answers `500` |
+| `java.io.InputStream` | chunked (HTTP/1.1) or close-delimited (HTTP/1.0), read in 64 KB slices |
+| a seq, list or vector of Strings and `byte[]`s | chunked or close-delimited, one chunk per element |
+| anything else | `Content-Length`, via `str` |
+
+The server closes an `InputStream` body on every path, including `HEAD`, `204`
+and a failed write. The `:stream` extension described above still works.
+
+### Ring middleware on Jolt
+
+ring-core 1.15.3 runs on Jolt. `wrap-params` and `wrap-keyword-params` are
+tested against a real server in `ring_compat_test`. Plumeria itself doesn't
+depend on ring-core; add it to your own `deps.edn`:
+
+```clojure
+{:deps {ring/ring-core  {:git/url "https://github.com/ring-clojure/ring"
+                         :git/sha "fd08dd8d905bc8062866cfec938c8cbf65afc7b0"
+                         :deps/root "ring-core"}
+        ring/ring-codec {:git/url "https://github.com/ring-clojure/ring-codec"
+                         :git/sha "1b2bdf11bcd057720141124e5f33c6f3e2a46790"}}}
+```
+
+Anything that needs `java.util.Locale` fails on Jolt today. That rules out
+`ring.middleware.cookies` and `ring.util.response/file-response`; return a
+`java.io.File` as the `:body` instead. Because repeated request headers are
+joined with `","`, a client that sends several `Cookie` lines gives a handler
+one comma-joined value.
+
 ## Run it
 
 With [Babashka](https://babashka.org/) (`bb`) — the task wrappers handle the
@@ -91,10 +147,13 @@ jolt -m hello-server       # demo server; curl http://127.0.0.1:18090/hi
 jolt -m routed-server      # routing + JSON demo; curl http://127.0.0.1:18090/json
 
 # test suite (absolute paths + JOLT_PWD, so a source-mode bin/jolt, which
-# cd's into its checkout, still finds this project)
-for t in socket parse response conn json router keepalive framing stream sse lifecycle; do
+# cd's into its checkout, still finds this project; `bb test` does all of
+# this, including the -A:test flag ring_compat needs)
+for t in socket parse request response conn json router keepalive framing stream body sse lifecycle; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
+# ring_compat pulls ring-core, a test-only git dep, so it runs with -A:test
+JOLT_PWD="$PWD" JOLT_QUIET=1 jolt -A:test run "$PWD/test/plumeria/ring_compat_test.clj"
 ```
 </details>
 

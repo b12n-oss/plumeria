@@ -22,18 +22,22 @@ If you use [Babashka](https://babashka.org/), `bb doctor` checks that your
 
 ```sh
 cd plumeria
-bb test                              # all 11 namespaces
+bb test                              # all 14 namespaces
 bb test socket                       # just one
 ```
 
 Without `bb`, run each test file with `jolt run`. Pass an absolute path and set
 `JOLT_PWD="$PWD"`, so that a source-mode `bin/jolt` (which changes into its own
-checkout) still finds this repo's `deps.edn`:
+checkout) still finds this repo's `deps.edn`. One namespace, `ring_compat`,
+pulls ring-core (a test-only git dep) and needs `-A:test`; `bb test` adds that
+flag for you.
 
 ```sh
-for t in socket parse response conn json router keepalive framing stream sse lifecycle; do
+for t in socket parse request response conn json router keepalive framing stream body sse lifecycle; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
+# ring_compat pulls ring-core, a test-only git dep, so it runs with -A:test
+JOLT_PWD="$PWD" JOLT_QUIET=1 jolt -A:test run "$PWD/test/plumeria/ring_compat_test.clj"
 # each prints: Ran N tests. ... 0 failures, 0 errors.
 ```
 
@@ -82,7 +86,10 @@ jolt -m routed-server
 # curl http://127.0.0.1:18090/json   -> {"ok":true,"items":[1,2,3]}
 ```
 
-See `examples/routed_server.clj`. `http-listen` takes an opts map
+A handler gets a Ring request map (`:request-method`, `:uri`,
+`:query-string`, `:headers`, and a `:body` that is an `InputStream`), so
+`(fn [req] {:status 200 :body (str "you asked for " (:uri req))})` is a whole
+handler. See `examples/routed_server.clj`. `http-listen` takes an opts map
 (`{:max-head :max-body :idle-ms :request-ms :max-requests :write-ms
 :max-connections :drain-ms}`) to tune the defaults. It returns at once with a
 stop fn. Calling it stops accepting, lets in-flight requests finish, closes
