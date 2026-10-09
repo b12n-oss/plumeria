@@ -107,8 +107,8 @@
   file's length as Content-Length, then the file in WRITE-SLICE slices through
   `send!`. A file that can't be opened gets the 500/close fallback and answers
   false. Answers true only if every send succeeded and the file held as many
-  bytes as its length said and could read them (a short or failed read leaves
-  the response short, so the caller must close; see pump!). A HEAD request or a bodyless status sends the head alone."
+  bytes as its length said and could read them (a short or failed read
+  leaves the response short, so the caller must close; see pump!). A HEAD request or a bodyless status sends the head alone."
   [send! resp connection head?]
   (let [^java.io.File f (:body resp)
         in (try (java.io.FileInputStream. f) (catch Exception _ nil))]

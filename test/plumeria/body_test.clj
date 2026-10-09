@@ -17,6 +17,16 @@
     (is (true? (#'http/pump! (collecting-send sent) in 200)))
     (is (= (vec (map unchecked-byte (range 200))) (vec (apply concat @sent))))))
 
+(deftest pump-spans-slices-byte-exact
+  ;; more than two WRITE-SLICEs of non-repeating bytes, so an offset slip in
+  ;; any slice shows up
+  (let [n    (+ (* 2 65536) 1000)
+        src  (byte-array (map #(unchecked-byte (mod % 251)) (range n)))
+        sent (atom [])]
+    (is (true? (#'http/pump! (collecting-send sent) (java.io.ByteArrayInputStream. src) n)))
+    (is (= 3 (count @sent)))
+    (is (= (vec src) (vec (apply concat @sent))))))
+
 (deftest pump-short-stream-is-false
   ;; the file held fewer bytes than the Content-Length already sent
   (is (false? (#'http/pump! (collecting-send (atom [])) (java.io.ByteArrayInputStream. (byte-array 10)) 20))))

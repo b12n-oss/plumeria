@@ -34,8 +34,9 @@
      (try
        (.setSoTimeout s (int (max 0 timeout-ms)))
        (let [n (.read (.getInputStream s) buf)]
-         ;; System/arraycopy, not Arrays/copyOf: on jolt 0.8.20 copyOf costs
-         ;; about 1 ms per 64 KB, arraycopy a few microseconds (2026-10-09)
+         ;; System/arraycopy, not Arrays/copyOf: on jolt 0.8.20, warmed up,
+         ;; copyOf costs about 1.2 ms per 64 KB and byte-array + arraycopy
+         ;; about 4 us (2026-10-09; cold, the first calls run far slower)
          (if (pos? n)
            (let [out (byte-array n)] (System/arraycopy buf 0 out 0 n) out)
            :eof))
