@@ -1,8 +1,10 @@
 (ns plumeria.lifecycle-test
-  "H.12/H.13 gate: the write timeout, the connection cap and the stop fn's
-  graceful drain, each against a real http-listen on its own port."
+  "H.12/H.13/H.14 gate: the write timeout, the connection cap, the stop fn's
+  graceful drain, and the accept loop outliving a failed accept, each against
+  a real http-listen on its own port."
   (:require [clojure.test :refer [deftest is run-tests]]
             [plumeria.core :as http]
+            [plumeria.socket :as socket]
             [plumeria.test-client :as client]
             [clojure.string :as str])
   (:import (java.net Socket)
@@ -168,6 +170,33 @@
       (is (false? drained))
       (is (not (str/includes? resp "late")))
       (is (< ms 1500)))))
+
+(deftest accept-loop-survives-failed-accepts
+  ;; H.14: accept! answering :failed (EMFILE and the like) used to end the
+  ;; accept loop, so the server never took another connection. Three failures
+  ;; first, then the real accept: the request must still be served, and stop!
+  ;; must still end the loop and drain.
+  ;; A :failed must not be mistaken for a client either: closing one would
+  ;; mean the loop had registered and served it as a connection.
+  (let [port       (+ PORT 5)
+        real       socket/accept!
+        real-close socket/close!
+        fails      (atom 3)
+        bogus      (atom 0)]
+    (with-redefs [socket/accept! (fn [ss]
+                                   (if (pos? (swap! fails dec))
+                                     :failed
+                                     (real ss)))
+                  socket/close!  (fn [s]
+                                   (when (keyword? s) (swap! bogus inc))
+                                   (real-close s))]
+      (let [stop! (http/http-listen port (fn [_] {:status 200 :body "still here"}))]
+        (Thread/sleep 400)
+        (let [resp (fresh-get port)]
+          (is (str/includes? resp "still here"))
+          (is (<= @fails 0))
+          (is (zero? @bogus))
+          (is (true? (stop! 1000))))))))
 
 ;; ALWAYS exit: the servers' accept-loop fibers would otherwise keep the
 ;; process alive. 0 on success, 1 on failure.

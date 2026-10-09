@@ -1,12 +1,13 @@
 (ns plumeria.socket-test
   "The socket layer under the HTTP server: an echo round trip on fibers with
   several clients at once, a timed-out read answering :eof on time, :eof when
-  the peer closes, accept! once the server socket is closed, and write! on a
-  closed socket."
+  the peer closes, accept! once the server socket is closed (nil) or on any
+  other failure (:failed), and write! on a closed socket."
   (:require [clojure.test :refer [deftest is run-tests]]
             [plumeria.socket :as socket]
             [plumeria.test-client :as client]
-            [jolt.fibers :as fib]))
+            [jolt.fibers :as fib])
+  (:import (java.net ServerSocket)))
 
 (defn- echo-server
   "A server socket whose accept loop runs on a fiber, echoing one read per
@@ -16,7 +17,7 @@
     (fib/spawn
      (fn []
        (loop []
-         (when-let [c (socket/accept! ss)]
+         (when-let [c (socket/accept! ss)]           ; nil once closed; :failed doesn't happen here
            (fib/spawn (fn []
                         (let [r (socket/read! c 2000)]
                           (when (bytes? r) (socket/write! c r))
@@ -58,6 +59,14 @@
     (client/close c)
     (is (= :eof (socket/read! srv 2000)))
     (socket/close! srv) (socket/close! ss)))
+
+(deftest a-failed-accept-on-an-open-listener-is-failed
+  ;; H.14: an unbound ServerSocket's accept throws while the socket is still
+  ;; open, which stands in for EMFILE (jolt keeps the errno to itself).
+  (let [ss (ServerSocket.)]
+    (is (= :failed (socket/accept! ss)))
+    (socket/close! ss)
+    (is (nil? (socket/accept! ss)))))
 
 (deftest accept-after-close-is-nil
   (let [ss (socket/listen! "127.0.0.1" 0)]

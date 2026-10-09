@@ -21,6 +21,10 @@
 (def ^:const WRITE-MS 30000)
 (def ^:const MAX-CONNECTIONS 1024)
 (def ^:const DRAIN-MS 10000)
+;; H.14: the accept loop's backoff after a failed accept, doubling from the
+;; first to the cap and reset by the next connection.
+(def ^:private ^:const ACCEPT-BACKOFF-MS 10)
+(def ^:private ^:const ACCEPT-BACKOFF-MAX-MS 1000)
 
 (defn- write-resp!
   "Render `resp` with the given Connection value and write it with `send!` (a
@@ -258,6 +262,25 @@
             false)
         :else (do (Thread/sleep 10) (recur))))))
 
+(defn- admit!
+  "Take an accepted `client`: refuse it past :max-connections, else register
+  it under a fresh id and serve it on its own fiber."
+  [client ids handler opts server]
+  (if (>= (count @(:conns server)) (:max-connections opts))
+    (refuse! client)
+    (let [id    (swap! ids inc)
+          entry {:client client :window (atom nil) :write-until (atom nil)}
+          drop! (fn [] (swap! (:conns server) dissoc id) (socket/close! client))]
+      ;; register, THEN check :stopping: a drain! that has already
+      ;; seen the registry empty and returned set :stopping first,
+      ;; so a connection accepted around it is closed here rather
+      ;; than served after stop! reported everything drained
+      (swap! (:conns server) assoc id entry)
+      (if @(:stopping server)
+        (drop!)
+        (try (serve-connection id entry handler opts server)
+             (catch Exception _ (drop!)))))))
+
 (defn http-listen
   "Listen on `port` and serve each connection with (handler req) on its own
   fiber, keep-alive by HTTP/1.1 rules. `opts` may set :max-head :max-body
@@ -285,23 +308,19 @@
      (start-reaper! server (:write-ms opts))
      (fib/spawn
       (fn []
-        (loop []
-          (when-let [client (socket/accept! ss)]
-            (if (>= (count @(:conns server)) (:max-connections opts))
-              (refuse! client)
-              (let [id    (swap! ids inc)
-                    entry {:client client :window (atom nil) :write-until (atom nil)}
-                    drop! (fn [] (swap! (:conns server) dissoc id) (socket/close! client))]
-                ;; register, THEN check :stopping: a drain! that has already
-                ;; seen the registry empty and returned set :stopping first,
-                ;; so a connection accepted around it is closed here rather
-                ;; than served after stop! reported everything drained
-                (swap! (:conns server) assoc id entry)
-                (if @(:stopping server)
-                  (drop!)
-                  (try (serve-connection id entry handler opts server)
-                       (catch Exception _ (drop!))))))
-            (recur)))))
+        (loop [backoff ACCEPT-BACKOFF-MS]
+          (let [client (socket/accept! ss)]
+            (cond
+              (nil? client) nil                 ; the listener closed: stop! ran
+              ;; out of fds, or a connection aborted before we took it: wait and
+              ;; retry rather than end the loop (H.14). The pending connection
+              ;; stays in the kernel backlog until an accept succeeds.
+              (= :failed client)
+              (do (Thread/sleep backoff)
+                  (recur (min ACCEPT-BACKOFF-MAX-MS (* 2 backoff))))
+              :else
+              (do (admit! client ids handler opts server)
+                  (recur ACCEPT-BACKOFF-MS)))))))
      (fn stop!
        ([] (stop! (:drain-ms opts)))
        ([drain-ms] (drain! ss server drain-ms))))))

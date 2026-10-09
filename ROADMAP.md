@@ -35,7 +35,7 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
 > 2026-07-26**, unblocked by a recurring-idle-timer retry mitigation for the
 > jolt-core/libuv lost-wakeup it exposed (below). All near-term hardening
 > (`H.1`–`H.7b`) is now shipped, and `F.2` (streaming) shipped 2026-07-30.
-> `H.8`–`H.13` shipped 2026-10-08. The remaining open items are `H.14`,
+> `H.8`–`H.14` shipped 2026-10-08. The remaining open items are
 > `F.1`/`F.6`/`F.7` and the `A.1`/`A.2` actor track below.
 >
 > The 2026-10-08 port to `jolt.socket` removed the mechanisms `H.5` and `H.7b`'s
@@ -143,15 +143,19 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   just as it's closed loses that request, which HTTP clients retry for
   idempotent methods; so does one whose bytes are still in the kernel buffer,
   unread. A connection accepted while the drain runs is closed at once rather
-  than served. Known gap: `socket/accept!` answers nil on any failure,
-  so an `EMFILE` (out of descriptors) ends the accept loop instead of being
-  retried. That gap is now `H.14`.
-- [ ] **`H.14` · Keep accepting after a transient `accept` failure.** Split out
-  of `H.13`'s known gap. `socket/accept!` answers nil on any failure, and the
-  accept loop reads nil as "the listening socket closed", so one `EMFILE` (out
-  of file descriptors) or `ECONNABORTED` stops the server accepting for good,
-  with nothing logged. `accept!` should tell a closed listener apart from a
-  failed accept, and the loop should back off and retry the second.
+  than served. Its known gap, an `EMFILE` ending the accept loop, was split
+  out as `H.14` and is fixed.
+- [x] **`H.14` · Keep accepting after a transient `accept` failure.** (done
+  2026-10-08) `socket/accept!` used to answer nil on any failure, and the
+  accept loop read nil as "the listening socket closed", so one `EMFILE` (out
+  of file descriptors) stopped the server accepting for good while it kept
+  serving the connections it had. `accept!` now answers nil only once the
+  listener is closed and `:failed` otherwise (jolt doesn't expose the errno),
+  and the loop retries a `:failed` after a backoff that doubles from 10 ms to
+  1 s and resets on the next connection. The retries aren't reported anywhere
+  yet; that waits for an error hook. `bb emfile-check` (also in CI) runs the
+  server out of fds under `ulimit -n 64`, frees them, and checks a new
+  connection is served; it failed before this fix.
 
 ## HTTP feature completeness (deferred by the arc's scope)
 

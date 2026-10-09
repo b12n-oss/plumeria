@@ -63,3 +63,8 @@ jobs:
       # Starts the hello server on :18090 and curls it.
       - name: Smoke
         run: bb smoke
+
+      # Runs the server out of fds under `ulimit -n 64`, frees them, and checks
+      # it still accepts (H.14).
+      - name: EMFILE check
+        run: bb emfile-check

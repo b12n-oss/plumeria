@@ -10,6 +10,7 @@
 ;;   bb test socket     run one test ns (socket | parse | response | conn | ...)
 ;;   bb smoke           end-to-end curl gate  (=> HTTP-SMOKE OK)
 ;;   bb leak-check      200-request RSS-stability spot-check
+;;   bb emfile-check    the server keeps accepting after running out of fds (H.14)
 ;;   bb serve           run the demo hello server on :18090 (Ctrl-C to stop)
 ;;   bb eval "(+ 1 2)"  evaluate a Jolt form
 ;;   bb repl            start a Jolt REPL with this project on the path
@@ -120,6 +121,14 @@
          (finally
            (destroy-tree proc)))))}
 
+  emfile-check
+  {:doc "Run out of fds under a low ulimit, free them, assert new connections are still served."
+   :task (do
+           (check-jolt!)
+           (let [{:keys [exit]} (shell {:extra-env {"JOLT" jolt} :continue true}
+                                       "bash" "script/emfile-check.sh")]
+             (System/exit exit)))}
+
   ;; ─────────────────────────────── Run / dev ───────────────────────────────
 
   serve
@@ -149,7 +158,7 @@
                line   (fn [t] (println (format "  bb %-11s %s" t (brief t))))
                groups [["Verify"     ["doctor"]]
                        ["Test"       ["test"]]
-                       ["HTTP"       ["smoke" "leak-check" "serve"]]
+                       ["HTTP"       ["smoke" "leak-check" "emfile-check" "serve"]]
                        ["Dev"        ["eval" "repl"]]
                        ["Info"       ["info"]]]]
            (doseq [[title names] groups]
