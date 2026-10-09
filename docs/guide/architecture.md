@@ -76,7 +76,9 @@ entirely in `conn`, not in `core`.
 
 Keep-alive follows HTTP/1.1 rules: persist unless the request sends
 `Connection: close`; an HTTP/1.0 request must send `Connection: keep-alive` to
-persist. A connection is also capped at `:max-requests`. Request-size limits
+persist. A streaming (`:stream`) response to an HTTP/1.0 request always
+closes, since HTTP/1.0 has no chunked coding: the bytes go out unframed and the
+close marks the end of the body. A connection is also capped at `:max-requests`. Request-size limits
 (`:max-head` / `:max-body`) bound the request itself — a head with no
 terminator inside `:max-head`, or a body past `:max-body`, gets a
 `431`/`413` and the loop ends with `Connection: close`.

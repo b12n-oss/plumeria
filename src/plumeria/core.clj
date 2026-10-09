@@ -44,9 +44,14 @@
   Returns true only if every step succeeded — same true/false contract as
   write-resp!, consumed identically by the keep-alive gate in serve-connection.
   A HEAD request or a bodyless status writes the header block alone and never
-  runs the stream fn."
-  [send! resp connection head?]
-  (let [head (try (response/render-head resp connection)
+  runs the stream fn.
+
+  With `chunked?` false (an HTTP/1.0 client, F.2b) each write! goes out as
+  raw bytes with no terminator, and the caller closes the connection to end
+  the body. Such a client can't tell a stream cut short by a throw from a
+  complete one; HTTP/1.0 has no way to say so."
+  [send! resp connection head? chunked?]
+  (let [head (try (response/render-head resp connection chunked?)
                   (catch Exception _ ::render-failed))]
     (cond
       (= head ::render-failed)
@@ -57,14 +62,18 @@
       (if-not (send! (.getBytes head "UTF-8"))
         false
         (let [ok?    (atom true)
+              frame  (if chunked?
+                       response/chunk
+                       (fn [data] (let [b (.getBytes (str data) "UTF-8")] (when (pos? (alength b)) b))))
               write! (fn [data]
-                       (when-let [framed (response/chunk data)]
+                       (when-let [framed (frame data)]
                          (when-not (send! framed)
                            (reset! ok? false)
                            (throw (ex-info "stream write failed" {})))))]
           (try ((:stream resp) write!) (catch Exception _ (reset! ok? false)))
           ;; `and` short-circuits: chunk-end is never attempted once ok? is false.
-          (and @ok? (send! response/chunk-end)))))))
+          ;; An unchunked (HTTP/1.0) stream has no terminator; the close ends it.
+          (and @ok? (or (not chunked?) (send! response/chunk-end))))))))
 
 (defn- keep-alive?
   "Whether the connection may persist: HTTP/1.1 defaults keep unless Connection
@@ -192,11 +201,15 @@
                                :else
                                (let [req     (assoc parsed :body (String. body "UTF-8"))
                                      resp    (try (handler req) (catch Exception _ {:status 500 :body "error"}))
+                                     ;; only HTTP/1.1 has chunked coding; any other
+                                     ;; version gets a stream ended by closing (F.2b)
+                                     chunked (= "HTTP/1.1" (:version parsed))
                                      keep    (and (not @stopping)            ; a draining server closes after this response
+                                                  (or chunked (not (:stream resp)))
                                                   (keep-alive? parsed head-str opts (inc served)))
                                      conn-v  (if keep "keep-alive" "close")
                                      sent-ok (if (:stream resp)
-                                               (write-stream! send! resp conn-v head?)
+                                               (write-stream! send! resp conn-v head? chunked)
                                                (write-resp! send! resp conn-v head?))]
                                  (when (and keep sent-ok) (recur (inc served)))))))))))))))
          (finally
