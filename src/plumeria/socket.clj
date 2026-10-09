@@ -19,9 +19,12 @@
      (.bind (InetSocketAddress. ^String host (int port)) (int backlog)))))
 
 (defn accept!
-  "The next connection, or nil once the server socket is closed."
+  "The next connection; nil once the server socket is closed; :failed when
+  the accept failed with the listener still open (EMFILE, ECONNABORTED and
+  the like, which jolt reports without the errno), so the caller can retry."
   [^ServerSocket ss]
-  (try (.accept ss) (catch Exception _ nil)))
+  (try (.accept ss)
+       (catch Exception _ (if (.isClosed ss) nil :failed))))
 
 (defn read!
   "The next chunk of bytes (non-empty byte array), or :eof when the peer closed,
