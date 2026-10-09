@@ -153,7 +153,7 @@
   (let [out (response/render-head {:status 200 :headers {"Transfer-Encoding" "chunked"
                                                          "Content-Length" "42"
                                                          "Content-Type" "text/plain"}}
-                                  "close" false)]
+                                  "close" :close)]
     (is (str/includes? out "HTTP/1.1 200 OK\r\n"))
     (is (str/includes? out "connection: close\r\n"))
     (is (str/includes? out "content-type: text/plain\r\n"))
@@ -161,7 +161,7 @@
     (is (not (str/includes? out "content-length")))
     (is (str/ends-with? out "\r\n\r\n")))
   (is (= (response/render-head {:status 200} "close")
-         (response/render-head {:status 200} "close" true))))             ; default stays chunked
+         (response/render-head {:status 200} "close" :chunked))))             ; default stays chunked
 
 (deftest sse-frames-events-and-sets-headers
   (let [calls (atom [])
@@ -174,6 +174,64 @@
     ((:stream resp) (fn [data] (swap! calls conj data)))
     (is (= "data: hello\n\n" (first @calls)))
     (is (= "event: tick\nid: 1\ndata: a\ndata: b\n\n" (second @calls)))))
+
+(deftest header-seq-values-become-lines
+  (let [out (response/render {:status 200 :headers {"Set-Cookie" ["a=1" "b=2"]} :body "x"} "close")]
+    (is (str/includes? out "set-cookie: a=1\r\nset-cookie: b=2\r\n")))
+  (let [out (response/render {:status 200 :headers {"X" ["ok" "bad\r\nInjected: 1" "fine"]}} "close")]
+    (is (str/includes? out "x: ok\r\n"))
+    (is (str/includes? out "x: fine\r\n"))
+    (is (not (str/includes? out "Injected")))))
+
+(deftest render-bytes-bodies
+  (let [b   (byte-array [0 -1 10])
+        out (response/render-bytes {:status 200 :body b} "close" false)]
+    (is (= [0 -1 10] (vec (take-last 3 out))))
+    (is (str/includes? (String. out "UTF-8") "content-length: 3\r\n")))
+  (is (str/includes? (response/render {:status 200 :body nil} "close") "content-length: 0\r\n"))
+  (is (str/includes? (response/render {:status 200 :body 42} "close") "content-length: 2\r\n\r\n42")))
+
+(deftest render-head-framing
+  (is (str/includes? (response/render-head {:status 200} "close" 1234) "content-length: 1234\r\n"))
+  (is (not (str/includes? (response/render-head {:status 204} "close" 1234) "content-length"))))
+
+(deftest body-kinds
+  (is (= :buffered (response/body-kind nil)))
+  (is (= :buffered (response/body-kind "s")))
+  (is (= :buffered (response/body-kind (byte-array 1))))
+  (is (= :file     (response/body-kind (java.io.File. "README.md"))))
+  (is (= :stream   (response/body-kind (java.io.ByteArrayInputStream. (byte-array 1)))))
+  (is (= :stream   (response/body-kind ["a" "b"])))
+  (is (= :stream   (response/body-kind (map str [1 2])))))
+
+(deftest body-writer-and-close
+  (let [got (atom [])
+        in  (java.io.ByteArrayInputStream. (.getBytes "hello" "UTF-8"))]
+    ((response/body-writer in) (fn [b] (swap! got conj (String. b "UTF-8"))))
+    (is (= ["hello"] @got))
+    ;; jolt: reading a closed ByteArrayInputStream throws (the JVM answers -1)
+    (is (thrown? java.io.IOException (.read in))))
+  (let [got (atom [])]
+    ((response/body-writer ["a" (.getBytes "b" "UTF-8")]) (fn [b] (swap! got conj (String. (response/data->bytes b) "UTF-8"))))
+    (is (= ["a" "b"] @got)))
+  (is (nil? (response/close-body! "not a stream")))
+  (is (= "2\r\nab\r\n" (String. (response/chunk (.getBytes "ab" "UTF-8")) "UTF-8")))
+  (is (false? (sequential? (byte-array 1)))))
+
+(deftest render-head-rejects-bad-framing
+  (doseq [bad [true nil -1 :bogus "5"]]
+    (is (thrown? Exception (response/render-head {:status 200} "close" bad)) (pr-str bad)))
+  (is (thrown? Exception (response/render-head {:status 204} "close" true))))
+
+(deftest case-variant-header-names-collapse
+  (let [out (response/render {:status 200 :headers {"A" "1" "a" "2"}} "close")]
+    (is (= 1 (count (re-seq #"(?m)^a: " out))))
+    (is (str/includes? out "a: 2\r\n")))
+  (let [out (response/render {:status 200 :headers {"X" "ok" "x" "bad\r\nI: 1"}} "close")]
+    (is (str/includes? out "x: ok\r\n")))
+  (let [out (response/render {:status 200 :headers {"S" "1" "s" ["p" "q"]}} "close")]
+    (is (str/includes? out "s: p\r\ns: q\r\n"))
+    (is (not (str/includes? out "s: 1")))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.response-test)]
   (when (pos? (+ fail error)) (System/exit 1)))

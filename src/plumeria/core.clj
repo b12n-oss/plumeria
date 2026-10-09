@@ -36,11 +36,11 @@
   ([send! resp connection] (write-resp! send! resp connection false))
   ([send! resp connection head?]
    (let [ok?  (atom true)
-         wire (try (response/render resp connection head?)
+         wire (try (response/render-bytes resp connection head?)
                    (catch Exception _
                      (reset! ok? false)
-                     (response/render {:status 500 :body "error"} "close")))]
-     (and (send! (.getBytes wire "UTF-8")) @ok?))))
+                     (response/render-bytes {:status 500 :body "error"} "close" false)))]
+     (and (send! wire) @ok?))))
 
 (defn- write-stream!
   "Write a streaming response: the header block, then (:stream resp) driven
@@ -55,7 +55,7 @@
   the body. Such a client can't tell a stream cut short by a throw from a
   complete one; HTTP/1.0 has no way to say so."
   [send! resp connection head? chunked?]
-  (let [head (try (response/render-head resp connection chunked?)
+  (let [head (try (response/render-head resp connection (if chunked? :chunked :close))
                   (catch Exception _ ::render-failed))]
     (cond
       (= head ::render-failed)
@@ -68,7 +68,7 @@
         (let [ok?    (atom true)
               frame  (if chunked?
                        response/chunk
-                       (fn [data] (let [b (.getBytes (str data) "UTF-8")] (when (pos? (alength b)) b))))
+                       (fn [data] (let [b (response/data->bytes data)] (when (pos? (alength b)) b))))
               write! (fn [data]
                        (when-let [framed (frame data)]
                          (when-not (send! framed)
@@ -78,6 +78,45 @@
           ;; `and` short-circuits: chunk-end is never attempted once ok? is false.
           ;; An unchunked (HTTP/1.0) stream has no terminator; the close ends it.
           (and @ok? (or (not chunked?) (send! response/chunk-end))))))))
+
+;; Bytes per write slice (see the write deadline notes below) and per file read.
+(def ^:private ^:const WRITE-SLICE 65536)
+
+(defn- write-file!
+  "Write a response whose :body is a java.io.File: the header block with the
+  file's length as Content-Length, then the file in WRITE-SLICE slices through
+  `send!`. A file that can't be opened gets the 500/close fallback and answers
+  false. Answers true only if every send succeeded and the file held as many
+  bytes as its length said (a shorter read leaves the response short, so the
+  caller must close). A HEAD request or a bodyless status sends the head alone."
+  [send! resp connection head?]
+  (let [^java.io.File f (:body resp)
+        in (try (java.io.FileInputStream. f) (catch Exception _ nil))]
+    (if (nil? in)
+      (do (write-resp! send! {:status 500 :body "error"} "close") false)
+      (try
+        (let [n    (.length f)
+              head (try (response/render-head resp connection n)
+                        (catch Exception _ ::render-failed))]
+          (cond
+            (= head ::render-failed)
+            (do (write-resp! send! {:status 500 :body "error"} "close") false)
+            (or head? (response/bodyless-status? (or (:status resp) 200)))
+            (send! (.getBytes ^String head "UTF-8"))
+            (not (send! (.getBytes ^String head "UTF-8")))
+            false
+            :else
+            (let [buf (byte-array WRITE-SLICE)]
+              (loop [sent 0]
+                (if (>= sent n)
+                  true
+                  (let [r (.read in buf 0 (int (min WRITE-SLICE (- n sent))))]
+                    (if (pos? r)
+                      (let [out (byte-array r)]
+                        (dotimes [i r] (aset out i (aget buf i)))
+                        (and (send! out) (recur (+ sent r))))
+                      false)))))))
+        (finally (try (.close in) (catch Exception _ nil)))))))
 
 (defn- keep-alive?
   "Whether the connection may persist: HTTP/1.1 defaults keep unless Connection
@@ -89,7 +128,7 @@
        (let [tokens (parse/connection-tokens head-str)]
          (cond (tokens "close") false
                (tokens "keep-alive") true
-               :else (= (:version parsed) "HTTP/1.1")))))
+               :else (= (:protocol parsed) "HTTP/1.1")))))
 
 ;; ---- per-connection read window -------------------------------------------
 ;; Two clocks, enforced by conn/from-client's fill: until a request's first
@@ -114,7 +153,6 @@
 ;; makes no progress, not a long download: jolt.socket copies each array into
 ;; native memory byte by byte (about 4 MB/s on an M1 Pro, 2026-10-08), so a
 ;; whole-body deadline would cut off a healthy client fetching a large body.
-(def ^:private ^:const WRITE-SLICE 65536)
 
 (defn- deadline-writer
   "A (fn [bytes]) that writes like socket/write! (true/false), WRITE-SLICE
@@ -195,7 +233,7 @@
                                       (conn/read-body! rdr clen (:max-body opts))
                                       (byte-array 0))]
                            (disarm-window! window)          ; the request is in; the handler isn't timed
-                           (let [head? (= "HEAD" (:method parsed))]
+                           (let [head? (= :head (:request-method parsed))]
                              (cond
                                (= body :eof) nil
                                (= body :timeout)
@@ -203,18 +241,33 @@
                                (= body :too-large)
                                (write-resp! send! {:status 413 :body "payload too large"} "close" head?)
                                :else
-                               (let [req     (assoc parsed :body (String. body "UTF-8"))
+                               (let [req     (assoc parsed
+                                                    :scheme      :http
+                                                    :server-port (socket/local-port client)
+                                                    :server-name (parse/server-name (get-in parsed [:headers "host"]))
+                                                    :remote-addr (socket/remote-addr client)
+                                                    :body        (java.io.ByteArrayInputStream. body))
                                      resp    (try (handler req) (catch Exception _ {:status 500 :body "error"}))
                                      ;; only HTTP/1.1 has chunked coding; any other
                                      ;; version gets a stream ended by closing (F.2b)
-                                     chunked (= "HTTP/1.1" (:version parsed))
+                                     chunked (= "HTTP/1.1" (:protocol parsed))
+                                     body    (:body resp)
+                                     kind    (response/body-kind body)
+                                     ;; a File has a Content-Length, so it is not "streaming"
+                                     streaming? (or (some? (:stream resp)) (= :stream kind))
                                      keep    (and (not @stopping)            ; a draining server closes after this response
-                                                  (or chunked (not (:stream resp)))
+                                                  (or chunked (not streaming?))
                                                   (keep-alive? parsed head-str opts (inc served)))
                                      conn-v  (if keep "keep-alive" "close")
-                                     sent-ok (if (:stream resp)
-                                               (write-stream! send! resp conn-v head? chunked)
-                                               (write-resp! send! resp conn-v head?))]
+                                     sent-ok (try
+                                               (cond
+                                                 (:stream resp) (write-stream! send! resp conn-v head? chunked)
+                                                 (= :stream kind) (write-stream! send! (assoc resp :stream (response/body-writer body))
+                                                                                 conn-v head? chunked)
+                                                 (= :file kind) (write-file! send! resp conn-v head?)
+                                                 :else (write-resp! send! resp conn-v head?))
+                                               ;; an InputStream is closed on every path (HEAD, 204, failure)
+                                               (finally (response/close-body! body)))]
                                  (when (and keep sent-ok) (recur (inc served)))))))))))))))
          (finally
            ;; close on EVERY exit path, including an unanticipated throw from the

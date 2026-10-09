@@ -122,10 +122,10 @@
         entered (promise)
         stop!   (http/http-listen port
                                   (fn [req]
-                                    (when (= "/slow" (:path req))
+                                    (when (= "/slow" (:uri req))
                                       (deliver entered true)
                                       (Thread/sleep 600))
-                                    {:status 200 :body (str "done " (:path req))})
+                                    {:status 200 :body (str "done " (:uri req))})
                                   {:idle-ms 10000})
         idle  (client/connect "127.0.0.1" port)
         busy  (client/connect "127.0.0.1" port)]

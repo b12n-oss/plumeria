@@ -18,8 +18,10 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   per-connection **idle timeout** (a read deadline), request size
   limits (400/413/431), a JSON ns (encode + decode), a routes-as-data
   router with path params, and streaming responses via chunked transfer-encoding
-  with an `sse` Server-Sent Events helper.
-- **Tooling** — `clojure.test` suite (11 namespaces via `bb test`), a `curl`
+  with an `sse` Server-Sent Events helper. Requests and responses are
+  Ring-shaped (`F.8`): handlers get `:request-method`, `:uri` and an
+  `InputStream` `:body`, and may return a `File`, `InputStream` or seq body.
+- **Tooling** — `clojure.test` suite (14 namespaces via `bb test`), a `curl`
   smoke gate, a leak spot-check, and the `bb` task runner. A GitHub Actions
   workflow (`.github/workflows/ci.yml`) runs `bb doctor`, `bb test` and
   `bb smoke` on Ubuntu (epoll) and macOS (kqueue) with jolt pinned to 0.8.19,
@@ -200,7 +202,7 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
 - [x] **`F.4c` · Router: HEAD, 405 and OPTIONS** — (done 2026-10-08) A `HEAD`
   request with no `HEAD` route used to get the router's 404, so `H.9`'s HEAD
   handling never reached a routed app. It now falls back to the `GET` route
-  (the handler sees `:method "HEAD"`). A path with routes for other methods
+  (the handler sees `:request-method :head`). A path with routes for other methods
   answers `405` with an `Allow` header instead of 404, and `OPTIONS` on such a
   path answers `204` with `Allow`; an explicit `HEAD` or `OPTIONS` route wins
   over both, tier by tier: a better-matching `GET` route (exact over param
@@ -215,6 +217,26 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   never starts with `/`). A bare `*`, or a `*name` segment that isn't last,
   throws when the router is built; `*` followed by a non-letter (`*.js`)
   stays a literal segment, as before.
+- [x] **`F.8` · Ring-shaped requests and responses** — (done 2026-10-08) A
+  handler written against the Ring SPEC runs unchanged, stock ring-core
+  middleware included. The request map has `:request-method` (a lower-cased
+  keyword), `:uri` (raw, no query string), `:query-string`, `:protocol`,
+  `:scheme`, `:headers` (repeated lines joined with `","`), `:server-port`,
+  `:server-name`, `:remote-addr`, and a `:body` that is always a
+  `ByteArrayInputStream` over the raw bytes. This is a clean break: `:method`,
+  `:path` and the String `:body` are gone. A response header value may be a
+  collection (one line per element), and `:body` may be nil, a String, a
+  `byte[]`, a `File` (`Content-Length` from its length, 64 KB slices), an
+  `InputStream` or a seq of Strings and `byte[]`s (chunked, or close-delimited
+  for HTTP/1.0); the server closes an `InputStream` on every path. The router
+  matches the Ring keys and percent-decodes `:path-params` (a bad escape is
+  `400`). `ring_compat_test` runs `wrap-params` and `wrap-keyword-params` from
+  ring-core 1.15.3 against a real server; ring-core is a test-only dep.
+  Caveats: Jolt has no `java.util.Locale`, so `ring.middleware.cookies` and
+  `ring.util.response/file-response` fail to load or run; the body is still
+  read whole before the handler runs (`:max-body` is unchanged); a `File` is
+  read with `FileInputStream` on the connection fiber, a short blocking
+  local-disk read. Design: kept outside this repo.
 - [x] **`F.5` · JSON decoding** — (done 2026-07-26 — `plumeria.json/decode`,
   a minimal single-pass recursive-descent parser mirroring `encode`'s existing
   style. Objects decode to maps with STRING keys (no keywordize option).
@@ -224,7 +246,7 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   throws), and a number that overflows to Infinity/NaN throws rather than
   producing an unencodable value. Malformed input always
   throws `ex-info`. No request-handling integration — handlers call
-  `(json/decode (:body req))` themselves, same as `encode`/`response/json`.
+  `(json/decode (slurp (:body req)))` themselves, same as `encode`/`response/json`.
   Design: kept outside this repo.)
 - [ ] **`F.6` · WebSocket upgrade.**
 - [ ] **`F.7` · TLS (`https://`).**

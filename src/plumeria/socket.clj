@@ -54,3 +54,15 @@
 (defn close! [s]
   (try (.close s) (catch Exception _ nil))
   nil)
+
+(defn remote-addr
+  "The peer's address as a string (e.g. \"127.0.0.1\"), or nil on any failure."
+  [^Socket s]
+  (try (.getHostAddress (.getInetAddress s))
+       (catch Exception _ nil)))
+
+(defn local-port
+  "The local port the connection was accepted on, or -1 on any failure."
+  [^Socket s]
+  (try (.getLocalPort s)
+       (catch Exception _ -1)))

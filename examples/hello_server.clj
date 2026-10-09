@@ -13,6 +13,6 @@
                     (fn [req]
                       {:status 200
                        :headers {"Content-Type" "text/plain"}
-                       :body (str "hello from jolt http — you asked for " (:path req) "\n")}))
+                       :body (str "hello from jolt http — you asked for " (:uri req) "\n")}))
   ;; http-listen returns at once (the server runs on fibers); keep the process up
   @(promise))
