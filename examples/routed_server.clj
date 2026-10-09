@@ -11,6 +11,6 @@
                     (r/router
                      [(r/GET "/"     (fn [_]   {:status 200 :body "home\n"}))
                       (r/GET "/json" (fn [_]   (resp/json {:ok true :items [1 2 3]})))
-                      (r/POST "/echo" (fn [req] {:status 200 :body (:body req)}))]))
+                      (r/POST "/echo" (fn [req] {:status 200 :body (slurp (:body req))}))]))
   ;; http-listen returns at once (the server runs on fibers); keep the process up
   @(promise))

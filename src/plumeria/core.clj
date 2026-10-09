@@ -11,6 +11,7 @@
             [plumeria.conn :as conn]
             [plumeria.parse :as parse]
             [plumeria.response :as response]
+            [clojure.string :as str]
             [jolt.fibers :as fib]))
 
 (def ^:const MAX-HEAD 65536)
@@ -89,7 +90,7 @@
        (let [tokens (parse/connection-tokens head-str)]
          (cond (tokens "close") false
                (tokens "keep-alive") true
-               :else (= (:version parsed) "HTTP/1.1")))))
+               :else (= (:protocol parsed) "HTTP/1.1")))))
 
 ;; ---- per-connection read window -------------------------------------------
 ;; Two clocks, enforced by conn/from-client's fill: until a request's first
@@ -195,7 +196,7 @@
                                       (conn/read-body! rdr clen (:max-body opts))
                                       (byte-array 0))]
                            (disarm-window! window)          ; the request is in; the handler isn't timed
-                           (let [head? (= "HEAD" (:method parsed))]
+                           (let [head? (= :head (:request-method parsed))]
                              (cond
                                (= body :eof) nil
                                (= body :timeout)
@@ -203,11 +204,21 @@
                                (= body :too-large)
                                (write-resp! send! {:status 413 :body "payload too large"} "close" head?)
                                :else
-                               (let [req     (assoc parsed :body (String. body "UTF-8"))
+                               (let [req     (assoc parsed
+                                                    :scheme      :http
+                                                    :server-port (socket/local-port client)
+                                                    :server-name (parse/server-name (get-in parsed [:headers "host"]))
+                                                    :remote-addr (socket/remote-addr client)
+                                                    :body        (java.io.ByteArrayInputStream. body)
+                                                    ;; bridge keys for the router and old
+                                                    ;; tests; removed in P1.T3
+                                                    :method (str/upper-case (name (:request-method parsed)))
+                                                    :path   (str (:uri parsed)
+                                                                 (when-let [qs (:query-string parsed)] (str "?" qs))))
                                      resp    (try (handler req) (catch Exception _ {:status 500 :body "error"}))
                                      ;; only HTTP/1.1 has chunked coding; any other
                                      ;; version gets a stream ended by closing (F.2b)
-                                     chunked (= "HTTP/1.1" (:version parsed))
+                                     chunked (= "HTTP/1.1" (:protocol parsed))
                                      keep    (and (not @stopping)            ; a draining server closes after this response
                                                   (or chunked (not (:stream resp)))
                                                   (keep-alive? parsed head-str opts (inc served)))

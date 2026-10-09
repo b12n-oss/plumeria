@@ -4,11 +4,15 @@
             [plumeria.parse :as parse]))
 
 (deftest parses-request
-  (is (= {:method "GET" :path "/hi" :version "HTTP/1.1"
-          :headers {"host" "x" "content-length" "3"} :body "abc"}
-         (parse/request "GET /hi HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc")))
-  (is (= {:method "GET" :path "/" :version "HTTP/1.1" :headers {} :body ""}
-         (parse/request "GET / HTTP/1.1\r\n\r\n")))
+  (let [r (parse/request "GET /hi HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc")]
+    (is (= {:request-method :get :uri "/hi" :query-string nil :protocol "HTTP/1.1"
+            :headers {"host" "x" "content-length" "3"}}
+           (dissoc r :body)))
+    (is (= "abc" (slurp (:body r)))))
+  (let [r (parse/request "GET / HTTP/1.1\r\n\r\n")]
+    (is (= {:request-method :get :uri "/" :query-string nil :protocol "HTTP/1.1" :headers {}}
+           (dissoc r :body)))
+    (is (= "" (slurp (:body r)))))
   (is (nil? (parse/request "garbage")))
   (is (= {"x-t" "12: 00"}
          (:headers (parse/request "GET / HTTP/1.1\r\nX-T: 12: 00\r\n\r\n"))))
@@ -16,12 +20,42 @@
          (:headers (parse/request "GET / HTTP/1.1\r\nbogus-line\r\nHost: x\r\n\r\n")))))
 
 (deftest parses-head-without-body
-  (is (= {:method "POST" :path "/x" :version "HTTP/1.1"
+  (is (= {:request-method :post :uri "/x" :query-string nil :protocol "HTTP/1.1"
           :headers {"content-length" "5"}}
          (parse/parse-head "POST /x HTTP/1.1\r\nContent-Length: 5")))
-  (is (= {:method "GET" :path "/" :version "HTTP/1.1" :headers {}}
+  (is (= {:request-method :get :uri "/" :query-string nil :protocol "HTTP/1.1" :headers {}}
          (parse/parse-head "GET / HTTP/1.1")))
   (is (nil? (parse/parse-head "garbage"))))
+
+(deftest parse-head-ring-keys
+  (let [p (parse/parse-head "POST /a/b?x=1&y=2 HTTP/1.1\r\nHost: h\r\nX-A: 1\r\nx-a: 2")]
+    (is (= :post (:request-method p)))
+    (is (= "/a/b" (:uri p)))
+    (is (= "x=1&y=2" (:query-string p)))
+    (is (= "HTTP/1.1" (:protocol p)))
+    (is (= "1,2" (get-in p [:headers "x-a"])))          ; repeated lines joined in order
+    (is (= "h" (get-in p [:headers "host"]))))
+  (is (= :purge (:request-method (parse/parse-head "PURGE / HTTP/1.1")))))
+
+(deftest split-target-cases
+  (is (= ["/a" nil]       (parse/split-target "/a")))
+  (is (= ["/a" ""]        (parse/split-target "/a?")))
+  (is (= ["/a" "b=1?c"]   (parse/split-target "/a?b=1?c")))      ; Review Focus 1
+  (is (= ["/x" "y"]       (parse/split-target "http://h:8080/x?y")))
+  (is (= ["/" nil]        (parse/split-target "HTTP://h")))
+  (is (= ["*" nil]        (parse/split-target "*"))))
+
+(deftest server-name-cases
+  (is (= "localhost" (parse/server-name nil)))
+  (is (= "localhost" (parse/server-name "")))
+  (is (= "example.com" (parse/server-name "example.com:8080")))
+  (is (= "example.com" (parse/server-name "example.com")))
+  (is (= "[::1]" (parse/server-name "[::1]:8080"))))
+
+(deftest request-body-is-a-stream
+  (let [r (parse/request "POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc")]
+    (is (instance? java.io.InputStream (:body r)))
+    (is (= "abc" (slurp (:body r))))))
 
 (deftest frame-body-rfc-rules
   (is (= {:length 0}   (parse/frame-body "GET / HTTP/1.1\r\nHost: x")))
@@ -88,9 +122,10 @@
   (is (nil? (parse/parse-head "GET / HTTP/1.1x")))          ; trailing junk on the version
   ;; well-formed requests, including a method the server doesn't route and an
   ;; unsupported-but-well-formed version (frame-body answers that one 505)
-  (is (= "PATCH" (:method (parse/parse-head "PATCH /x?y=1 HTTP/1.0"))))
-  (is (= "/x?y=1" (:path (parse/parse-head "PATCH /x?y=1 HTTP/1.0"))))
-  (is (= "HTTP/9.9" (:version (parse/parse-head "GET / HTTP/9.9")))))
+  (is (= :patch (:request-method (parse/parse-head "PATCH /x?y=1 HTTP/1.0"))))
+  (is (= "/x" (:uri (parse/parse-head "PATCH /x?y=1 HTTP/1.0"))))
+  (is (= "y=1" (:query-string (parse/parse-head "PATCH /x?y=1 HTTP/1.0"))))
+  (is (= "HTTP/9.9" (:protocol (parse/parse-head "GET / HTTP/9.9")))))
 
 ;; H.8 — head-level rejections: a header line with no colon (including an
 ;; obs-fold continuation) is 400, and a well-formed but unsupported HTTP version

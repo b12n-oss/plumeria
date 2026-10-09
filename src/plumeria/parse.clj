@@ -1,7 +1,9 @@
 (ns plumeria.parse
   "Pure HTTP/1.1 request parser: request line + headers + Content-Length body.
   parse-head parses the head alone (for framing, which reads Content-Length
-  before the body arrives); request parses a full request string."
+  before the body arrives); request parses a full request string. Both answer
+  the Ring request keys (:request-method :uri :query-string :protocol :headers,
+  plus :body for request); the socket-derived keys are added by plumeria.core."
   (:require [clojure.string :as str]))
 
 (def ^:private tchar-specials (set "!#$%&'*+-.^_`|~"))
@@ -56,23 +58,64 @@
                    (re-matches version-re version))
           [method target version])))))
 
+(defn split-target
+  "Split a request TARGET into [uri query-string]. Splits on the first `?`;
+  query-string is nil without one and \"\" for a bare `?`. An absolute-form
+  target (case-insensitive http:// or https://) is reduced to its path, an empty
+  path becoming \"/\"."
+  [target]
+  (let [abs?   (re-find (re-pattern "^(?i)https?://") target)
+        target (if abs?
+                 (let [rest-of (subs target (count abs?))
+                       i       (str/index-of rest-of "/")
+                       q       (str/index-of rest-of "?")]
+                   (cond (and i (or (nil? q) (< i q))) (subs rest-of i)
+                         q                              (str "/" (subs rest-of q))
+                         :else                          "/"))
+                 target)
+        q      (str/index-of target "?")]
+    (if q
+      [(subs target 0 q) (subs target (inc q))]
+      [target nil])))
+
+(defn server-name
+  "The Ring :server-name for a Host header value HOST (nil allowed): \"localhost\"
+  when nil or blank, a bracketed IPv6 literal without its port but with its
+  brackets, otherwise HOST with any trailing :digits removed."
+  [host]
+  (let [h (some-> host str/trim)]
+    (cond
+      (str/blank? h) "localhost"
+      (str/starts-with? h "[") (if-let [i (str/index-of h "]")] (subs h 0 (inc i)) h)
+      :else (str/replace h (re-pattern ":[0-9]*$") ""))))
+
 (defn parse-head
   "Parse the request head STRING (request line + headers; no body, no trailing
-  CRLFCRLF) into {:method :path :version :headers {lc-name value}}, or nil on a
-  malformed request line (see request-line). A well-formed but unsupported
+  CRLFCRLF) into the Ring keys {:request-method :uri :query-string :protocol
+  :headers {lc-name value}}, or nil on a malformed request line (see
+  request-line). :request-method is the lower-cased method as a keyword;
+  :uri and :query-string come from split-target. A well-formed but unsupported
   version still parses; frame-body answers it 505. Each header line is parsed
-  via parse-header-line (split on the first colon; value OWS-trimmed). Malformed
-  header lines (a non-tchar char in the field-name, an empty name, or no colon)
-  are dropped from the map — frame-body is the layer that rejects them with 400."
+  via parse-header-line (split on the first colon; value OWS-trimmed), and
+  repeated header lines join with \",\" in arrival order. Malformed header lines
+  (a non-tchar char in the field-name, an empty name, or no colon) are dropped
+  from the map — frame-body is the layer that rejects them with 400."
   [head]
   (let [lines (str/split head #"\r\n")
         rl    (request-line (first lines))]
     (when rl
-      {:method (nth rl 0) :path (nth rl 1) :version (nth rl 2)
-       :headers (into {} (keep (fn [l]
-                                 (let [r (parse-header-line l)]
-                                   (when (vector? r) r)))
-                               (rest lines)))})))
+      (let [[uri qs] (split-target (nth rl 1))]
+        {:request-method (keyword (str/lower-case (nth rl 0)))
+         :uri uri
+         :query-string qs
+         :protocol (nth rl 2)
+         :headers (reduce (fn [m l]
+                            (let [r (parse-header-line l)]
+                              (if (vector? r)
+                                (update m (first r) (fn [old] (if old (str old "," (second r)) (second r))))
+                                m)))
+                          {}
+                          (rest lines))}))))
 
 (defn connection-tokens
   "The options of every Connection header line in the request head STRING, as a
@@ -146,11 +189,12 @@
                 {:reject 400}))))))))
 
 (defn request
-  "Parse a full HTTP request STRING into {:method :path :version :headers :body},
-  or nil on a malformed request line."
+  "Parse a full HTTP request STRING into the parse-head keys plus :body, a
+  java.io.ByteArrayInputStream over the UTF-8 bytes after the blank line, or
+  nil on a malformed request line."
   [text]
   (let [idx  (str/index-of text "\r\n\r\n")
         head (if idx (subs text 0 idx) text)
         body (if idx (subs text (+ idx 4)) "")]
     (when-let [parsed (parse-head head)]
-      (assoc parsed :body body))))
+      (assoc parsed :body (java.io.ByteArrayInputStream. (.getBytes ^String body "UTF-8"))))))
