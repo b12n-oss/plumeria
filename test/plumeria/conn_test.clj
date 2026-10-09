@@ -30,6 +30,17 @@
     (is (= "P / HTTP/1.1" (s (conn/read-head! r 8192))))
     (is (= "abcdef" (s (conn/read-body! r 6 8192))))))
 
+(deftest binary-body-split-across-many-fills
+  ;; every byte value, delivered 7 bytes at a time after the head: framing and
+  ;; leftover handling must stay byte-exact across many small fills
+  (let [body   (byte-array (map unchecked-byte (range 256)))
+        all    (byte-array (concat (seq (b "P / HTTP/1.1\r\n\r\n")) (seq body) (seq (b "NEXT"))))
+        chunks (map byte-array (partition-all 7 all))
+        r      (conn/reader (apply fake chunks))]
+    (is (= "P / HTTP/1.1" (s (conn/read-head! r 8192))))
+    (is (= (vec body) (vec (conn/read-body! r 256 8192))))
+    (is (= "NEXT" (s (conn/read-body! r 4 8192))))))
+
 (deftest eof-before-full-head
   (let [r (conn/reader (fake (b "GET / HTTP/1.1\r\nno-terminator")))]
     (is (= :eof (conn/read-head! r 8192)))))

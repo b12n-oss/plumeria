@@ -82,13 +82,33 @@
 ;; Bytes per write slice (see the write deadline notes below) and per file read.
 (def ^:private ^:const WRITE-SLICE 65536)
 
+(defn- pump!
+  "Send `n` bytes of `in` through `send!`, WRITE-SLICE at a time. Answers true
+  once all `n` went out; false when a send fails, when `in` ends early (the
+  Content-Length already promised more), or when a read throws an
+  IOException (EIO, a vanished network mount), which is all
+  FileInputStream.read throws. So a failed file read closes the connection
+  like a failed write instead of escaping the connection fiber."
+  [send! ^java.io.InputStream in n]
+  (let [buf (byte-array WRITE-SLICE)]
+    (loop [sent 0]
+      (if (>= sent n)
+        true
+        (let [r (try (.read in buf 0 (int (min WRITE-SLICE (- n sent))))
+                     (catch java.io.IOException _ -1))]
+          (if (pos? r)
+            (let [out (byte-array r)]
+              (System/arraycopy buf 0 out 0 r)
+              (and (send! out) (recur (+ sent r))))
+            false))))))
+
 (defn- write-file!
   "Write a response whose :body is a java.io.File: the header block with the
   file's length as Content-Length, then the file in WRITE-SLICE slices through
   `send!`. A file that can't be opened gets the 500/close fallback and answers
   false. Answers true only if every send succeeded and the file held as many
-  bytes as its length said (a shorter read leaves the response short, so the
-  caller must close). A HEAD request or a bodyless status sends the head alone."
+  bytes as its length said and could read them (a short or failed read
+  leaves the response short, so the caller must close; see pump!). A HEAD request or a bodyless status sends the head alone."
   [send! resp connection head?]
   (let [^java.io.File f (:body resp)
         in (try (java.io.FileInputStream. f) (catch Exception _ nil))]
@@ -105,17 +125,7 @@
             (send! (.getBytes ^String head "UTF-8"))
             (not (send! (.getBytes ^String head "UTF-8")))
             false
-            :else
-            (let [buf (byte-array WRITE-SLICE)]
-              (loop [sent 0]
-                (if (>= sent n)
-                  true
-                  (let [r (.read in buf 0 (int (min WRITE-SLICE (- n sent))))]
-                    (if (pos? r)
-                      (let [out (byte-array r)]
-                        (dotimes [i r] (aset out i (aget buf i)))
-                        (and (send! out) (recur (+ sent r))))
-                      false)))))))
+            :else (pump! send! in n)))
         (finally (try (.close in) (catch Exception _ nil)))))))
 
 (defn- keep-alive?

@@ -151,8 +151,8 @@
     (if (or head? no-body? (zero? n))
       head
       (let [out (byte-array (+ (alength head) n))]
-        (dotimes [i (alength head)] (aset out i (aget head i)))
-        (dotimes [i n] (aset out (+ (alength head) i) (aget body i)))
+        (System/arraycopy head 0 out 0 (alength head))
+        (System/arraycopy body 0 out (alength head) n)
         out))))
 
 (defn render
@@ -202,7 +202,7 @@
             (let [n (.read ^java.io.InputStream body buf)]
               (when (pos? n)
                 (let [out (byte-array n)]
-                  (dotimes [i n] (aset out i (aget buf i)))
+                  (System/arraycopy buf 0 out 0 n)
                   (write! out))
                 (recur)))))
         (finally (close-body! body))))
@@ -243,9 +243,9 @@
       (let [size (.getBytes (str (int->hex n) "\r\n") "UTF-8")
             crlf (.getBytes "\r\n" "UTF-8")
             out  (byte-array (+ (alength size) n (alength crlf)))]
-        (dotimes [i (alength size)] (aset out i (aget size i)))
-        (dotimes [i n] (aset out (+ (alength size) i) (aget body i)))
-        (dotimes [i (alength crlf)] (aset out (+ (alength size) n i) (aget crlf i)))
+        (System/arraycopy size 0 out 0 (alength size))
+        (System/arraycopy body 0 out (alength size) n)
+        (System/arraycopy crlf 0 out (+ (alength size) n) (alength crlf))
         out))))
 
 (def chunk-end
