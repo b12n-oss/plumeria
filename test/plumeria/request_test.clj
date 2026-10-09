@@ -49,7 +49,9 @@
     (is (= 18150 (:server-port m)))
     (is (= "127.0.0.1" (:remote-addr m)))
     (is (= "1,2" (get-in m [:headers "x-a"])))
-    (is (= [] (:body-bytes m)))))
+    (is (= [] (:body-bytes m)))
+    (is (not (contains? m :method)))
+    (is (not (contains? m :path)))))
 
 (deftest binary-body-arrives-intact
   (let [head (ascii (str "POST /b HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n"

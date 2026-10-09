@@ -11,7 +11,6 @@
             [plumeria.conn :as conn]
             [plumeria.parse :as parse]
             [plumeria.response :as response]
-            [clojure.string :as str]
             [jolt.fibers :as fib]))
 
 (def ^:const MAX-HEAD 65536)
@@ -209,12 +208,7 @@
                                                     :server-port (socket/local-port client)
                                                     :server-name (parse/server-name (get-in parsed [:headers "host"]))
                                                     :remote-addr (socket/remote-addr client)
-                                                    :body        (java.io.ByteArrayInputStream. body)
-                                                    ;; bridge keys for the router and old
-                                                    ;; tests; removed in P1.T3
-                                                    :method (str/upper-case (name (:request-method parsed)))
-                                                    :path   (str (:uri parsed)
-                                                                 (when-let [qs (:query-string parsed)] (str "?" qs))))
+                                                    :body        (java.io.ByteArrayInputStream. body))
                                      resp    (try (handler req) (catch Exception _ {:status 500 :body "error"}))
                                      ;; only HTTP/1.1 has chunked coding; any other
                                      ;; version gets a stream ended by closing (F.2b)

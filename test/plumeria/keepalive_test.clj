@@ -15,7 +15,7 @@
 (def ^:const ROUTER-PORT 18142)
 
 (deftest two-requests-one-connection
-  (future (http/http-listen PORT (fn [req] {:status 200 :body (str "path=" (:path req))})
+  (future (http/http-listen PORT (fn [req] {:status 200 :body (str "path=" (:uri req))})
                             {:idle-ms 5000}))
   (Thread/sleep 400)                                   ; let it bind
   (let [fd (client/connect "127.0.0.1" PORT)]
@@ -33,9 +33,9 @@
   ;; was HTTP/1.1 keep-alive, the loop must NOT serve the pipelined /b — the wire
   ;; said close (regression guard for the render-failure/keep desync).
   (future (http/http-listen (+ PORT 2)
-                            (fn [req] (if (= "/a" (:path req))
+                            (fn [req] (if (= "/a" (:uri req))
                                         {:status 200 :headers "oops"}        ; render THROWS
-                                        {:status 200 :body (str "served " (:path req))}))
+                                        {:status 200 :body (str "served " (:uri req))}))
                             {:idle-ms 5000}))
   (Thread/sleep 400)
   (let [fd (client/connect "127.0.0.1" (+ PORT 2))]
@@ -53,10 +53,10 @@
   ;; any of the first three would be read as the start of the next response.
   (future (http/http-listen HEAD-PORT
                             (fn [req]
-                              (case (:path req)
+                              (case (:uri req)
                                 "/empty" {:status 204 :body "stray"}
                                 "/s"     {:status 200 :stream (fn [write!] (write! "streamed"))}
-                                {:status 200 :body (str "body of " (:path req))}))
+                                {:status 200 :body (str "body of " (:uri req))}))
                             {:idle-ms 5000}))
   (Thread/sleep 400)
   (let [fd (client/connect "127.0.0.1" HEAD-PORT)]
@@ -79,7 +79,7 @@
 (deftest connection-header-is-a-token-list
   ;; H.10: "close, TE" must close, so the pipelined /b is never served; an
   ;; HTTP/1.0 "Keep-Alive, foo" must keep, so its /d is.
-  (future (http/http-listen TOKENS-PORT (fn [req] {:status 200 :body (str "served " (:path req))})
+  (future (http/http-listen TOKENS-PORT (fn [req] {:status 200 :body (str "served " (:uri req))})
                             {:idle-ms 5000}))
   (Thread/sleep 400)
   (let [fd (client/connect "127.0.0.1" TOKENS-PORT)]

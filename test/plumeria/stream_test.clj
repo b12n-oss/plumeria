@@ -28,9 +28,9 @@
 
 (deftest keep-alive-survives-a-stream
   (future (http/http-listen (+ PORT 1)
-                            (fn [req] (if (= "/a" (:path req))
+                            (fn [req] (if (= "/a" (:uri req))
                                         {:status 200 :stream (fn [write!] (write! "x"))}
-                                        {:status 200 :body (str "served " (:path req))}))
+                                        {:status 200 :body (str "served " (:uri req))}))
                             {:idle-ms 5000}))
   (Thread/sleep 400)
   (let [fd (client/connect "127.0.0.1" (+ PORT 1))]
@@ -44,10 +44,10 @@
 
 (deftest mid-stream-throw-closes-without-terminator-and-without-keep-alive
   (future (http/http-listen (+ PORT 2)
-                            (fn [req] (if (= "/a" (:path req))
+                            (fn [req] (if (= "/a" (:uri req))
                                         {:status 200
                                          :stream (fn [write!] (write! "x") (throw (ex-info "boom" {})))}
-                                        {:status 200 :body (str "served " (:path req))}))
+                                        {:status 200 :body (str "served " (:uri req))}))
                             {:idle-ms 5000}))
   (Thread/sleep 400)
   (let [fd (client/connect "127.0.0.1" (+ PORT 2))]
@@ -85,10 +85,10 @@
   ;; render-head-failure/sent-ok desync).
   (future (http/http-listen (+ PORT 10)
                             (fn [req]
-                              (if (= "/a" (:path req))
+                              (if (= "/a" (:uri req))
                                 {:status 200 :headers "oops"     ; render-head THROWS
                                  :stream (fn [write!] (write! "x"))}
-                                {:status 200 :body (str "served " (:path req))}))
+                                {:status 200 :body (str "served " (:uri req))}))
                             {:idle-ms 5000}))
   (Thread/sleep 400)
   (let [fd (client/connect "127.0.0.1" (+ PORT 10))]
@@ -104,13 +104,13 @@
 (defn- http10-server [port]
   (future (http/http-listen port
                             (fn [req]
-                              (case (:path req)
+                              (case (:uri req)
                                 "/s"     {:status 200
                                           :stream (fn [write!] (write! "a") (write! "") (write! "b") (write! "c"))}
                                 "/empty" {:status 204 :stream (fn [write!] (write! "never"))}
                                 "/boom"  {:status 200
                                           :stream (fn [write!] (write! "x") (throw (ex-info "boom" {})))}
-                                {:status 200 :body (str "served " (:path req))}))
+                                {:status 200 :body (str "served " (:uri req))}))
                             {:idle-ms 5000}))
   (Thread/sleep 400))
 
