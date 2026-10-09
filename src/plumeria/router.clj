@@ -1,13 +1,18 @@
 (ns plumeria.router
-  "Routes-as-data dispatch. A route is a [method path handler] triple. Path
+  "Routes-as-data dispatch over Ring request keys. A route is a
+  [method path handler] triple, the method a lower-case keyword (`:get`) as
+  in :request-method. Path
   segments starting with `:` are params, captured into :path-params on the
-  request map (keyword-keyed). A final `*name` segment is a catch-all: it
+  request map (keyword-keyed, percent-decoded as UTF-8). A final `*name` segment is a catch-all: it
   captures the rest of the path (one or more segments, joined by `/`) under
   :name. (router routes) builds a handler that dispatches, exact matches
-  always winning over param matches and param matches over catch-alls. A HEAD
-  request with no HEAD route falls back to the GET route. A path with routes
+  always winning over param matches and param matches over catch-alls. A :head
+  request with no :head route falls back to the :get route. A path with routes
   but none for the method answers 405 with an Allow header, or 204 with Allow
   for OPTIONS; a path with no routes at all answers 404.
+
+  Matching reads :request-method and :uri only; the query string lives in
+  :query-string and is never part of the match.
 
   Trailing-slash note: exact matches are literal string comparison (`/foo/`
   and `/foo` are different keys), but param matching splits on `/` via
@@ -26,13 +31,49 @@
   {:all \"files\"}."
   (:require [clojure.string :as str]))
 
-(defn GET    [path handler] ["GET" path handler])
-(defn POST   [path handler] ["POST" path handler])
-(defn PUT    [path handler] ["PUT" path handler])
-(defn DELETE [path handler] ["DELETE" path handler])
-(defn PATCH  [path handler] ["PATCH" path handler])
-(defn HEAD   [path handler] ["HEAD" path handler])
-(defn OPTIONS [path handler] ["OPTIONS" path handler])
+(defn GET    [path handler] [:get path handler])
+(defn POST   [path handler] [:post path handler])
+(defn PUT    [path handler] [:put path handler])
+(defn DELETE [path handler] [:delete path handler])
+(defn PATCH  [path handler] [:patch path handler])
+(defn HEAD   [path handler] [:head path handler])
+(defn OPTIONS [path handler] [:options path handler])
+
+(defn- hex-val
+  "The value 0-15 of a hex digit char, else nil."
+  [c]
+  (let [d (Character/digit (char c) 16)]
+    (when (<= 0 d) d)))
+
+(defn- url-decode
+  "Percent-decode s as UTF-8: %XX (either case) is one byte, every other
+  char's UTF-8 bytes pass through (`+` stays `+`). nil for a `%` not followed
+  by two hex digits, or for bytes that aren't valid UTF-8."
+  [s]
+  (let [out (java.io.ByteArrayOutputStream.)
+        n   (count s)]
+    (loop [i 0]
+      (if (< i n)
+        (let [j (or (str/index-of s "%" i) n)]
+          (.write out (.getBytes (subs s i j) "UTF-8"))
+          (if (< j n)
+            (let [hi (when (< (+ j 2) n) (hex-val (nth s (+ j 1))))
+                  lo (when hi (hex-val (nth s (+ j 2))))]
+              (when lo
+                (.write out (int (+ (* 16 hi) lo)))
+                (recur (+ j 3))))
+            (recur j)))
+        (let [bs  (.toByteArray out)
+              res (String. bs "UTF-8")]
+          (when (java.util.Arrays/equals (.getBytes res "UTF-8") bs)
+            res))))))
+
+(defn- decode-params
+  "params with every value percent-decoded, or nil when any value is bad."
+  [params]
+  (reduce-kv (fn [m k v]
+               (if-let [d (url-decode v)] (assoc m k d) (reduced nil)))
+             {} params))
 
 (defn- param-seg? [seg] (str/starts-with? seg ":"))
 (defn- splat-seg?
@@ -118,26 +159,30 @@
         (apply concat tiers)))
 
 (defn- allow-header
-  "The Allow value for `methods`: OPTIONS always (the router answers it), HEAD
-  whenever GET is there (HEAD falls back to GET), sorted."
+  "The Allow value for `methods` (keywords): OPTIONS always (the router
+  answers it), HEAD whenever :get is there (HEAD falls back to GET), as
+  upper-case names, sorted."
   [methods]
-  (str/join ", " (sort (cond-> (conj methods "OPTIONS")
-                         (methods "GET") (conj "HEAD")))))
+  (str/join ", " (sort (map (comp str/upper-case name)
+                            (cond-> (conj methods :options)
+                              (methods :get) (conj :head))))))
 
 (defn router
   "Build a handler fn: exact [method path] match tried first (always wins
   over a param match, regardless of route declaration order); on a miss,
   scan param routes (paths with `:name` segments) for one whose method and
   segment shape match, capturing param values under :path-params (keyword
-  keys, raw undecoded strings); catch-all (`*name`) routes are tried after
-  every other param route. The match path is the request path with any
-  query string (?…) stripped. A catch-all that isn't the last segment, or
+  keys, percent-decoded UTF-8 strings; a bad escape answers 400 and the
+  handler is not called, and matching runs on the raw segments so `%2F` never
+  changes the route shape); catch-all (`*name`) routes are tried after
+  every other param route. Routes match :request-method and :uri
+  (the query string is :query-string, not part of the match). A catch-all that isn't the last segment, or
   has no name, throws ex-info here, when the router is built.
 
   A HEAD request with no HEAD route falls back to the GET route, tier by
   tier: an explicit HEAD route wins over a GET route in the same tier, and a
   GET route in a higher tier wins over a HEAD route in a lower one (the
-  handler still sees :method \"HEAD\"; plumeria.core drops the body). When no
+  handler still sees :request-method :head; plumeria.core drops the body). When no
   route answers, the methods with a route matching the path decide
   the answer: none is 404; otherwise OPTIONS gets 204 and any other method
   405, both with an Allow header listing those methods plus OPTIONS, and
@@ -154,19 +199,19 @@
         entries      (keep route->param-entry routes)
         tiers        [(vec (remove :splat entries)) (vec (filter :splat entries))]]
     (fn [req]
-      (let [method       (:method req)
-            path         (:path req)
-            q            (str/index-of path "?")
-            match-path   (if q (subs path 0 q) path)
+      (let [method       (:request-method req)
+            match-path   (:uri req)
             req-segments (path->segments match-path)
             hit          (find-route exact-table tiers
-                                     (if (= "HEAD" method) ["HEAD" "GET"] [method])
+                                     (if (= :head method) [:head :get] [method])
                                      match-path req-segments)]
         (if-let [[handler params] hit]
-          (handler (assoc req :path-params params))
+          (if-let [decoded (decode-params params)]
+            (handler (assoc req :path-params decoded))
+            {:status 400 :body "bad request"})
           (let [methods (path-methods exact-table tiers match-path req-segments)]
             (cond
               (empty? methods)     {:status 404 :body "not found"}
-              (= "OPTIONS" method) {:status 204 :headers {"Allow" (allow-header methods)}}
+              (= :options method) {:status 204 :headers {"Allow" (allow-header methods)}}
               :else                {:status 405 :headers {"Allow" (allow-header methods)}
                                     :body "method not allowed"})))))))
