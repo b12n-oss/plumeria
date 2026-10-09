@@ -58,14 +58,18 @@
   minus any pair safe-header? refuses. A keyword name is used by its name and
   values go through str first, so a number is fine. A sequential value is
   several lines of the same header, one pair per element, in order, each
-  checked on its own."
+  checked on its own. Names differing only by case are one header: a later
+  entry with the same lower-cased name replaces an earlier one, as long as it
+  kept at least one safe line."
   [headers]
-  (into []
-        (comp (mapcat (fn [[k v]]
-                        (let [lc (str/lower-case (if (keyword? k) (name k) (str k)))]
-                          (map (fn [x] [lc (str x)]) (if (sequential? v) v [v])))))
-              (filter safe-header?))
-        (or headers {})))
+  (->> (or headers {})
+       (keep (fn [[k v]]
+               (let [lc    (str/lower-case (if (keyword? k) (name k) (str k)))
+                     lines (filterv safe-header? (map (fn [x] [lc (str x)]) (if (sequential? v) v [v])))]
+                 (when (seq lines) [lc lines]))))
+       (into {})
+       vals
+       (into [] cat)))
 
 (defn- user-headers
   "header-pairs without the framework's framing names (content-length,
@@ -102,12 +106,16 @@
   ([resp connection framing]
    (let [{:keys [status headers]} resp
          status (or status 200)]
+     (when-not (or (#{:chunked :close} framing) (and (integer? framing) (not (neg? framing))))
+       (throw (ex-info (str "render-head framing must be :chunked, :close or a non-negative integer, got "
+                            (pr-str framing))
+                       {:framing framing})))
      (head-string status headers
                   (cond
                     (bodyless-status? status) []
                     (= :chunked framing)      [["transfer-encoding" "chunked"]]
-                    (integer? framing)        [["content-length" (str framing)]]
-                    :else                     [])
+                    (= :close framing)        []
+                    :else                     [["content-length" (str framing)]])
                   connection))))
 
 (defn render-bytes

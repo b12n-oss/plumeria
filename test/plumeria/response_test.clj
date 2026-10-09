@@ -218,5 +218,20 @@
   (is (= "2\r\nab\r\n" (String. (response/chunk (.getBytes "ab" "UTF-8")) "UTF-8")))
   (is (false? (sequential? (byte-array 1)))))
 
+(deftest render-head-rejects-bad-framing
+  (doseq [bad [true nil -1 :bogus "5"]]
+    (is (thrown? Exception (response/render-head {:status 200} "close" bad)) (pr-str bad)))
+  (is (thrown? Exception (response/render-head {:status 204} "close" true))))
+
+(deftest case-variant-header-names-collapse
+  (let [out (response/render {:status 200 :headers {"A" "1" "a" "2"}} "close")]
+    (is (= 1 (count (re-seq #"(?m)^a: " out))))
+    (is (str/includes? out "a: 2\r\n")))
+  (let [out (response/render {:status 200 :headers {"X" "ok" "x" "bad\r\nI: 1"}} "close")]
+    (is (str/includes? out "x: ok\r\n")))
+  (let [out (response/render {:status 200 :headers {"S" "1" "s" ["p" "q"]}} "close")]
+    (is (str/includes? out "s: p\r\ns: q\r\n"))
+    (is (not (str/includes? out "s: 1")))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.response-test)]
   (when (pos? (+ fail error)) (System/exit 1)))
