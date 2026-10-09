@@ -176,7 +176,9 @@
   handler is not called, and matching runs on the raw segments so `%2F` never
   changes the route shape); catch-all (`*name`) routes are tried after
   every other param route. Routes match :request-method and :uri
-  (the query string is :query-string, not part of the match). A catch-all that isn't the last segment, or
+  (the query string is :query-string, not part of the match). :uri is matched
+  raw, with no normalization, so `/users/%6Eew` does not hit an exact
+  `/users/new` route and falls to a `/users/:id` route as {:id \"new\"}. A catch-all that isn't the last segment, or
   has no name, throws ex-info here, when the router is built.
 
   A HEAD request with no HEAD route falls back to the GET route, tier by

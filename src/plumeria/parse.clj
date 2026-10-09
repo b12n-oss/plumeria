@@ -62,7 +62,7 @@
   "Split a request TARGET into [uri query-string]. Splits on the first `?`;
   query-string is nil without one and \"\" for a bare `?`. An absolute-form
   target (case-insensitive http:// or https://) is reduced to its path, an empty
-  path becoming \"/\"."
+  path becoming \"/\" (for origin-form too: \"?x\" gives [\"/\" \"x\"])."
   [target]
   (let [abs?   (re-find (re-pattern "^(?i)https?://") target)
         target (if abs?
@@ -74,9 +74,9 @@
                          :else                          "/"))
                  target)
         q      (str/index-of target "?")]
-    (if q
-      [(subs target 0 q) (subs target (inc q))]
-      [target nil])))
+    (let [path (if q (subs target 0 q) target)
+          path (if (= "" path) "/" path)]
+      [path (when q (subs target (inc q)))])))
 
 (defn server-name
   "The Ring :server-name for a Host header value HOST (nil allowed): \"localhost\"

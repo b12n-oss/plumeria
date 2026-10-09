@@ -159,6 +159,27 @@
       (is (java.util.Arrays/equals body src))
       (is @c10))))
 
+(deftest stream-closed-when-write-fails
+  ;; The peer goes away mid-body: the handler's InputStream must still be closed.
+  (let [closed (atom false)
+        endless (proxy [java.io.InputStream] []
+                  (read ([] 120)
+                        ([b] (java.util.Arrays/fill ^bytes b (byte 120)) (alength ^bytes b))
+                        ([b off len] (java.util.Arrays/fill ^bytes b (int off) (int (+ off len)) (byte 120)) len))
+                  (close [] (reset! closed true)))]
+    (serve! (+ PORT 9) (fn [_] {:status 200 :body endless}))
+    (let [fd (client/connect "127.0.0.1" (+ PORT 9))]
+      (client/set-recv-timeout! fd 3000)
+      (client/send! fd "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+      (let [buf (byte-array 256)]
+        (.read (.getInputStream fd) buf))
+      (client/close fd))
+    (loop [i 0]
+      (when (and (not @closed) (< i 100))
+        (Thread/sleep 50)
+        (recur (inc i))))
+    (is @closed)))
+
 (deftest seq-body
   (serve! (+ PORT 6) (fn [_] {:status 200 :body ["a" "b" "c"]}))
   (let [resp (String. (exchange (+ PORT 6) "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") "UTF-8")]

@@ -43,6 +43,7 @@
   (is (= ["/a" "b=1?c"]   (parse/split-target "/a?b=1?c")))      ; Review Focus 1
   (is (= ["/x" "y"]       (parse/split-target "http://h:8080/x?y")))
   (is (= ["/" nil]        (parse/split-target "HTTP://h")))
+  (is (= ["/" "x"]        (parse/split-target "?x")))
   (is (= ["*" nil]        (parse/split-target "*"))))
 
 (deftest server-name-cases

@@ -3,9 +3,10 @@
 
   render emits a complete response (headers + body) with a correct (UTF-8
   byte-count) Content-Length. render-head emits just the status line + headers
-  for a STREAMING response (Transfer-Encoding: chunked in place of
-  Content-Length, or no framing header for an HTTP/1.0 client, whose body
-  ends when the connection closes) — paired with chunk (wire-encode one chunk of a
+  for a response whose body is written separately: a STREAMING one
+  (Transfer-Encoding: chunked in place of Content-Length, or no framing header
+  for an HTTP/1.0 client, whose body ends when the connection closes) or a
+  File (Content-Length from its size) — paired with chunk (wire-encode one chunk of a
   chunked-transfer body) and chunk-end (the terminating zero-length chunk) for
   a handler that writes its body incrementally via plumeria.core's
   :stream mechanism. Both render and render-head take the framework-chosen
@@ -15,7 +16,9 @@
   header whose name isn't a token or whose value holds CR, LF or NUL is dropped
   (no response splitting), and framework framing headers
   (content-length/transfer-encoding, connection) always WIN over user-supplied
-  headers. A non-string body is coerced via str.
+  headers. The body kind (see body-kind) picks the writer: a byte[] is sent as
+  is, a String or any other value via the UTF-8 of its str, a File or an
+  InputStream is read in slices, and a sequential body is sent chunk by chunk.
   The json helper encodes a value via plumeria.json and sets
   Content-Type: application/json; the sse helper wraps :stream to frame
   Server-Sent Events (Content-Type: text/event-stream)."

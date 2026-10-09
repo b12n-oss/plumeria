@@ -6,6 +6,7 @@
             [ring.middleware.params :refer [wrap-params]]
             [ring.middleware.keyword-params :refer [wrap-keyword-params]]
             [ring.util.response :as response]
+            [clojure.edn :as edn]
             [clojure.string :as str])
   (:import (java.net Socket)))
 
@@ -67,7 +68,7 @@
         bs (exchange req)
         [head body] (split-response bs)
         body-str (String. body "UTF-8")
-        params (clojure.edn/read-string body-str)]
+        params (edn/read-string body-str)]
     (is (str/includes? head "HTTP/1.1 200"))
     (is (str/includes? head "content-type: text/plain\r\n"))
     (is (= params {:a "1" :b "hé"}))))
@@ -77,7 +78,7 @@
         bs (exchange req)
         [head body] (split-response bs)
         body-str (String. body "UTF-8")
-        params (clojure.edn/read-string body-str)]
+        params (edn/read-string body-str)]
     (is (str/includes? head "HTTP/1.1 200"))
     (is (= params {:a "1" :c "3"}))))
 
