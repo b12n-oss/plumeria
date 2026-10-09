@@ -11,7 +11,7 @@
 
 (def ^:const PORT 18170)
 
-(defn- recv-all
+(defn- recv-bytes
   "Read all response bytes from socket until peer closes."
   [^Socket s]
   (let [in (.getInputStream s)
@@ -38,24 +38,18 @@
             :else (recur (inc i))))))
 
 (defn- exchange
-  "Send raw HTTP request, return response."
+  "Send raw HTTP request, return response bytes."
   [req-str]
   (let [fd (client/connect "127.0.0.1" PORT)]
     (client/set-recv-timeout! fd 3000)
     (client/send! fd req-str)
-    (let [bs (recv-all fd)]
+    (let [bs (recv-bytes fd)]
       (client/close fd)
       bs)))
 
-(defn- serve! [handler]
-  (future (http/http-listen PORT handler {:idle-ms 5000}))
-  (Thread/sleep 400))
-
-(def ^:const README-PATH "/Users/choomnuanb/dev/b12n-oss/plumeria/README.md")
-
 (defn- handler [req]
   (case (:uri req)
-    "/file" {:status 200 :body (java.io.File. README-PATH)}
+    "/file" {:status 200 :body (java.io.File. "README.md")}
     (-> (response/response (pr-str (:params req)))
         (response/content-type "text/plain"))))
 
@@ -64,34 +58,31 @@
       wrap-keyword-params
       wrap-params))
 
+;; Start server once for the namespace; sleep to ensure port is bound.
+(future (http/http-listen PORT wrapped-handler {:idle-ms 5000}))
+(Thread/sleep 400)
+
 (deftest get-with-url-query-params
-  (serve! wrapped-handler)
   (let [req "GET /p?a=1&b=h%C3%A9 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
         bs (exchange req)
         [head body] (split-response bs)
-        body-str (String. body "UTF-8")]
+        body-str (String. body "UTF-8")
+        params (clojure.edn/read-string body-str)]
     (is (str/includes? head "HTTP/1.1 200"))
     (is (str/includes? head "content-type: text/plain\r\n"))
-    (is (str/includes? body-str ":a"))
-    (is (str/includes? body-str "\"1\""))
-    (is (str/includes? body-str ":b"))
-    (is (str/includes? body-str "\"hé\""))))
+    (is (= params {:a "1" :b "hé"}))))
 
 (deftest post-with-form-body
-  (serve! wrapped-handler)
   (let [req "POST /p?a=1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\nConnection: close\r\n\r\nc=3"
         bs (exchange req)
         [head body] (split-response bs)
-        body-str (String. body "UTF-8")]
+        body-str (String. body "UTF-8")
+        params (clojure.edn/read-string body-str)]
     (is (str/includes? head "HTTP/1.1 200"))
-    (is (str/includes? body-str ":a"))
-    (is (str/includes? body-str "\"1\""))
-    (is (str/includes? body-str ":c"))
-    (is (str/includes? body-str "\"3\""))))
+    (is (= params {:a "1" :c "3"}))))
 
 (deftest get-file-response
-  (serve! wrapped-handler)
-  (let [expected-len (.length (java.io.File. README-PATH))
+  (let [expected-len (.length (java.io.File. "README.md"))
         req "GET /file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
         bs (exchange req)
         [head body] (split-response bs)]
