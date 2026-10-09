@@ -55,7 +55,7 @@
   the body. Such a client can't tell a stream cut short by a throw from a
   complete one; HTTP/1.0 has no way to say so."
   [send! resp connection head? chunked?]
-  (let [head (try (response/render-head resp connection chunked?)
+  (let [head (try (response/render-head resp connection (if chunked? :chunked :close))
                   (catch Exception _ ::render-failed))]
     (cond
       (= head ::render-failed)
