@@ -104,9 +104,12 @@
 (defn- http10-server [port]
   (future (http/http-listen port
                             (fn [req]
-                              (if (= "/s" (:path req))
-                                {:status 200
-                                 :stream (fn [write!] (write! "a") (write! "") (write! "b") (write! "c"))}
+                              (case (:path req)
+                                "/s"     {:status 200
+                                          :stream (fn [write!] (write! "a") (write! "") (write! "b") (write! "c"))}
+                                "/empty" {:status 204 :stream (fn [write!] (write! "never"))}
+                                "/boom"  {:status 200
+                                          :stream (fn [write!] (write! "x") (throw (ex-info "boom" {})))}
                                 {:status 200 :body (str "served " (:path req))}))
                             {:idle-ms 5000}))
   (Thread/sleep 400))
@@ -140,16 +143,35 @@
       (is (str/includes? resp "served /a"))
       (is (str/includes? resp "served /b")))))
 
-(deftest http10-head-of-a-stream-is-headers-only
+(deftest http10-headers-only-streams-close-too
+  ;; HEAD of a stream and a bodyless-status stream write headers only, and
+  ;; still close for a 1.0 client: the pipelined /b after each is never served.
   (http10-server (+ PORT 13))
-  (let [fd (client/connect "127.0.0.1" (+ PORT 13))]
+  (doseq [first-req ["HEAD /s HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+                     "GET /empty HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"]]
+    (let [fd (client/connect "127.0.0.1" (+ PORT 13))]
+      (client/set-recv-timeout! fd 2000)
+      (client/send! fd (str first-req "GET /b HTTP/1.0\r\n\r\n"))
+      (let [resp (client/recv-all fd)]
+        (client/close fd)
+        (is (str/includes? resp "connection: close\r\n"))
+        (is (not (str/includes? resp "transfer-encoding")))
+        (is (not (str/includes? resp "never")))
+        (is (str/ends-with? resp "\r\n\r\n"))
+        (is (not (str/includes? resp "served /b")))))))
+
+(deftest http10-mid-stream-throw-just-closes
+  ;; The bytes written before the throw go out, then the close; a 1.0 client
+  ;; can't tell this from a complete body (documented limit of F.2b).
+  (http10-server (+ PORT 14))
+  (let [fd (client/connect "127.0.0.1" (+ PORT 14))]
     (client/set-recv-timeout! fd 2000)
-    (client/send! fd "HEAD /s HTTP/1.0\r\n\r\n")
+    (client/send! fd (str "GET /boom HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+                          "GET /b HTTP/1.0\r\n\r\n"))
     (let [resp (client/recv-all fd)]
       (client/close fd)
-      (is (str/includes? resp "connection: close\r\n"))
-      (is (not (str/includes? resp "transfer-encoding")))
-      (is (str/ends-with? resp "\r\n\r\n")))))
+      (is (str/ends-with? resp "\r\n\r\nx"))
+      (is (not (str/includes? resp "served /b"))))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.stream-test)]
   (when (pos? (+ fail error)) (System/exit 1)))

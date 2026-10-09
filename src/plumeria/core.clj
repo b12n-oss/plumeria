@@ -72,6 +72,7 @@
                            (throw (ex-info "stream write failed" {})))))]
           (try ((:stream resp) write!) (catch Exception _ (reset! ok? false)))
           ;; `and` short-circuits: chunk-end is never attempted once ok? is false.
+          ;; An unchunked (HTTP/1.0) stream has no terminator; the close ends it.
           (and @ok? (or (not chunked?) (send! response/chunk-end))))))))
 
 (defn- keep-alive?

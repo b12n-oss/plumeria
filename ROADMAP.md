@@ -175,7 +175,8 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   `:stream` response to a request that isn't HTTP/1.1 gets no
   `Transfer-Encoding` and no `Content-Length`, each `write!` goes out as raw
   bytes, and the connection closes to end the body, even when the client asked
-  for keep-alive. A buffered `:body` response to HTTP/1.0 keeps its
+  for keep-alive. A HEAD of a stream or a bodyless-status stream to HTTP/1.0
+  closes too. A buffered `:body` response to HTTP/1.0 keeps its
   `Content-Length` and its keep-alive. `response/render-head` takes an
   optional `chunked?`. Limit: a close-delimited body can't signal truncation,
   so a 1.0 client can't tell a stream cut short by a throw from a complete
