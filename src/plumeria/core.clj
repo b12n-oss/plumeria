@@ -113,7 +113,7 @@
                   (let [r (.read in buf 0 (int (min WRITE-SLICE (- n sent))))]
                     (if (pos? r)
                       (let [out (byte-array r)]
-                        (dotimes [i r] (aset out i (aget buf i)))
+                        (System/arraycopy buf 0 out 0 r)
                         (and (send! out) (recur (+ sent r))))
                       false)))))))
         (finally (try (.close in) (catch Exception _ nil)))))))

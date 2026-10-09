@@ -11,8 +11,8 @@
 
 (defn- concat-bytes [a b]
   (let [na (alength a) nb (alength b) out (byte-array (+ na nb))]
-    (dotimes [i na] (aset out i (aget a i)))
-    (dotimes [i nb] (aset out (+ na i) (aget b i)))
+    (System/arraycopy a 0 out 0 na)
+    (System/arraycopy b 0 out na nb)
     out))
 
 (defn- head-terminator
@@ -43,7 +43,7 @@
 
 (defn- slice [ba start end]
   (let [out (byte-array (- end start))]
-    (dotimes [i (- end start)] (aset out i (aget ba (+ start i))))
+    (System/arraycopy ba start out 0 (- end start))
     out))
 
 (defn reader

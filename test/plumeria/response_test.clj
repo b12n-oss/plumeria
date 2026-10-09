@@ -191,6 +191,15 @@
   (is (str/includes? (response/render {:status 200 :body nil} "close") "content-length: 0\r\n"))
   (is (str/includes? (response/render {:status 200 :body 42} "close") "content-length: 2\r\n\r\n42")))
 
+(deftest chunk-of-a-large-payload
+  (let [payload (byte-array (map #(unchecked-byte (mod % 253)) (range 100000)))
+        out     (response/chunk payload)
+        head    (.getBytes "186a0\r\n" "UTF-8")]                          ; 100000 = 0x186a0
+    (is (= (+ (alength head) 100000 2) (alength out)))
+    (is (= (vec head) (vec (take (alength head) out))))
+    (is (= (vec payload) (vec (take 100000 (drop (alength head) out)))))
+    (is (= [13 10] (vec (take-last 2 out))))))
+
 (deftest render-head-framing
   (is (str/includes? (response/render-head {:status 200} "close" 1234) "content-length: 1234\r\n"))
   (is (not (str/includes? (response/render-head {:status 204} "close" 1234) "content-length"))))

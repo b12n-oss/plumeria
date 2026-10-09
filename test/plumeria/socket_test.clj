@@ -41,6 +41,22 @@
     (is (= 20 (count (filter true? ok))))
     (socket/close! ss)))
 
+(deftest read-returns-exactly-the-bytes-sent
+  ;; more than one READ-CHUNK: every read! answers a byte array holding exactly
+  ;; what arrived, so the concatenation equals the payload
+  (let [ss      (socket/listen! "127.0.0.1" 0)
+        c       (client/connect "127.0.0.1" (.getLocalPort ss))
+        srv     (socket/accept! ss)
+        payload (byte-array (map #(unchecked-byte (mod % 251)) (range 200000)))]
+    (doto (.getOutputStream c) (.write payload) (.flush))
+    (client/close c)
+    (let [got (loop [acc []]
+                (let [r (socket/read! srv 2000)]
+                  (if (bytes? r) (recur (into acc r)) acc)))]
+      (is (= (count payload) (count got)))
+      (is (= (vec payload) got)))
+    (socket/close! srv) (socket/close! ss)))
+
 (deftest read-times-out-to-eof
   (let [ss   (socket/listen! "127.0.0.1" 0)
         c    (client/connect "127.0.0.1" (.getLocalPort ss))
