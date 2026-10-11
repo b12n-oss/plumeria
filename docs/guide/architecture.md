@@ -89,7 +89,10 @@ closes, since HTTP/1.0 has no chunked coding: the bytes go out unframed and the
 close marks the end of the body. A connection is also capped at `:max-requests`. Request-size limits
 (`:max-head` / `:max-body`) bound the request itself — a head with no
 terminator inside `:max-head`, or a body past `:max-body`, gets a
-`431`/`413` and the loop ends with `Connection: close`.
+`431`/`413` and the loop ends with `Connection: close`. An HTTP/1.1 request
+with `Expect: 100-continue` gets an interim `100 Continue` just before its body
+is read, so the client sends it at once instead of waiting (curl waits 1 s);
+a body past `:max-body` gets its `413` with no `100` first.
 
 ### Two clocks: an idle window and a request deadline
 

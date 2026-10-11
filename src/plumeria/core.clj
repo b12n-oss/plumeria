@@ -206,6 +206,10 @@
   {400 "bad request" 408 "request timeout" 501 "not implemented"
    505 "http version not supported"})
 
+;; Expect: 100-continue. The client holds its body until it sees this (curl
+;; waits 1 s), so it goes out only when the body will actually be read.
+(def ^:private continue-bytes (.getBytes "HTTP/1.1 100 Continue\r\n\r\n" "UTF-8"))
+
 ;; ---- the connection loop --------------------------------------------------
 (defn- serve-connection
   "Serve `entry`'s client on its own fiber. `entry` ({:client :window
@@ -241,6 +245,9 @@
                                       {:status s :body (reject-text s "bad request")}
                                       "close")
                          (let [clen (:length framing)
+                               _    (when (and (pos? clen) (<= clen (:max-body opts))
+                                               (parse/expects-continue? parsed))
+                                      (send! continue-bytes))
                                ;; the body shares the request deadline: no re-arm
                                body (if (pos? clen)
                                       (conn/read-body! rdr clen (:max-body opts))

@@ -141,6 +141,15 @@
   (is (= {:length 0}   (parse/frame-body "GET / HTTP/1.0\r\nHost: x")))
   (is (= {:length 0}   (parse/frame-body "GET / HTTP/1.1\r\nHost: x"))))
 
+(deftest expects-continue
+  (let [req (fn [proto v] {:protocol proto :headers (if v {"expect" v} {})})]
+    (is (true? (parse/expects-continue? (req "HTTP/1.1" "100-continue"))))
+    (is (true? (parse/expects-continue? (req "HTTP/1.1" " 100-Continue "))))
+    (is (true? (parse/expects-continue? (req "HTTP/1.1" "foo,100-continue"))))
+    (is (false? (parse/expects-continue? (req "HTTP/1.0" "100-continue"))))
+    (is (false? (parse/expects-continue? (req "HTTP/1.1" "200-ok"))))
+    (is (false? (parse/expects-continue? (req "HTTP/1.1" nil))))))
+
 (deftest connection-tokens
   ;; H.10: Connection is a comma-separated token list, case-insensitive, and
   ;; repeated Connection lines combine (RFC 9110 §5.3, §7.6.1)
