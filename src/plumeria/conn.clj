@@ -78,12 +78,23 @@
         (reset! pos 0)
         true))))
 
+(defn- advance!
+  "Move the read offset `n` bytes on. A fully read buffer is dropped, and a read
+  prefix over 64 KB is cut off, so a connection doesn't hold a copy of the body
+  it just read until its next fill."
+  [{:keys [buf pos]} n]
+  (let [cur @buf p (+ @pos n) len (alength cur)]
+    (cond
+      (= p len)    (do (reset! buf (byte-array 0)) (reset! pos 0))
+      (> p 65536)  (do (reset! buf (slice cur p len)) (reset! pos 0))
+      :else        (reset! pos p))))
+
 (defn- take!
   "The next `n` unread bytes as a fresh array; the caller has checked
   (<= n (avail rdr))."
-  [{:keys [buf pos]} n]
+  [{:keys [buf pos] :as rdr} n]
   (let [p @pos out (slice @buf p (+ p n))]
-    (reset! pos (+ p n))
+    (advance! rdr n)
     out))
 
 (defn- window-deadline
@@ -138,8 +149,8 @@
       (let [cur @buf p @pos t (head-terminator cur p)]
         (cond
           (and t (nth t 2))
-          (let [idx (nth t 0) head (take! rdr (- idx p))]
-            (reset! pos (+ idx (nth t 1)))
+          (let [idx (nth t 0) head (slice cur p idx)]
+            (advance! rdr (+ (- idx p) (nth t 1)))      ; the head and its terminator
             head)
           t :bad-terminator
           (> (avail rdr) max-head) :too-large
@@ -223,7 +234,7 @@
             (> (+ (* v 16) d) room) :too-large
             :else (recur (inc i) (+ (* v 16) d) true)))))))
 
-(defn- skip! [{:keys [pos]} n] (swap! pos + n))
+(defn- skip! [rdr n] (advance! rdr n))
 
 (defn- read-data!
   "Append the next `size` bytes to `pieces` as they arrive, then consume the

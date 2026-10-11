@@ -185,5 +185,21 @@
                          (fn [] (if (= 1 (swap! n inc)) (b "5\r\nhel") :timeout))))]
     (is (= :timeout (conn/read-chunked! r 1024)))))
 
+(deftest read-body-releases-the-buffer
+  ;; a 200 KB body over 4 KB fills: once read, the reader holds only what's
+  ;; left, not a copy of the whole body until the next request
+  (let [body   (byte-array 204800 (byte 97))
+        chunks (map byte-array (partition-all 4096 (concat (seq (b "P / HTTP/1.1\r\n\r\n")) (seq body))))
+        r      (conn/reader (apply fake chunks))]
+    (conn/read-head! r 8192)
+    (is (= 204800 (alength (conn/read-body! r 204800 1048576))))
+    (is (zero? (alength @(:buf r))) "nothing left: the buffer is released"))
+  (let [big (apply str (repeat 100000 "a"))
+        r   (conn/reader (fake (b (str "P / HTTP/1.1\r\n\r\n" big "NEXT"))))]
+    (conn/read-head! r 8192)
+    (conn/read-body! r 100000 1048576)
+    (is (< (alength @(:buf r)) 65536) "a large consumed prefix is dropped")
+    (is (= "NEXT" (s (conn/read-body! r 4 8192))))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.conn-test)]
   (System/exit (if (pos? (+ fail error)) 1 0)))
