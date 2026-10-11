@@ -5,7 +5,26 @@ Where the project is and what's deliberately deferred. This consolidates the
 `docs/guide/architecture.md`, and the design specs — it is not a schedule.
 
 Entries are coded for easy reference: **`H.n`** near-term hardening,
-**`F.n`** HTTP features, **`A.n`** the actor track. Cite them like `H.3`.
+**`F.n`** HTTP features, **`P.n`** performance, **`A.n`** the actor track.
+Cite them like `H.3`.
+
+## Next, in priority order (2026-10-12)
+
+Ranked by what each does for a real app against what it costs, after a
+comparison with http-kit, Jetty, Aleph and `jolt-lang/ring-chez-adapter` (which
+already ships WebSocket, gzip, multipart, static files, a reverse proxy and a
+failure hook). Details are in each entry below.
+
+1. Small and urgent: `H.15` (done), `F.9` (done), `F.10` the `:on-error` hook,
+   `F.11` proxy headers, `P.1` a benchmark.
+2. What other servers ship and plumeria doesn't: `F.12` with `F.1` (streamed and
+   chunked request bodies), `F.6` WebSocket, `F.13` a Ring adapter entry point
+   with async handlers, `F.14` gzip, `F.15` static files with caching and
+   ranges, `F.16` cookies, `F.17` multipart.
+3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS,
+   `F.18` request logging and metrics.
+
+Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
 
 ## Shipped
 
@@ -37,8 +56,8 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
 > 2026-07-26**, unblocked by a recurring-idle-timer retry mitigation for the
 > jolt-core/libuv lost-wakeup it exposed (below). All near-term hardening
 > (`H.1`–`H.7b`) is now shipped, and `F.2` (streaming) shipped 2026-07-30.
-> `H.8`–`H.14` shipped 2026-10-08. The remaining open items are
-> `F.1`/`F.6`/`F.7` and the `A.1`/`A.2` actor track below.
+> `H.8`–`H.14` shipped 2026-10-08 and `H.15` on 2026-10-12. The open items
+> are ranked under *Next, in priority order* above.
 >
 > The 2026-10-08 port to `jolt.socket` removed the mechanisms `H.5` and `H.7b`'s
 > mitigation relied on (the `jolt.fiber` wakeup permit, the recurring libuv idle
@@ -158,6 +177,11 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   yet; that waits for an error hook. `bb emfile-check` (also in CI) runs the
   server out of fds under `ulimit -n 64`, frees them, and checks a new
   connection is served; it failed before this fix.
+- [x] **`H.15` · Bind loopback by default.** (done 2026-10-12) `http-listen`
+  bound `0.0.0.0`, so every server was reachable from the network, whatever the
+  caller meant. It now binds `127.0.0.1` unless `:host` names another interface;
+  `{:host "0.0.0.0"}` serves every interface as before. ring-chez-adapter made
+  the same call for the same reason.
 
 ## HTTP feature completeness (deferred by the arc's scope)
 
@@ -248,8 +272,60 @@ Entries are coded for easy reference: **`H.n`** near-term hardening,
   throws `ex-info`. No request-handling integration — handlers call
   `(json/decode (slurp (:body req)))` themselves, same as `encode`/`response/json`.
   Design: kept outside this repo.)
-- [ ] **`F.6` · WebSocket upgrade.**
-- [ ] **`F.7` · TLS (`https://`).**
+- [ ] **`F.6` · WebSocket upgrade.** http-kit, Aleph and ring-chez-adapter all
+  have one. Use Ring 1.11's `:ring.websocket/listener` response shape, so
+  handlers written for Ring's websocket API run unchanged. ring-chez-adapter's
+  `websocket.clj` is the reference for framing.
+- [ ] **`F.7` · TLS (`https://`).** Jolt binds OpenSSL only on the client side
+  (`stdlib/jolt/mvn_http.clj`, 0.8.21), and those calls block, which invariant 1
+  forbids on a connection fiber. A server needs OpenSSL driven through memory
+  BIOs, with the socket I/O staying on `jolt.socket`. Large; `F.11` behind a
+  TLS-terminating proxy covers most deployments meanwhile.
+- [x] **`F.9` · `Expect: 100-continue`.** (done 2026-10-12) A client that sends
+  it holds its body until the server answers `100 Continue`; curl sends it on
+  large POSTs and waits 1 s before giving up, so a 2 MB curl POST took 1.11 s.
+  The server now writes the `100` just before reading the body (0.07 s), for
+  HTTP/1.1 only, and not when the body is over `:max-body`, which gets its `413`
+  with no `100` first. Other expectations are ignored rather than answered
+  `417`.
+- [ ] **`F.10` · `:on-error` hook.** A handler that throws gets a bare `500`
+  and nothing is reported; neither are `H.14`'s accept retries, `H.11`'s dropped
+  response headers, or `H.12`'s reaper closes. One fn of `(event-map)` that the
+  server calls for each, with a default that prints to stderr. ring-chez's
+  `:on-failure` is the reference. Comes before `F.18`.
+- [ ] **`F.11` · Proxy headers.** Opt-in: read `Forwarded`, or
+  `X-Forwarded-For`/`-Proto`/`-Host`, into `:remote-addr`, `:scheme` and
+  `:server-name`, trusting them only from configured proxy addresses.
+- [ ] **`F.12` · Stream request bodies.** The body is read whole before the
+  handler runs, so an upload is capped by `:max-body` and held in memory.
+  Give the handler an `InputStream` that reads from the socket as it goes,
+  keeping the request deadline and the `413` cap. Pairs with `F.1`.
+- [ ] **`F.13` · Ring adapter entry point and async handlers.** A
+  `run-server handler opts` in the shape Ring adapters use, and Ring's
+  three-argument `(handler req respond raise)` form, which Jetty and http-kit
+  both accept. This is what makes plumeria a drop-in replacement.
+- [ ] **`F.14` · gzip.** Middleware that compresses a response when the client
+  accepts it. Jolt's `java.util.zip.GZIPOutputStream` works (checked on 0.8.21).
+- [ ] **`F.15` · Static files.** `ETag`/`Last-Modified` with `304`, and
+  `Range`/`206` for media and resumed downloads. Ring's `file-response` doesn't
+  run on Jolt (no `java.util.Locale`), so plumeria needs its own.
+- [ ] **`F.16` · Cookies.** `ring.middleware.cookies` fails to load because
+  Jolt has no `java.util.Locale` (still true on 0.8.21). A minimal `Locale` in
+  Jolt fixes it for every Ring library; try that upstream before writing a
+  plumeria cookie parser.
+- [ ] **`F.17` · Multipart form uploads.** Ring's multipart middleware needs a
+  library that doesn't run on Jolt. Write a parser over `F.12`'s streamed body;
+  ring-chez-adapter's `multipart/` is the reference.
+- [ ] **`F.18` · Request logging and metrics.** Open connections, request
+  counts and latencies, built on `F.10`'s hook.
+
+## Performance
+
+- [ ] **`P.1` · Benchmark.** Match ring-chez-adapter's `ab` setup (plus `wrk`)
+  so a claim about speed has numbers behind it. Run it after
+  `jolt-lang/jolt#1318` (one-step socket writes) is released, then re-measure
+  large GET/POST bodies and drop the "byte by byte" note above `deadline-writer`
+  in `core.clj`.
 
 ## Bigger track — the actor kernel (Layer B)
 
@@ -257,12 +333,17 @@ The HTTP server is a plain fiber-per-connection with **no supervisor**. The
 Igropyr-era design for this (`jolt.fiber` actor kernel) is stranded with that
 branch. `jlt-commons/ensemble` now provides Erlang/OTP-style processes,
 `gen_server` and supervisors (including `:simple-one-for-one`) on `jolt.fibers`,
-and is the likely foundation; as of 2026-10-08 it is untagged and needs
-`jolt.fibers/kill!`, which no jolt release has yet.
+and is the likely foundation. It needed `jolt.fibers/kill!`, which jolt 0.8.20
+added, so the track is unblocked.
 
 - [ ] **`A.1` · Actor kernel** — gen-server, mailboxes, links / monitors.
 - [ ] **`A.2` · Supervised worker pool** for the HTTP server (fault tolerance) — depends
   on `A.1`. This is what would make the server production-grade under handler crashes.
+- [ ] **`A.3` · Handler pools.** A `:handler-pool` option that runs handlers on
+  a `jolt.fibers/pool` (jolt 0.8.21) of their own, so a handler that blocks in a
+  foreign call stalls only that pool, not the connection fibers. The same pools
+  could move `File` body reads off the connection fiber and retire invariant
+  1's one exception.
 
 ## Sources
 
