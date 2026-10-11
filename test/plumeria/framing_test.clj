@@ -38,7 +38,7 @@
                             {:idle-ms 600 :request-ms 900 :max-head 80 :max-body 8}))
   (Thread/sleep 400)
   (is (str/includes? (status "GET / HTTP/1.1\r\nContent-Length: abc\r\n\r\n") "400"))          ; malformed CL
-  (is (str/includes? (status "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") "501"))   ; TE
+  (is (str/includes? (status "GET / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n") "501")) ; TE coding other than chunked
   (is (str/includes? (status "GET / HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n") "400")) ; WS-before-colon TE -> 400 (H.6)
   (is (str/includes? (status (str "GET / HTTP/1.1\r\nX" (char 11) "Y: v\r\n\r\n")) "400")) ; VT field-name -> 400 (H.7)
   (is (str/includes? (status "GET / HTTP/1.1\r\nX: a\nContent-Length: 5\r\n\r\n") "400")) ; internal bare LF -> 400 (H.7)
