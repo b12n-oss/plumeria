@@ -151,7 +151,7 @@ jolt -m routed-server      # routing + JSON demo; curl http://127.0.0.1:18090/js
 # test suite (absolute paths + JOLT_PWD, so a source-mode bin/jolt, which
 # cd's into its checkout, still finds this project; `bb test` does all of
 # this, including the -A:test flag ring_compat needs)
-for t in socket parse request response conn json router keepalive framing stream body sse lifecycle; do
+for t in socket parse request response conn json router keepalive framing stream body sse lifecycle error; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
 # ring_compat pulls ring-core, a test-only git dep, so it runs with -A:test

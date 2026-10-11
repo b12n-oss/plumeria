@@ -15,7 +15,7 @@ comparison with http-kit, Jetty, Aleph and `jolt-lang/ring-chez-adapter` (which
 already ships WebSocket, gzip, multipart, static files, a reverse proxy and a
 failure hook). Details are in each entry below.
 
-1. Small and urgent: `H.15` (done), `F.9` (done), `F.10` the `:on-error` hook,
+1. Small and urgent: `H.15` (done), `F.9` (done), `F.10` (done),
    `F.11` proxy headers, `P.1` a benchmark.
 2. What other servers ship and plumeria doesn't: `F.12` with `F.1` (streamed and
    chunked request bodies), `F.6` WebSocket, `F.13` a Ring adapter entry point
@@ -288,11 +288,14 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   HTTP/1.1 only, and not when the body is over `:max-body`, which gets its `413`
   with no `100` first. Other expectations are ignored rather than answered
   `417`.
-- [ ] **`F.10` · `:on-error` hook.** A handler that throws gets a bare `500`
-  and nothing is reported; neither are `H.14`'s accept retries, `H.11`'s dropped
-  response headers, or `H.12`'s reaper closes. One fn of `(event-map)` that the
-  server calls for each, with a default that prints to stderr. ring-chez's
-  `:on-failure` is the reference. Comes before `F.18`.
+- [x] **`F.10` · `:on-error` hook.** (done 2026-10-12) A handler that threw got
+  a bare `500` and nothing was reported; neither were `H.14`'s accept retries,
+  `H.11`'s dropped response headers, or `H.12`'s reaper closes. `http-listen`
+  now takes `:on-error`, a fn of one event map, called for `:handler-threw`,
+  `:render-failed`, `:stream-threw`, `:file-failed`, `:header-dropped` (name
+  only), `:write-timeout`, `:accept-failed` and `:connection-threw`. The default
+  prints one line to stderr. Client-caused rejects and closed peers stay
+  unreported; they belong in `F.18`'s request log.
 - [ ] **`F.11` · Proxy headers.** Opt-in: read `Forwarded`, or
   `X-Forwarded-For`/`-Proto`/`-Host`, into `:remote-addr`, `:scheme` and
   `:server-name`, trusting them only from configured proxy addresses.

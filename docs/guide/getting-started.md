@@ -33,7 +33,7 @@ pulls ring-core (a test-only git dep) and needs `-A:test`; `bb test` adds that
 flag for you.
 
 ```sh
-for t in socket parse request response conn json router keepalive framing stream body sse lifecycle; do
+for t in socket parse request response conn json router keepalive framing stream body sse lifecycle error; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
 # ring_compat pulls ring-core, a test-only git dep, so it runs with -A:test
