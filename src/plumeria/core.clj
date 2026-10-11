@@ -147,7 +147,7 @@
 ;; (expiry answers 408). Bytes of a pipelined next request already buffered
 ;; start the request clock at once.
 (defn- arm-window! [window rdr opts]
-  (let [now (System/currentTimeMillis)]
+  (let [now (conn/now-ms)]
     (reset! window {:idle-until (+ now (:idle-ms opts))
                     :request-ms (:request-ms opts)
                     :started-at (when (conn/buffered? rdr) now)})))
@@ -175,14 +175,14 @@
         (if (>= off n)
           true
           (let [len (min WRITE-SLICE (- n off))]
-            (reset! write-until (+ (System/currentTimeMillis) write-ms))
+            (reset! write-until (+ (conn/now-ms) write-ms))
             (if (try (socket/write! client bytes off len)
                      (finally (reset! write-until nil)))
               (recur (+ off len))
               false)))))))
 
 (defn- reap-overdue-writes! [conns]
-  (let [now (System/currentTimeMillis)]
+  (let [now (conn/now-ms)]
     (doseq [{:keys [client write-until]} (vals @conns)]
       (when-let [t @write-until]
         (when (> now t) (socket/close! client))))))
@@ -314,13 +314,13 @@
   [ss {:keys [conns stopping]} drain-ms]
   (reset! stopping true)                ; first, so no response after this keeps alive
   (socket/close! ss)
-  (let [deadline (+ (System/currentTimeMillis) drain-ms)]
+  (let [deadline (+ (conn/now-ms) drain-ms)]
     (loop []
       (doseq [e (vals @conns)]
         (when (idle? e) (socket/close! (:client e))))
       (cond
         (empty? @conns) true
-        (>= (System/currentTimeMillis) deadline)
+        (>= (conn/now-ms) deadline)
         (do (doseq [e (vals @conns)] (socket/close! (:client e)))
             false)
         :else (do (Thread/sleep 10) (recur))))))
