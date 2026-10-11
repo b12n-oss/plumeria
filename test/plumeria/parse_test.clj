@@ -179,5 +179,16 @@
     (is (= {:reject 501}  (fb "Transfer-Encoding: gzip, chunked")))     ; another coding first
     (is (= {:reject 501}  (fb "Transfer-Encoding: gzip" "Transfer-Encoding: chunked")))))
 
+(deftest frame-body-trims-only-ows
+  ;; OWS is SP/HTAB (RFC 9110 §5.6.3); a VT/FF/FS around a coding or a length
+  ;; must not vanish, or a front proxy and plumeria frame the body differently
+  (doseq [v [(str "chunked" (char 11)) (str (char 11) "chunked") (str "chunked" (char 12))
+             (str "chunked" (char 28)) "chu nked"]]
+    (is (= {:reject 400} (parse/frame-body (str "POST / HTTP/1.1\r\nTransfer-Encoding: " v)))
+        (pr-str v)))
+  (is (= {:reject 400} (parse/frame-body (str "POST / HTTP/1.1\r\nContent-Length: 5" (char 11)))))
+  (is (= {:chunked true} (parse/frame-body "POST / HTTP/1.1\r\nTransfer-Encoding: \tchunked\t")))
+  (is (= {:length 5} (parse/frame-body "POST / HTTP/1.1\r\nContent-Length: \t5 "))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.parse-test)]
   (when (pos? (+ fail error)) (System/exit 1)))

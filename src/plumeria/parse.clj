@@ -16,6 +16,13 @@
       (<= 97 (int ch) 122)    ; a-z
       (contains? tchar-specials ch)))
 
+(defn- ows-trim
+  "Strip OWS, SP and HTAB only (RFC 9110 §5.6.3), from both ends of `s`.
+  str/trim also strips VT, FF and other controls, which would let
+  `chunked<VT>` or `5<VT>` frame a body a front proxy reads differently."
+  [s]
+  (str/replace s #"^[ \t]+|[ \t]+$" ""))
+
 (defn- parse-header-line
   "Parse one header line into [lowercased-field-name, OWS-trimmed field-value].
   Splits on the FIRST colon (RFC-7230 §3.2: the field-name is the token before
@@ -32,7 +39,7 @@
       :invalid
       (let [name (subs l 0 c)]
         (if (and (seq name) (every? tchar? name))
-          [(str/lower-case name) (str/trim (subs l (inc c)))]
+          [(str/lower-case name) (ows-trim (subs l (inc c)))]
           :invalid)))))
 
 (def ^:private version-re
@@ -166,7 +173,8 @@
 (defn- frame-chunked
   "frame-body's answer for a head with Transfer-Encoding (RFC 9112 §6). Every TE
   line's codings are joined into one list, in order: TE with any Content-Length,
-  or on HTTP/1.0, is 400; an empty list or element is 400; a last coding other
+  or on HTTP/1.0, is 400; an empty list or element, or one that isn't a token,
+  is 400; a last coding other
   than chunked is 400 (§6.3), as is chunked twice (§6.1); another coding before
   the final chunked is 501 (none is supported); exactly chunked is
   {:chunked true}."
@@ -176,11 +184,12 @@
                      (keep (fn [[k v]] (when (= k "transfer-encoding") v)))
                      (str/join ",")
                      (#(str/split % #"," -1))
-                     (map (comp str/lower-case str/trim)))]
+                     (map (comp str/lower-case ows-trim)))]
     (cond
       cl?                                          {:reject 400}
       (= "HTTP/1.0" version)                       {:reject 400}
-      (some str/blank? codings)                    {:reject 400}
+      (some (fn [c] (or (= "" c) (not-every? tchar? c))) codings)
+      {:reject 400}                                ; empty, or not a token
       (not= "chunked" (last codings))              {:reject 400}
       (< 1 (count (filter #{"chunked"} codings)))  {:reject 400}
       (< 1 (count codings))                        {:reject 501}
