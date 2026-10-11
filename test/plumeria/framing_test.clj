@@ -2,7 +2,7 @@
   "H.1 gate: the request-framing rejections (400/413/431/501) asserted at the
   wire level, plus a valid 200. Real http-listen on a background future; each
   case is a fresh raw request via plumeria.test-client."
-  (:require [clojure.test :refer [deftest is run-tests]]
+  (:require [clojure.test :refer [deftest is run-tests testing]]
             [plumeria.core :as http]
             [plumeria.test-client :as client]
             [clojure.string :as str]))
@@ -85,6 +85,58 @@
     (client/close c)
     (is (str/includes? resp "408"))
     (is (< 700 dt 1700) (str "408 after " dt " ms"))))
+
+;; Expect: 100-continue. A client that sends it waits for a 100 before the
+;; body (curl gives up after 1 s and sends anyway), so the server answers the
+;; head with an interim 100 when it will read the body, and not when it won't.
+(def ^:const CONTINUE-PORT 18102)
+(def ^:const CONTINUE "HTTP/1.1 100 Continue\r\n\r\n")
+
+(defn- continue-exchange
+  "Send `head` alone, read what arrives within 500 ms, then send `body` (when
+  given) and read to close; answers [first-read rest]."
+  [head body]
+  (let [c (client/connect "127.0.0.1" CONTINUE-PORT)]
+    (client/set-recv-timeout! c 500)
+    (client/send! c head)
+    (let [first-read (client/recv c)]
+      (client/set-recv-timeout! c 2000)
+      (when body (client/send! c body))
+      (let [more (client/recv-all c)]
+        (client/close c)
+        [first-read more]))))
+
+(deftest expect-100-continue
+  (future (http/http-listen CONTINUE-PORT
+                            (fn [req] {:status 200 :body (str "got " (count (slurp (:body req))))})
+                            {:max-body 8}))
+  (Thread/sleep 400)
+  (let [[a b] (continue-exchange (str "POST / HTTP/1.1\r\nExpect: 100-continue\r\n"
+                                      "Content-Length: 5\r\nConnection: close\r\n\r\n")
+                                 "hello")]
+    (is (= CONTINUE a) "a 100 arrives before the body is sent")
+    (is (str/starts-with? b "HTTP/1.1 200") b)
+    (is (str/ends-with? b "got 5") b))
+  (testing "the expectation is case-insensitive"
+    (let [[a _] (continue-exchange (str "POST / HTTP/1.1\r\nExpect: 100-Continue\r\n"
+                                        "Content-Length: 5\r\nConnection: close\r\n\r\n")
+                                   "hello")]
+      (is (= CONTINUE a))))
+  (testing "a body the server will refuse gets the 413 and no 100"
+    (let [[a b] (continue-exchange (str "POST / HTTP/1.1\r\nExpect: 100-continue\r\n"
+                                        "Content-Length: 99\r\n\r\n")
+                                   nil)
+          resp  (str a b)]
+      (is (str/starts-with? resp "HTTP/1.1 413") resp)
+      (is (not (str/includes? resp "100 Continue")) resp)))
+  (testing "no 100 without a body, without the header, or to HTTP/1.0"
+    (doseq [raw [(str "GET / HTTP/1.1\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n")
+                 (str "POST / HTTP/1.1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                 (str "POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello")]]
+      (let [[a b] (continue-exchange raw nil)
+            resp  (str a b)]
+        (is (not (str/includes? resp "100 Continue")) (pr-str raw))
+        (is (str/includes? (first (str/split resp #"\r\n")) " 200 ") (pr-str raw))))))
 
 ;; ALWAYS exit (the server future never returns) — 0 on success, 1 on failure.
 (let [{:keys [fail error]} (run-tests 'plumeria.framing-test)]

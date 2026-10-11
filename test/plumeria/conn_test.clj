@@ -78,12 +78,19 @@
 ;; an expired window answers :timeout without touching the socket: the idle
 ;; deadline before a request starts, the request deadline after
 (deftest from-client-expired-window-is-timeout
-  (let [now (System/currentTimeMillis)]
+  (let [now (conn/now-ms)]
     (is (= :timeout ((:fill (conn/from-client :fake-client
                                               (atom {:idle-until (- now 1) :request-ms 1000 :started-at nil}))))))
     (is (= :timeout ((:fill (conn/from-client :fake-client
                                               (atom {:idle-until (+ now 60000) :request-ms 100
                                                      :started-at (- now 1000)}))))))))
+
+;; deadlines run on the monotonic clock, not the wall clock
+(deftest now-ms-is-the-monotonic-clock
+  (let [before (quot (System/nanoTime) 1000000)
+        t      (conn/now-ms)
+        after  (quot (System/nanoTime) 1000000)]
+    (is (<= before t after))))
 
 ;; buffered? reports pipelined bytes left over in the reader
 (deftest buffered-reports-leftover-bytes

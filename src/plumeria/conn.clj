@@ -6,6 +6,13 @@
   string by the caller, the body may be binary."
   (:require [plumeria.socket :as socket]))
 
+(defn now-ms
+  "Milliseconds on the monotonic clock (System/nanoTime), for every deadline the
+  server keeps. A wall-clock step (NTP, a manual change) neither fires one early
+  nor holds it for the length of the step. Only differences mean anything."
+  []
+  (quot (System/nanoTime) 1000000))
+
 (def ^:const CR 13)
 (def ^:const LF 10)
 
@@ -72,15 +79,15 @@
   ([client window]
    (reader (fn []
              (if-let [d (window-deadline @window)]
-               (let [left (- d (System/currentTimeMillis))]
+               (let [left (- d (now-ms))]
                  (if (pos? left)
                    (let [r (socket/read! client left)]
                      (cond
                        (bytes? r)
                        (do (when-not (:started-at @window)
-                             (swap! window assoc :started-at (System/currentTimeMillis)))
+                             (swap! window assoc :started-at (now-ms)))
                            r)
-                       (>= (System/currentTimeMillis) d) :timeout
+                       (>= (now-ms) d) :timeout
                        :else :eof))
                    :timeout))
                (socket/read! client))))))

@@ -89,7 +89,10 @@ closes, since HTTP/1.0 has no chunked coding: the bytes go out unframed and the
 close marks the end of the body. A connection is also capped at `:max-requests`. Request-size limits
 (`:max-head` / `:max-body`) bound the request itself — a head with no
 terminator inside `:max-head`, or a body past `:max-body`, gets a
-`431`/`413` and the loop ends with `Connection: close`.
+`431`/`413` and the loop ends with `Connection: close`. An HTTP/1.1 request
+with `Expect: 100-continue` gets an interim `100 Continue` just before its body
+is read, so the client sends it at once instead of waiting (curl waits 1 s);
+a body past `:max-body` gets its `413` with no `100` first.
 
 ### Two clocks: an idle window and a request deadline
 
@@ -131,6 +134,31 @@ flag, so every in-flight request is answered with `Connection: close`. It
 closes each connection that is idle, meaning its window is armed and no byte
 of a request has arrived, and keeps checking every 10 ms until the registry is
 empty or `:drain-ms` runs out. At that point it closes whatever is left.
+
+### Errors
+
+When something fails that the client didn't cause, the server still answers
+the way it always did (a `500`, or a closed connection), and it also hands an
+event map to `:on-error`:
+
+| `:type` | When |
+|---|---|
+| `:handler-threw` | the handler threw; the client got a `500` |
+| `:render-failed` | the response map couldn't be rendered (`500`) |
+| `:stream-threw` | a `:stream` fn, seq or `InputStream` body threw partway |
+| `:file-failed` | a `File` body couldn't be opened or read |
+| `:header-dropped` | a response header was refused as unsafe (H.11) |
+| `:write-timeout` | the reaper closed a write that ran past `:write-ms` |
+| `:accept-failed` | an accept failed and the loop is backing off (H.14) |
+| `:connection-threw` | something unexpected ended a connection's loop |
+
+Events carry `:throwable`, `:request`, `:file`, `:header`, `:remote-addr` or
+`:backoff-ms` as they apply. `:header` is the name only, since a refused value
+can hold anything. Malformed requests, size limits, timeouts and peers that
+hang up are routine, so they aren't reported. The default,
+`plumeria.core/default-on-error`, prints one line to stderr; `(fn [_])` turns
+reporting off. The hook runs on the connection's fiber, so it must not block,
+and a hook that throws is ignored.
 
 ## What went away with libuv
 

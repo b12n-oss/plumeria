@@ -117,6 +117,18 @@
                           {}
                           (rest lines))}))))
 
+(defn expects-continue?
+  "True when parse-head's map `req` asks for an interim 100 before its body:
+  an HTTP/1.1 request whose Expect holds 100-continue, matched without regard
+  to case (RFC 9110 §10.1.1). The expectation means nothing in HTTP/1.0, so a
+  1.0 request answers false."
+  [req]
+  (boolean
+   (and (= "HTTP/1.1" (:protocol req))
+        (when-let [v (get-in req [:headers "expect"])]
+          (some #(= "100-continue" (str/lower-case (str/trim %)))
+                (str/split v #","))))))
+
 (defn connection-tokens
   "The options of every Connection header line in the request head STRING, as a
   set of lower-cased tokens. Connection is a comma-separated list (RFC 9110

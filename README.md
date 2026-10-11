@@ -26,12 +26,14 @@ Written in **Clojure on the Jolt runtime (Chez Scheme)**, not the JVM.
 ;; $ curl http://127.0.0.1:18090/hi   ->   you asked for /hi
 ;; http-listen returns at once. (stop!) stops accepting, lets in-flight requests
 ;; finish, closes idle connections, and returns once they are all gone.
+;; It binds 127.0.0.1 only; (http/http-listen 18090 handler {:host "0.0.0.0"})
+;; serves other machines.
 ```
 
 ## Requirements
 
 - **Jolt 0.8.15 or newer**, for `jolt.socket`, `jolt.fibers` and read timeouts on
-  a fiber. Tested on 0.8.19. Nothing else: no libuv, no native libraries.
+  a fiber. Tested on 0.8.21. Nothing else: no libuv, no native libraries.
 
 ## Layers
 
@@ -149,7 +151,7 @@ jolt -m routed-server      # routing + JSON demo; curl http://127.0.0.1:18090/js
 # test suite (absolute paths + JOLT_PWD, so a source-mode bin/jolt, which
 # cd's into its checkout, still finds this project; `bb test` does all of
 # this, including the -A:test flag ring_compat needs)
-for t in socket parse request response conn json router keepalive framing stream body sse lifecycle; do
+for t in socket parse request response conn json router keepalive framing stream body sse lifecycle error; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
 # ring_compat pulls ring-core, a test-only git dep, so it runs with -A:test

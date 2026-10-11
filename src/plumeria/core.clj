@@ -11,8 +11,12 @@
             [plumeria.conn :as conn]
             [plumeria.parse :as parse]
             [plumeria.response :as response]
+            [clojure.string :as str]
             [jolt.fibers :as fib]))
 
+;; Loopback unless :host says otherwise, so a server is only reachable from the
+;; network when asked to be.
+(def ^:const HOST "127.0.0.1")
 (def ^:const MAX-HEAD 65536)
 (def ^:const MAX-BODY (* 10 1024 1024))
 (def ^:const IDLE-MS 15000)
@@ -26,6 +30,35 @@
 (def ^:private ^:const ACCEPT-BACKOFF-MS 10)
 (def ^:private ^:const ACCEPT-BACKOFF-MAX-MS 1000)
 
+;; ---- the :on-error hook (F.10) ----------------------------------------------
+;; Failures the client doesn't cause (a handler or a body that throws, a file
+;; that can't be read, a dropped header, a stalled write, a failed accept, an
+;; unexpected throw) reach (:on-error opts) as one event map. Malformed
+;; requests, size limits, timeouts and closed peers are routine and stay out.
+
+(defn default-on-error
+  "The :on-error default: one line on *err* per event, such as
+  plumeria: handler-threw GET /users/7: java.lang.IllegalStateException: boom"
+  [{:keys [type throwable request header file remote-addr backoff-ms]}]
+  (binding [*out* *err*]
+    (println
+     (str "plumeria: " (name type)
+          (when request
+            (str " " (str/upper-case (name (:request-method request))) " " (:uri request)))
+          (when header (str " header " header))
+          (when file (str " file " file))
+          (when remote-addr (str " from " remote-addr))
+          (when backoff-ms (str " backoff " backoff-ms " ms"))
+          (when throwable
+            (str ": " (.getName (class throwable)) ": " (.getMessage ^Throwable throwable)))))))
+
+(defn- report!
+  "Hand `event` to the :on-error hook. A hook that throws is ignored, so it
+  can never end a connection or the accept loop."
+  [opts event]
+  (when-let [f (:on-error opts)]
+    (try (f event) (catch Exception _ nil))))
+
 (defn- write-resp!
   "Render `resp` with the given Connection value and write it with `send!` (a
   (fn [bytes]) answering true/false, see deadline-writer). Returns true only
@@ -34,10 +67,12 @@
   must NOT keep the connection alive. `head?` renders the answer to a HEAD
   request (headers only)."
   ([send! resp connection] (write-resp! send! resp connection false))
-  ([send! resp connection head?]
+  ([send! resp connection head?] (write-resp! send! resp connection head? nil))
+  ([send! resp connection head? report]
    (let [ok?  (atom true)
          wire (try (response/render-bytes resp connection head?)
-                   (catch Exception _
+                   (catch Exception e
+                     (when report (report :render-failed {:throwable e}))
                      (reset! ok? false)
                      (response/render-bytes {:status 500 :body "error"} "close" false)))]
      (and (send! wire) @ok?))))
@@ -54,9 +89,9 @@
   raw bytes with no terminator, and the caller closes the connection to end
   the body. Such a client can't tell a stream cut short by a throw from a
   complete one; HTTP/1.0 has no way to say so."
-  [send! resp connection head? chunked?]
+  [send! resp connection head? chunked? report]
   (let [head (try (response/render-head resp connection (if chunked? :chunked :close))
-                  (catch Exception _ ::render-failed))]
+                  (catch Exception e (report :render-failed {:throwable e}) ::render-failed))]
     (cond
       (= head ::render-failed)
       (do (write-resp! send! {:status 500 :body "error"} "close") false)
@@ -74,7 +109,12 @@
                          (when-not (send! framed)
                            (reset! ok? false)
                            (throw (ex-info "stream write failed" {})))))]
-          (try ((:stream resp) write!) (catch Exception _ (reset! ok? false)))
+          ;; a failed send already cleared ok? before throwing; anything else
+          ;; thrown is the stream's own failure
+          (try ((:stream resp) write!)
+               (catch Exception e
+                 (when @ok? (report :stream-threw {:throwable e}))
+                 (reset! ok? false)))
           ;; `and` short-circuits: chunk-end is never attempted once ok? is false.
           ;; An unchunked (HTTP/1.0) stream has no terminator; the close ends it.
           (and @ok? (or (not chunked?) (send! response/chunk-end))))))))
@@ -89,18 +129,21 @@
   IOException (EIO, a vanished network mount), which is all
   FileInputStream.read throws. So a failed file read closes the connection
   like a failed write instead of escaping the connection fiber."
-  [send! ^java.io.InputStream in n]
+  ([send! in n] (pump! send! in n nil))
+  ([send! ^java.io.InputStream in n on-read-error]
   (let [buf (byte-array WRITE-SLICE)]
     (loop [sent 0]
       (if (>= sent n)
         true
         (let [r (try (.read in buf 0 (int (min WRITE-SLICE (- n sent))))
-                     (catch java.io.IOException _ -1))]
+                     (catch java.io.IOException e
+                       (when on-read-error (on-read-error e))
+                       -1))]
           (if (pos? r)
             (let [out (byte-array r)]
               (System/arraycopy buf 0 out 0 r)
               (and (send! out) (recur (+ sent r))))
-            false))))))
+            false)))))))
 
 (defn- write-file!
   "Write a response whose :body is a java.io.File: the header block with the
@@ -109,15 +152,16 @@
   false. Answers true only if every send succeeded and the file held as many
   bytes as its length said and could read them (a short or failed read
   leaves the response short, so the caller must close; see pump!). A HEAD request or a bodyless status sends the head alone."
-  [send! resp connection head?]
+  [send! resp connection head? report]
   (let [^java.io.File f (:body resp)
-        in (try (java.io.FileInputStream. f) (catch Exception _ nil))]
+        in (try (java.io.FileInputStream. f)
+                (catch Exception e (report :file-failed {:throwable e :file f}) nil))]
     (if (nil? in)
       (do (write-resp! send! {:status 500 :body "error"} "close") false)
       (try
         (let [n    (.length f)
               head (try (response/render-head resp connection n)
-                        (catch Exception _ ::render-failed))]
+                        (catch Exception e (report :render-failed {:throwable e}) ::render-failed))]
           (cond
             (= head ::render-failed)
             (do (write-resp! send! {:status 500 :body "error"} "close") false)
@@ -125,7 +169,7 @@
             (send! (.getBytes ^String head "UTF-8"))
             (not (send! (.getBytes ^String head "UTF-8")))
             false
-            :else (pump! send! in n)))
+            :else (pump! send! in n #(report :file-failed {:throwable % :file f}))))
         (finally (try (.close in) (catch Exception _ nil)))))))
 
 (defn- keep-alive?
@@ -147,7 +191,7 @@
 ;; (expiry answers 408). Bytes of a pipelined next request already buffered
 ;; start the request clock at once.
 (defn- arm-window! [window rdr opts]
-  (let [now (System/currentTimeMillis)]
+  (let [now (conn/now-ms)]
     (reset! window {:idle-until (+ now (:idle-ms opts))
                     :request-ms (:request-ms opts)
                     :started-at (when (conn/buffered? rdr) now)})))
@@ -175,33 +219,41 @@
         (if (>= off n)
           true
           (let [len (min WRITE-SLICE (- n off))]
-            (reset! write-until (+ (System/currentTimeMillis) write-ms))
+            (reset! write-until (+ (conn/now-ms) write-ms))
             (if (try (socket/write! client bytes off len)
                      (finally (reset! write-until nil)))
               (recur (+ off len))
               false)))))))
 
-(defn- reap-overdue-writes! [conns]
-  (let [now (System/currentTimeMillis)]
+(defn- reap-overdue-writes! [conns opts]
+  (let [now (conn/now-ms)]
     (doseq [{:keys [client write-until]} (vals @conns)]
       (when-let [t @write-until]
-        (when (> now t) (socket/close! client))))))
+        (when (> now t)
+          ;; cleared here so the next tick doesn't report the same write again
+          (reset! write-until nil)
+          (report! opts {:type :write-timeout :remote-addr (socket/remote-addr client)})
+          (socket/close! client))))))
 
 (defn- start-reaper!
   "Check every connection's write deadline a few times per :write-ms (at most
   every 250 ms), until the server has stopped and every connection is gone."
-  [{:keys [conns stopping]} write-ms]
-  (let [tick (max 10 (min 250 (quot write-ms 4)))]
+  [{:keys [conns stopping]} opts]
+  (let [tick (max 10 (min 250 (quot (:write-ms opts) 4)))]
     (fib/spawn
      (fn []
        (loop []
          (Thread/sleep tick)
-         (reap-overdue-writes! conns)
+         (reap-overdue-writes! conns opts)
          (when-not (and @stopping (empty? @conns)) (recur)))))))
 
 (def ^:private reject-text
   {400 "bad request" 408 "request timeout" 501 "not implemented"
    505 "http version not supported"})
+
+;; Expect: 100-continue. The client holds its body until it sees this (curl
+;; waits 1 s), so it goes out only when the body will actually be read.
+(def ^:private continue-bytes (.getBytes "HTTP/1.1 100 Continue\r\n\r\n" "UTF-8"))
 
 ;; ---- the connection loop --------------------------------------------------
 (defn- serve-connection
@@ -238,6 +290,9 @@
                                       {:status s :body (reject-text s "bad request")}
                                       "close")
                          (let [clen (:length framing)
+                               _    (when (and (pos? clen) (<= clen (:max-body opts))
+                                               (parse/expects-continue? parsed))
+                                      (send! continue-bytes))
                                ;; the body shares the request deadline: no re-arm
                                body (if (pos? clen)
                                       (conn/read-body! rdr clen (:max-body opts))
@@ -257,7 +312,14 @@
                                                     :server-name (parse/server-name (get-in parsed [:headers "host"]))
                                                     :remote-addr (socket/remote-addr client)
                                                     :body        (java.io.ByteArrayInputStream. body))
-                                     resp    (try (handler req) (catch Exception _ {:status 500 :body "error"}))
+                                     report  (fn [type m] (report! opts (assoc m :type type :request req)))
+                                     resp    (try (handler req)
+                                                  (catch Exception e
+                                                    (report :handler-threw {:throwable e})
+                                                    {:status 500 :body "error"}))
+                                     _       (doseq [h (try (when (map? resp) (response/dropped-headers (:headers resp)))
+                                                            (catch Exception _ nil))]   ; a bad :headers is render-failed's to report
+                                               (report :header-dropped {:header h}))
                                      ;; only HTTP/1.1 has chunked coding; any other
                                      ;; version gets a stream ended by closing (F.2b)
                                      chunked (= "HTTP/1.1" (:protocol parsed))
@@ -271,14 +333,17 @@
                                      conn-v  (if keep "keep-alive" "close")
                                      sent-ok (try
                                                (cond
-                                                 (:stream resp) (write-stream! send! resp conn-v head? chunked)
+                                                 (:stream resp) (write-stream! send! resp conn-v head? chunked report)
                                                  (= :stream kind) (write-stream! send! (assoc resp :stream (response/body-writer body))
-                                                                                 conn-v head? chunked)
-                                                 (= :file kind) (write-file! send! resp conn-v head?)
-                                                 :else (write-resp! send! resp conn-v head?))
+                                                                                 conn-v head? chunked report)
+                                                 (= :file kind) (write-file! send! resp conn-v head? report)
+                                                 :else (write-resp! send! resp conn-v head? report))
                                                ;; an InputStream is closed on every path (HEAD, 204, failure)
                                                (finally (response/close-body! body)))]
                                  (when (and keep sent-ok) (recur (inc served)))))))))))))))
+         (catch Exception e
+           (report! opts {:type :connection-threw :throwable e
+                          :remote-addr (socket/remote-addr client)}))
          (finally
            ;; close on EVERY exit path, including an unanticipated throw from the
            ;; handler loop, so no path leaks the connection's socket.
@@ -314,13 +379,13 @@
   [ss {:keys [conns stopping]} drain-ms]
   (reset! stopping true)                ; first, so no response after this keeps alive
   (socket/close! ss)
-  (let [deadline (+ (System/currentTimeMillis) drain-ms)]
+  (let [deadline (+ (conn/now-ms) drain-ms)]
     (loop []
       (doseq [e (vals @conns)]
         (when (idle? e) (socket/close! (:client e))))
       (cond
         (empty? @conns) true
-        (>= (System/currentTimeMillis) deadline)
+        (>= (conn/now-ms) deadline)
         (do (doseq [e (vals @conns)] (socket/close! (:client e)))
             false)
         :else (do (Thread/sleep 10) (recur))))))
@@ -346,13 +411,21 @@
 
 (defn http-listen
   "Listen on `port` and serve each connection with (handler req) on its own
-  fiber, keep-alive by HTTP/1.1 rules. `opts` may set :max-head :max-body
+  fiber, keep-alive by HTTP/1.1 rules. `opts` may set :host (the interface to
+  bind, default 127.0.0.1; 0.0.0.0 serves every interface), :max-head :max-body
   :idle-ms (wait for a request's first byte; expiry closes silently)
   :request-ms (from a request's first byte to its last; expiry answers 408)
   :max-requests, :write-ms (how long one write may wait on a peer that isn't
   reading; expiry closes the connection), :max-connections (past it a new
-  connection gets 503 and is closed) and :drain-ms (the stop fn's default
-  grace period).
+  connection gets 503 and is closed), :drain-ms (the stop fn's default
+  grace period) and :on-error, a fn of one event map called when something
+  fails that the client didn't cause (default: default-on-error, one line on
+  stderr). An event has :type (:handler-threw :render-failed :stream-threw
+  :file-failed :header-dropped :write-timeout :accept-failed
+  :connection-threw) and, as they apply, :throwable :request :file :header
+  (a name; never the value) :remote-addr :backoff-ms. The hook runs on the
+  connection's fiber, so like a handler it must not block; one that throws
+  is ignored.
 
   Returns at once with a stop fn. (stop!) or (stop! drain-ms) closes the
   listening socket, closes idle keep-alive connections, lets in-flight
@@ -361,14 +434,14 @@
   every connection finished in time."
   ([port handler] (http-listen port handler {}))
   ([port handler opts]
-   (let [opts   (merge {:max-head MAX-HEAD :max-body MAX-BODY :idle-ms IDLE-MS
+   (let [opts   (merge {:host HOST :max-head MAX-HEAD :max-body MAX-BODY :idle-ms IDLE-MS
                         :request-ms REQUEST-MS :max-requests MAX-REQUESTS
                         :write-ms WRITE-MS :max-connections MAX-CONNECTIONS
-                        :drain-ms DRAIN-MS} opts)
-         ss     (socket/listen! "0.0.0.0" port)
+                        :drain-ms DRAIN-MS :on-error default-on-error} opts)
+         ss     (socket/listen! (:host opts) port)
          server {:conns (atom {}) :stopping (atom false)}
          ids    (atom 0)]
-     (start-reaper! server (:write-ms opts))
+     (start-reaper! server opts)
      (fib/spawn
       (fn []
         (loop [backoff ACCEPT-BACKOFF-MS]
@@ -379,7 +452,8 @@
               ;; retry rather than end the loop (H.14). The pending connection
               ;; stays in the kernel backlog until an accept succeeds.
               (= :failed client)
-              (do (Thread/sleep backoff)
+              (do (report! opts {:type :accept-failed :backoff-ms backoff})
+                  (Thread/sleep backoff)
                   (recur (min ACCEPT-BACKOFF-MAX-MS (* 2 backoff))))
               :else
               (do (admit! client ids handler opts server)

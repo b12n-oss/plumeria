@@ -54,6 +54,19 @@
   (and (re-matches field-name-re k)
        (not (some (fn [ch] (let [c (int ch)] (or (and (< c 32) (not= c 9)) (= c 127)))) v))))
 
+(defn dropped-headers
+  "Lower-cased names of the headers in a handler's `headers` that render drops
+  at least one line of, because safe-header? refuses it (H.11). Names only: a
+  refused value may hold anything, CR and LF included."
+  [headers]
+  (->> (or headers {})
+       (keep (fn [[k v]]
+               (let [lc (str/lower-case (if (keyword? k) (name k) (str k)))]
+                 (when-not (every? safe-header? (map (fn [x] [lc (str x)]) (if (sequential? v) v [v])))
+                   lc))))
+       distinct
+       vec))
+
 (def ^:private framing-names #{"content-length" "transfer-encoding" "connection"})
 
 (defn- header-pairs
