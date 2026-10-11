@@ -161,12 +161,21 @@ JOLT_PWD="$PWD" JOLT_QUIET=1 jolt -A:test run "$PWD/test/plumeria/ring_compat_te
 
 ## Not yet (deferred to follow-on work)
 
-Chunked transfer-encoding *request bodies* (a chunked request is currently
-rejected with `501`; response-side streaming is supported — see Layers above),
-WebSocket upgrade, a supervised worker pool, and TLS (`https://`).
+Streaming *request bodies* (a body, chunked or not, is read whole up to
+`:max-body` before the handler runs), WebSocket upgrade, a supervised worker
+pool, and TLS (`https://`).
+
+Chunked request bodies are supported. A `Transfer-Encoding: chunked` body is
+decoded whole into `:body`, and its trailers are checked and dropped. A
+`Transfer-Encoding` with a `Content-Length`, on HTTP/1.0, or with `chunked`
+missing, repeated or not last gets `400`, and another coding before `chunked`
+gets `501`. The decoder caps a chunk-size line at 4096 bytes, the chunk count at
+`(max 16384 (quot max-body 64))`, the wire bytes at `max-body + 65536` and the
+trailers at 8192 bytes (`431`). An `Expect: 100-continue` on a chunked request
+gets its `100 Continue` before the body is read.
 
 Request framing is hardened against smuggling (RFC-7230 §3.3.3: `Transfer-Encoding`
-→ `501`, invalid/duplicate `Content-Length` → `400`; a non-`tchar` header
+other than a lone `chunked` → `400` or `501` as above, invalid/duplicate `Content-Length` → `400`; a non-`tchar` header
 field-name — form-feed / vertical-tab / separators / whitespace-before-colon, or
 empty — → `400`; a bare `CR`/`LF` anywhere in the head (RFC 9112 §2.2) → `400`;
 a pure bare-`LF` blank-line terminator with no `CRLFCRLF` at all → `400`), with

@@ -66,10 +66,14 @@ to the terminating CRLFCRLF) → `plumeria.parse/parse-head` (which builds the R
 `:uri`, `:query-string`, `:protocol` and `:headers`) →
 `plumeria.parse/frame-body` (the RFC-7230 §3.3.3 body-framing decision —
 a non-`tchar` header field-name (or empty) → `400`, a bare `CR`/`LF` anywhere in
-the head → `400`, `Transfer-Encoding` → `501`, invalid/duplicate `Content-Length`
-→ `400`, else a byte length; header lines are split on the first colon by a shared
+the head → `400`, a `Transfer-Encoding` other than a lone `chunked` → `400` (or
+`501` for another coding before `chunked`), invalid/duplicate `Content-Length`
+→ `400`, else a byte length or chunked; header values are trimmed of SP/HTAB
+only; header lines are split on the first colon by a shared
 `parse-header-line`, so a no-OWS `Content-Length:5` parses correctly) → (if a
-body) `conn/read-body!` → `core` adds the socket-derived keys (`:scheme`,
+body) `conn/read-body!`, or `conn/read-chunked!` for a chunked body (decoded
+whole, trailers checked and dropped; a malformed body is `400`, oversized
+`413`, oversized trailers `431`) → `core` adds the socket-derived keys (`:scheme`,
 `:server-port`, `:server-name`, `:remote-addr`) and wraps the bytes as `:body`, a
 `ByteArrayInputStream` → the handler → a dispatch on
 `plumeria.response/body-kind` → write → either read the next request
@@ -91,7 +95,7 @@ close marks the end of the body. A connection is also capped at `:max-requests`.
 terminator inside `:max-head`, or a body past `:max-body`, gets a
 `431`/`413` and the loop ends with `Connection: close`. An HTTP/1.1 request
 with `Expect: 100-continue` gets an interim `100 Continue` just before its body
-is read, so the client sends it at once instead of waiting (curl waits 1 s);
+is read (a chunked body always gets it, since its size isn't known up front), so the client sends it at once instead of waiting (curl waits 1 s);
 a body past `:max-body` gets its `413` with no `100` first.
 
 ### Two clocks: an idle window and a request deadline
