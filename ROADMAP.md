@@ -40,11 +40,14 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   with an `sse` Server-Sent Events helper. Requests and responses are
   Ring-shaped (`F.8`): handlers get `:request-method`, `:uri` and an
   `InputStream` `:body`, and may return a `File`, `InputStream` or seq body.
-- **Tooling** — `clojure.test` suite (14 namespaces via `bb test`), a `curl`
+- **Tooling** — `clojure.test` suite (15 namespaces via `bb test`), a `curl`
   smoke gate, a leak spot-check, and the `bb` task runner. A GitHub Actions
-  workflow (`.github/workflows/ci.yml`) runs `bb doctor`, `bb test` and
-  `bb smoke` on Ubuntu (epoll) and macOS (kqueue) with jolt pinned to 0.8.19,
-  through `jlt-commons/setup-jolt`. Added 2026-10-08; it hasn't run yet.
+  workflow (`.github/workflows/ci.yml`) runs `bb doctor`, `bb test`, `bb smoke`
+  and `bb emfile-check` on Ubuntu (epoll) and macOS (kqueue) with jolt pinned
+  to 0.8.21, through `jlt-commons/setup-jolt`. Since 2026-10-12 it runs only
+  when started by hand (`gh workflow run ci.yml`), to save runner minutes while
+  the repo is private; the automatic PR and `main` triggers come back when it
+  goes public.
 
 ## Near-term hardening (small, bounded — from the last review)
 
