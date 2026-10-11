@@ -16,21 +16,15 @@
 (def ^:const CR 13)
 (def ^:const LF 10)
 
-(defn- concat-bytes [a b]
-  (let [na (alength a) nb (alength b) out (byte-array (+ na nb))]
-    (System/arraycopy a 0 out 0 na)
-    (System/arraycopy b 0 out na nb)
-    out))
-
 (defn- head-terminator
   "Index/length/cleanliness of the FIRST blank-line terminator in `ba`, or nil if
-  none is present yet. Recognizes CRLFCRLF (clean) and the bare-LF forms CRLF·LF,
+  none is present yet, scanning from index `start`. Recognizes CRLFCRLF (clean) and the bare-LF forms CRLF·LF,
   LF·CRLF, LFLF (dirty). Returns [idx term-len clean?]. Stopping at the FIRST blank
   line (not the first CRLFCRLF) prevents a bare-LF blank line from smuggling a
   request hidden after it before a later CRLFCRLF."
-  [ba]
+  [ba start]
   (let [n (alength ba)]
-    (loop [i 0]
+    (loop [i start]
       (if (> i (- n 2))
         nil
         (let [b (aget ba i)]
@@ -54,9 +48,40 @@
     out))
 
 (defn reader
-  "A reader over `fill` (0-arg fn -> more bytes | :eof), with an accumulating buffer."
+  "A reader over `fill` (0-arg fn -> more bytes | :eof), with an accumulating
+  buffer and a read offset into it. Reads advance :pos; only a fill copies, when
+  it moves the unread bytes to the front of a new buffer with the new chunk, so
+  many small reads inside one fill cost each byte one copy."
   [fill]
-  {:fill fill :buf (atom (byte-array 0))})
+  {:fill fill :buf (atom (byte-array 0)) :pos (atom 0)})
+
+(defn- avail
+  "How many buffered bytes are not yet read."
+  [rdr]
+  (- (alength @(:buf rdr)) @(:pos rdr)))
+
+(defn- fill!
+  "Read one more chunk into the buffer, keeping only the unread bytes. Answers
+  true, or the fill's keyword (:eof or :timeout)."
+  [{:keys [fill buf pos]}]
+  (let [chunk (fill)]
+    (if (keyword? chunk)
+      chunk
+      (let [cur @buf p @pos n (- (alength cur) p) nb (alength chunk)
+            out (byte-array (+ n nb))]
+        (System/arraycopy cur p out 0 n)
+        (System/arraycopy chunk 0 out n nb)
+        (reset! buf out)
+        (reset! pos 0)
+        true))))
+
+(defn- take!
+  "The next `n` unread bytes as a fresh array; the caller has checked
+  (<= n (avail rdr))."
+  [{:keys [buf pos]} n]
+  (let [p @pos out (slice @buf p (+ p n))]
+    (reset! pos (+ p n))
+    out))
 
 (defn- window-deadline
   "The epoch-ms deadline a window map sets, or nil for none: the request
@@ -95,7 +120,7 @@
 (defn buffered?
   "True when bytes of a next request are already buffered (pipelined)."
   [rdr]
-  (pos? (alength @(:buf rdr))))
+  (pos? (avail rdr)))
 
 (defn read-head!
   "Head bytes up to (excl) the first blank-line terminator, remainder left
@@ -105,21 +130,19 @@
   terminator) / :timeout (the fill's deadline passed first) / :too-large (buffer
   exceeded max-head first)."
   [rdr max-head]
-  (let [{:keys [fill buf]} rdr]
+  (let [{:keys [buf pos]} rdr]
     (loop []
-      (let [cur @buf t (head-terminator cur)]
+      (let [cur @buf p @pos t (head-terminator cur p)]
         (cond
           (and t (nth t 2))
-          (let [idx (nth t 0) len (nth t 1) head (slice cur 0 idx)]
-            (reset! buf (slice cur (+ idx len) (alength cur)))
+          (let [idx (nth t 0) head (take! rdr (- idx p))]
+            (reset! pos (+ idx (nth t 1)))
             head)
           t :bad-terminator
-          (> (alength cur) max-head) :too-large
+          (> (avail rdr) max-head) :too-large
           :else
-          (let [chunk (fill)]
-            (if (keyword? chunk)                  ; :eof or :timeout
-              chunk
-              (do (reset! buf (concat-bytes cur chunk)) (recur)))))))))
+          (let [r (fill! rdr)]
+            (if (keyword? r) r (recur))))))))           ; :eof or :timeout
 
 (defn read-body!
   "Next `n` body bytes, remainder left buffered. Returns the body byte-array, or
@@ -128,14 +151,8 @@
   [rdr n max-body]
   (if (> n max-body)
     :too-large
-    (let [{:keys [fill buf]} rdr]
-      (loop []
-        (let [cur @buf]
-          (if (>= (alength cur) n)
-            (let [body (slice cur 0 n)]
-              (reset! buf (slice cur n (alength cur)))
-              body)
-            (let [chunk (fill)]
-              (if (keyword? chunk)                ; :eof or :timeout
-                chunk
-                (do (reset! buf (concat-bytes cur chunk)) (recur))))))))))
+    (loop []
+      (if (>= (avail rdr) n)
+        (take! rdr n)
+        (let [r (fill! rdr)]
+          (if (keyword? r) r (recur)))))))            ; :eof or :timeout

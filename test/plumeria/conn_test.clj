@@ -100,5 +100,20 @@
     (conn/read-head! r 1024)
     (is (conn/buffered? r))))
 
+(deftest many-pipelined-heads-one-fill
+  ;; 2000 pipelined requests in one fill, each with a 1-byte body, then "TAIL"
+  (let [one  "P / HTTP/1.1\r\n\r\nx"
+        r    (conn/reader (fake (b (str (apply str (repeat 2000 one)) "TAIL"))))
+        t0   (System/currentTimeMillis)]
+    (dotimes [_ 2000]
+      (is (= "P / HTTP/1.1" (s (conn/read-head! r 8192))))
+      (is (= "x" (s (conn/read-body! r 1 8192)))))
+    (is (conn/buffered? r))
+    (is (= "TAIL" (s (conn/read-body! r 4 8192))))
+    (is (not (conn/buffered? r)))
+    (let [ms (- (System/currentTimeMillis) t0)]
+      (println "many-pipelined-heads-one-fill:" ms "ms")
+      (is (< ms 2000) (str "2000 pipelined reads took " ms " ms")))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.conn-test)]
   (System/exit (if (pos? (+ fail error)) 1 0)))
