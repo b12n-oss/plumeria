@@ -8,7 +8,7 @@
 
 (def ^:private tchar-specials (set "!#$%&'*+-.^_`|~"))
 
-(defn- tchar?
+(defn tchar?
   "RFC-7230 §3.2.6 token char: ALPHA / DIGIT / one of !#$%&'*+-.^_`|~."
   [ch]
   (or (<= 48 (int ch) 57)     ; 0-9
@@ -163,15 +163,40 @@
             (= ch \newline) true
             :else (recur (inc i))))))))
 
+(defn- frame-chunked
+  "frame-body's answer for a head with Transfer-Encoding (RFC 9112 §6). Every TE
+  line's codings are joined into one list, in order: TE with any Content-Length,
+  or on HTTP/1.0, is 400; an empty list or element is 400; a last coding other
+  than chunked is 400 (§6.3), as is chunked twice (§6.1); another coding before
+  the final chunked is 501 (none is supported); exactly chunked is
+  {:chunked true}."
+  [head named cl?]
+  (let [version (nth (request-line (first (str/split head #"\r\n"))) 2 nil)
+        codings (->> named
+                     (keep (fn [[k v]] (when (= k "transfer-encoding") v)))
+                     (str/join ",")
+                     (#(str/split % #"," -1))
+                     (map (comp str/lower-case str/trim)))]
+    (cond
+      cl?                                          {:reject 400}
+      (= "HTTP/1.0" version)                       {:reject 400}
+      (some str/blank? codings)                    {:reject 400}
+      (not= "chunked" (last codings))              {:reject 400}
+      (< 1 (count (filter #{"chunked"} codings)))  {:reject 400}
+      (< 1 (count codings))                        {:reject 501}
+      :else                                        {:chunked true})))
+
 (defn frame-body
   "RFC-7230 §3.3.3 body framing for a request head STRING (as parse-head receives
-  it). Returns {:length n} (read n body bytes) or {:reject status}. Rules, in
+  it). Returns {:length n} (read n body bytes), {:chunked true} (decode a chunked
+  body) or {:reject status}. Rules, in
   order: any bare CR/LF anywhere in the head (RFC 9112 §2.2, line-terminator
   smuggling) -> {:reject 400}; any header line with a malformed field-name (a
   non-tchar char or an empty name, §3.2) or no colon at all (incl. obs-fold)
   -> {:reject 400}; a well-formed but unsupported HTTP version (anything but
   HTTP/1.0 and HTTP/1.1) -> {:reject 505}; any well-formed
-  Transfer-Encoding header -> {:reject 501} (no transfer coding supported); two or
+  Transfer-Encoding header -> frame-chunked's table ({:chunked true}, or a 400 or
+  501 reject); two or
   more Content-Length headers -> {:reject 400} (duplicate — a smuggling vector); a
   single Content-Length that isn't a non-negative integer -> {:reject 400}; no
   Content-Length -> {:length 0}. Scans the RAW head lines (not the deduped headers
@@ -191,7 +216,7 @@
               te?   (some (fn [[k _]] (= k "transfer-encoding")) named)
               cls   (keep (fn [[k v]] (when (= k "content-length") v)) named)]
           (cond
-            te?                {:reject 501}
+            te?                (frame-chunked head named (seq cls))
             (>= (count cls) 2) {:reject 400}
             (empty? cls)       {:length 0}
             :else

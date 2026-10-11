@@ -285,7 +285,9 @@
                    (if (nil? parsed)
                      (write-resp! send! {:status 400 :body "bad request"} "close")
                      (let [framing (parse/frame-body head-str)]
-                       (if-let [s (:reject framing)]
+                       (if-let [s (or (:reject framing)
+                                      ;; F.1: chunked bodies are wired in P1.T4
+                                      (when (:chunked framing) 501))]
                          (write-resp! send!
                                       {:status s :body (reject-text s "bad request")}
                                       "close")
