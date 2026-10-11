@@ -24,11 +24,10 @@
 (defn- wait-for
   "Poll `pred` every 20 ms for up to `ms`; answers its last value."
   [pred ms]
-  (let [now   #(quot (System/nanoTime) 1000000)
-        until (+ (now) ms)]
+  (let [until (+ (conn/now-ms) ms)]
     (loop []
       (or (pred)
-          (if (< (now) until) (do (Thread/sleep 20) (recur)) (pred))))))
+          (if (< (conn/now-ms) until) (do (Thread/sleep 20) (recur)) (pred))))))
 
 (defn- serve
   "Start a server on `port` whose hook appends to the returned atom; answers
