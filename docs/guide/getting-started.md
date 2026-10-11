@@ -7,7 +7,7 @@ the **Jolt runtime (Chez Scheme)**, not the JVM.
 ## 1. Install prerequisites
 
 **Jolt 0.8.15 or newer**, for `jolt.socket`, `jolt.fibers` and read timeouts on a
-fiber (it's tested on 0.8.19). Nothing else is needed: no libuv, no native
+fiber (it's tested on 0.8.21). Nothing else is needed: no libuv, no native
 libraries.
 
 ```sh

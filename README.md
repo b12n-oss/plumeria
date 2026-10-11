@@ -31,7 +31,7 @@ Written in **Clojure on the Jolt runtime (Chez Scheme)**, not the JVM.
 ## Requirements
 
 - **Jolt 0.8.15 or newer**, for `jolt.socket`, `jolt.fibers` and read timeouts on
-  a fiber. Tested on 0.8.19. Nothing else: no libuv, no native libraries.
+  a fiber. Tested on 0.8.21. Nothing else: no libuv, no native libraries.
 
 ## Layers
 
