@@ -13,6 +13,9 @@
             [plumeria.response :as response]
             [jolt.fibers :as fib]))
 
+;; Loopback unless :host says otherwise, so a server is only reachable from the
+;; network when asked to be.
+(def ^:const HOST "127.0.0.1")
 (def ^:const MAX-HEAD 65536)
 (def ^:const MAX-BODY (* 10 1024 1024))
 (def ^:const IDLE-MS 15000)
@@ -346,7 +349,8 @@
 
 (defn http-listen
   "Listen on `port` and serve each connection with (handler req) on its own
-  fiber, keep-alive by HTTP/1.1 rules. `opts` may set :max-head :max-body
+  fiber, keep-alive by HTTP/1.1 rules. `opts` may set :host (the interface to
+  bind, default 127.0.0.1; 0.0.0.0 serves every interface), :max-head :max-body
   :idle-ms (wait for a request's first byte; expiry closes silently)
   :request-ms (from a request's first byte to its last; expiry answers 408)
   :max-requests, :write-ms (how long one write may wait on a peer that isn't
@@ -361,11 +365,11 @@
   every connection finished in time."
   ([port handler] (http-listen port handler {}))
   ([port handler opts]
-   (let [opts   (merge {:max-head MAX-HEAD :max-body MAX-BODY :idle-ms IDLE-MS
+   (let [opts   (merge {:host HOST :max-head MAX-HEAD :max-body MAX-BODY :idle-ms IDLE-MS
                         :request-ms REQUEST-MS :max-requests MAX-REQUESTS
                         :write-ms WRITE-MS :max-connections MAX-CONNECTIONS
                         :drain-ms DRAIN-MS} opts)
-         ss     (socket/listen! "0.0.0.0" port)
+         ss     (socket/listen! (:host opts) port)
          server {:conns (atom {}) :stopping (atom false)}
          ids    (atom 0)]
      (start-reaper! server (:write-ms opts))

@@ -90,8 +90,9 @@ A handler gets a Ring request map (`:request-method`, `:uri`,
 `:query-string`, `:headers`, and a `:body` that is an `InputStream`), so
 `(fn [req] {:status 200 :body (str "you asked for " (:uri req))})` is a whole
 handler. See `examples/routed_server.clj`. `http-listen` takes an opts map
-(`{:max-head :max-body :idle-ms :request-ms :max-requests :write-ms
-:max-connections :drain-ms}`) to tune the defaults. It returns at once with a
+(`{:host :max-head :max-body :idle-ms :request-ms :max-requests :write-ms
+:max-connections :drain-ms}`) to tune the defaults. It binds `127.0.0.1` unless
+`:host` says otherwise, so pass `{:host "0.0.0.0"}` to serve other machines. It returns at once with a
 stop fn. Calling it stops accepting, lets in-flight requests finish, closes
 idle connections, and returns `true` once they're all gone (or `false` if some
 were still running when `:drain-ms` ran out and had to be closed).

@@ -26,6 +26,8 @@ Written in **Clojure on the Jolt runtime (Chez Scheme)**, not the JVM.
 ;; $ curl http://127.0.0.1:18090/hi   ->   you asked for /hi
 ;; http-listen returns at once. (stop!) stops accepting, lets in-flight requests
 ;; finish, closes idle connections, and returns once they are all gone.
+;; It binds 127.0.0.1 only; (http/http-listen 18090 handler {:host "0.0.0.0"})
+;; serves other machines.
 ```
 
 ## Requirements

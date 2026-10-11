@@ -198,6 +198,27 @@
           (is (zero? @bogus))
           (is (true? (stop! 1000))))))))
 
+(def ^:const HOST-PORT 18143)
+
+;; :host picks the interface to bind; by default only loopback, so a server is
+;; never reachable from the network unless asked to be
+(deftest host-defaults-to-loopback
+  (let [bound (atom [])
+        real  socket/listen!]
+    (with-redefs [socket/listen! (fn [host port] (swap! bound conj host) (real host port))]
+      (let [stop (http/http-listen HOST-PORT (fn [_] {:status 200 :body "ok"}))]
+        (stop))
+      (let [stop (http/http-listen HOST-PORT (fn [_] {:status 200 :body "ok"}) {:host "0.0.0.0"})]
+        (stop)))
+    (is (= ["127.0.0.1" "0.0.0.0"] @bound)))
+  (let [stop (http/http-listen HOST-PORT (fn [_] {:status 200 :body "ok"}))
+        c    (client/connect "127.0.0.1" HOST-PORT)]
+    (client/set-recv-timeout! c 2000)
+    (client/send! c "GET / HTTP/1.1\r\nConnection: close\r\n\r\n")
+    (is (str/starts-with? (client/recv-all c) "HTTP/1.1 200"))
+    (client/close c)
+    (stop)))
+
 ;; ALWAYS exit: the servers' accept-loop fibers would otherwise keep the
 ;; process alive. 0 on success, 1 on failure.
 (let [{:keys [fail error]} (run-tests 'plumeria.lifecycle-test)]
