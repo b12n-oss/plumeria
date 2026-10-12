@@ -256,6 +256,49 @@
 (def ^:private continue-bytes (.getBytes "HTTP/1.1 100 Continue\r\n\r\n" "UTF-8"))
 
 ;; ---- the connection loop --------------------------------------------------
+(defn- request-of
+  "The Ring request map's head: the parse-head keys plus the socket-derived
+  ones. :body is the caller's."
+  [parsed client]
+  (assoc parsed
+         :scheme      :http
+         :server-port (socket/local-port client)
+         :server-name (parse/server-name (get-in parsed [:headers "host"]))
+         :remote-addr (socket/remote-addr client)))
+
+(defn- respond!
+  "Write the handler's response `resp` to `req`, and answer whether the
+  connection stays open for another request. `body-keep?` false (a streamed
+  body left unread or failed) forces Connection: close."
+  [send! req resp {:keys [parsed head-str opts served stopping head? body-keep?]
+                   :or {body-keep? true}}]
+  (let [report  (fn [type m] (report! opts (assoc m :type type :request req)))
+        _       (doseq [h (try (when (map? resp) (response/dropped-headers (:headers resp)))
+                               (catch Exception _ nil))]   ; a bad :headers is render-failed's to report
+                  (report :header-dropped {:header h}))
+        ;; only HTTP/1.1 has chunked coding; any other
+        ;; version gets a stream ended by closing (F.2b)
+        chunked (= "HTTP/1.1" (:protocol parsed))
+        body    (:body resp)
+        kind    (response/body-kind body)
+        ;; a File has a Content-Length, so it is not "streaming"
+        streaming? (or (some? (:stream resp)) (= :stream kind))
+        keep    (and body-keep?
+                     (not @stopping)            ; a draining server closes after this response
+                     (or chunked (not streaming?))
+                     (keep-alive? parsed head-str opts (inc served)))
+        conn-v  (if keep "keep-alive" "close")
+        sent-ok (try
+                  (cond
+                    (:stream resp) (write-stream! send! resp conn-v head? chunked report)
+                    (= :stream kind) (write-stream! send! (assoc resp :stream (response/body-writer body))
+                                                    conn-v head? chunked report)
+                    (= :file kind) (write-file! send! resp conn-v head? report)
+                    :else (write-resp! send! resp conn-v head? report))
+                  ;; an InputStream is closed on every path (HEAD, 204, failure)
+                  (finally (response/close-body! body)))]
+    (and keep sent-ok)))
+
 (defn- serve-connection
   "Serve `entry`'s client on its own fiber. `entry` ({:client :window
   :write-until}) is the connection's registry entry under `id` in the
@@ -314,41 +357,16 @@
                                (= body :trailers-too-large)
                                (write-resp! send! {:status 431 :body "request header fields too large"} "close" head?)
                                :else
-                               (let [req     (assoc parsed
-                                                    :scheme      :http
-                                                    :server-port (socket/local-port client)
-                                                    :server-name (parse/server-name (get-in parsed [:headers "host"]))
-                                                    :remote-addr (socket/remote-addr client)
-                                                    :body        (java.io.ByteArrayInputStream. body))
-                                     report  (fn [type m] (report! opts (assoc m :type type :request req)))
-                                     resp    (try (handler req)
-                                                  (catch Exception e
-                                                    (report :handler-threw {:throwable e})
-                                                    {:status 500 :body "error"}))
-                                     _       (doseq [h (try (when (map? resp) (response/dropped-headers (:headers resp)))
-                                                            (catch Exception _ nil))]   ; a bad :headers is render-failed's to report
-                                               (report :header-dropped {:header h}))
-                                     ;; only HTTP/1.1 has chunked coding; any other
-                                     ;; version gets a stream ended by closing (F.2b)
-                                     chunked (= "HTTP/1.1" (:protocol parsed))
-                                     body    (:body resp)
-                                     kind    (response/body-kind body)
-                                     ;; a File has a Content-Length, so it is not "streaming"
-                                     streaming? (or (some? (:stream resp)) (= :stream kind))
-                                     keep    (and (not @stopping)            ; a draining server closes after this response
-                                                  (or chunked (not streaming?))
-                                                  (keep-alive? parsed head-str opts (inc served)))
-                                     conn-v  (if keep "keep-alive" "close")
-                                     sent-ok (try
-                                               (cond
-                                                 (:stream resp) (write-stream! send! resp conn-v head? chunked report)
-                                                 (= :stream kind) (write-stream! send! (assoc resp :stream (response/body-writer body))
-                                                                                 conn-v head? chunked report)
-                                                 (= :file kind) (write-file! send! resp conn-v head? report)
-                                                 :else (write-resp! send! resp conn-v head? report))
-                                               ;; an InputStream is closed on every path (HEAD, 204, failure)
-                                               (finally (response/close-body! body)))]
-                                 (when (and keep sent-ok) (recur (inc served)))))))))))))))
+                               (let [req    (assoc (request-of parsed client)
+                                                   :body (java.io.ByteArrayInputStream. body))
+                                     resp   (try (handler req)
+                                                 (catch Exception e
+                                                   (report! opts {:type :handler-threw :throwable e :request req})
+                                                   {:status 500 :body "error"}))]
+                                 (when (respond! send! req resp
+                                                 {:parsed parsed, :head-str head-str, :opts opts,
+                                                  :served served, :stopping stopping, :head? head?})
+                                   (recur (inc served)))))))))))))))
          (catch Exception e
            (report! opts {:type :connection-threw :throwable e
                           :remote-addr (socket/remote-addr client)}))
