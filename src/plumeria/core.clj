@@ -25,6 +25,12 @@
 (def ^:const WRITE-MS 30000)
 (def ^:const MAX-CONNECTIONS 1024)
 (def ^:const DRAIN-MS 10000)
+;; F.12: a body the :stream-body predicate picks is read as the handler goes,
+;; under its own size cap and a per-read timeout; at most this much of what the
+;; handler left unread is drained before the connection can be reused.
+(def ^:const MAX-STREAM-BODY 1073741824)
+(def ^:const BODY-READ-MS 30000)
+(def ^:private ^:const STREAM-DRAIN-LIMIT 65536)
 ;; H.14: the accept loop's backoff after a failed accept, doubling from the
 ;; first to the cap and reset by the next connection.
 (def ^:private ^:const ACCEPT-BACKOFF-MS 10)
@@ -299,6 +305,67 @@
                   (finally (response/close-body! body)))]
     (and keep sent-ok)))
 
+;; ---- streamed request bodies (F.12) ----------------------------------------
+(defn- stream-body?
+  "Whether `req` (the request head, no :body) is streamed, per :stream-body. A
+  predicate that throws is reported as :handler-threw and answers ::threw."
+  [opts req]
+  (let [p (:stream-body opts)]
+    (try (if (fn? p) (boolean (p req)) (true? p))
+         (catch Exception e
+           (report! opts {:type :handler-threw :throwable e :request req})
+           ::threw))))
+
+;; A failed read of a streamed body, when the handler lets it escape, answers
+;; what the same failure answers on the buffered path.
+(def ^:private failure-responses
+  {:timeout            {:status 408 :body "request timeout"}
+   :bad                {:status 400 :body "bad request"}
+   :too-large          {:status 413 :body "payload too large"}
+   :trailers-too-large {:status 431 :body "request header fields too large"}})
+
+(defn- body-keep?
+  "Whether the connection can read another request after a streamed body: read
+  to its end, or what's left drained within STREAM-DRAIN-LIMIT. A failed read,
+  or a 100 the client is still waiting for, means it can't."
+  [body continue?]
+  (let [{:keys [done? failure started?]} @(:state body)]
+    (cond
+      done? true
+      failure false
+      (and continue? (not started?)) false
+      :else (conn/drain! body {:limit STREAM-DRAIN-LIMIT}))))
+
+(defn- serve-streamed!
+  "Run the handler on a streamed body (F.12) and write its response. Answers
+  whether the connection stays open."
+  [send! handler req framing {:keys [window rdr parsed opts head?] :as ctx}]
+  (let [clen (:length framing)]
+    (if (and clen (> clen (:max-stream-body opts)))
+      (do (write-resp! send! (:too-large failure-responses) "close" head?) false)
+      (let [continue? (parse/expects-continue? parsed)
+            _         (reset! window {:read-ms (:body-read-ms opts)})
+            body      (conn/body-stream rdr framing
+                                        {:max-body (:max-stream-body opts),
+                                         :on-first-read #(when continue? (send! continue-bytes))})
+            req       (assoc req :body (:stream body))
+            outcome   (try {:resp (handler req)}
+                           (catch Exception e {:threw e})
+                           (finally (conn/finish! body)))
+            failure   (:failure @(:state body))]
+        (cond
+          (and (:threw outcome) (= failure :eof)) false        ; the peer is gone
+          (and (:threw outcome) failure)
+          (do (write-resp! send! (failure-responses failure) "close" head?) false)
+          :else
+          (let [resp  (if-let [e (:threw outcome)]
+                        (do (report! opts {:type :handler-threw :throwable e :request req})
+                            {:status 500 :body "error"})
+                        (:resp outcome))
+                keep? (body-keep? body continue?)]
+            (disarm-window! window)
+            (respond! send! req resp (assoc ctx :body-keep? keep?))))))))
+
 (defn- serve-connection
   "Serve `entry`'s client on its own fiber. `entry` ({:client :window
   :write-until}) is the connection's registry entry under `id` in the
@@ -332,41 +399,53 @@
                          (write-resp! send!
                                       {:status s :body (reject-text s "bad request")}
                                       "close")
-                         (let [clen (:length framing)
-                               ;; a chunked body's size isn't known up front, so
-                               ;; it always gets the 100 (F.1)
-                               _    (when (and (parse/expects-continue? parsed)
-                                               (or (:chunked framing)
-                                                   (and (pos? clen) (<= clen (:max-body opts)))))
-                                      (send! continue-bytes))
-                               ;; the body shares the request deadline: no re-arm
-                               body (cond
-                                      (:chunked framing) (conn/read-chunked! rdr (:max-body opts))
-                                      (pos? clen) (conn/read-body! rdr clen (:max-body opts))
-                                      :else (byte-array 0))]
-                           (disarm-window! window)          ; the request is in; the handler isn't timed
-                           (let [head? (= :head (:request-method parsed))]
-                             (cond
-                               (= body :eof) nil
-                               (= body :timeout)
-                               (write-resp! send! {:status 408 :body (reject-text 408)} "close" head?)
-                               (= body :too-large)
-                               (write-resp! send! {:status 413 :body "payload too large"} "close" head?)
-                               (= body :bad)
-                               (write-resp! send! {:status 400 :body "bad request"} "close" head?)
-                               (= body :trailers-too-large)
-                               (write-resp! send! {:status 431 :body "request header fields too large"} "close" head?)
-                               :else
-                               (let [req    (assoc (request-of parsed client)
-                                                   :body (java.io.ByteArrayInputStream. body))
-                                     resp   (try (handler req)
-                                                 (catch Exception e
-                                                   (report! opts {:type :handler-threw :throwable e :request req})
-                                                   {:status 500 :body "error"}))]
-                                 (when (respond! send! req resp
-                                                 {:parsed parsed, :head-str head-str, :opts opts,
-                                                  :served served, :stopping stopping, :head? head?})
-                                   (recur (inc served)))))))))))))))
+                         (let [clen    (:length framing)
+                               head?   (= :head (:request-method parsed))
+                               req0    (request-of parsed client)
+                               stream? (when (or (:chunked framing) (pos? clen))
+                                         (stream-body? opts req0))]
+                           (cond
+                             (= stream? ::threw)
+                             (write-resp! send! {:status 500 :body "error"} "close" head?)
+                             stream?
+                             (when (serve-streamed! send! handler req0 framing
+                                                    {:window window, :rdr rdr, :parsed parsed,
+                                                     :head-str head-str, :opts opts, :served served,
+                                                     :stopping stopping, :head? head?})
+                               (recur (inc served)))
+                             :else
+                             (let [;; a chunked body's size isn't known up front, so
+                                   ;; it always gets the 100 (F.1)
+                                   _    (when (and (parse/expects-continue? parsed)
+                                                   (or (:chunked framing)
+                                                       (and (pos? clen) (<= clen (:max-body opts)))))
+                                          (send! continue-bytes))
+                                   ;; the body shares the request deadline: no re-arm
+                                   body (cond
+                                          (:chunked framing) (conn/read-chunked! rdr (:max-body opts))
+                                          (pos? clen) (conn/read-body! rdr clen (:max-body opts))
+                                          :else (byte-array 0))]
+                               (disarm-window! window)          ; the request is in; the handler isn't timed
+                               (cond
+                                 (= body :eof) nil
+                                 (= body :timeout)
+                                 (write-resp! send! {:status 408 :body (reject-text 408)} "close" head?)
+                                 (= body :too-large)
+                                 (write-resp! send! {:status 413 :body "payload too large"} "close" head?)
+                                 (= body :bad)
+                                 (write-resp! send! {:status 400 :body "bad request"} "close" head?)
+                                 (= body :trailers-too-large)
+                                 (write-resp! send! {:status 431 :body "request header fields too large"} "close" head?)
+                                 :else
+                                 (let [req    (assoc req0 :body (java.io.ByteArrayInputStream. body))
+                                       resp   (try (handler req)
+                                                   (catch Exception e
+                                                     (report! opts {:type :handler-threw :throwable e :request req})
+                                                     {:status 500 :body "error"}))]
+                                   (when (respond! send! req resp
+                                                   {:parsed parsed, :head-str head-str, :opts opts,
+                                                    :served served, :stopping stopping, :head? head?})
+                                     (recur (inc served))))))))))))))))
          (catch Exception e
            (report! opts {:type :connection-threw :throwable e
                           :remote-addr (socket/remote-addr client)}))
@@ -444,7 +523,12 @@
   :max-requests, :write-ms (how long one write may wait on a peer that isn't
   reading; expiry closes the connection), :max-connections (past it a new
   connection gets 503 and is closed), :drain-ms (the stop fn's default
-  grace period) and :on-error, a fn of one event map called when something
+  grace period), :stream-body (nil, true, or a fn of the request map without
+  :body; when it says yes, a request with a body gets a :body InputStream that
+  reads from the socket as the handler goes, F.12), :max-stream-body (the 413
+  cap for such a body, default 1 GiB), :body-read-ms (how long one read of it
+  may wait for bytes; expiry answers 408) and :on-error, a fn of one event map
+  called when something
   fails that the client didn't cause (default: default-on-error, one line on
   stderr). An event has :type (:handler-threw :render-failed :stream-threw
   :file-failed :header-dropped :write-timeout :accept-failed
@@ -463,7 +547,9 @@
    (let [opts   (merge {:host HOST :max-head MAX-HEAD :max-body MAX-BODY :idle-ms IDLE-MS
                         :request-ms REQUEST-MS :max-requests MAX-REQUESTS
                         :write-ms WRITE-MS :max-connections MAX-CONNECTIONS
-                        :drain-ms DRAIN-MS :on-error default-on-error} opts)
+                        :drain-ms DRAIN-MS :on-error default-on-error
+                        :stream-body nil :max-stream-body MAX-STREAM-BODY
+                        :body-read-ms BODY-READ-MS} opts)
          ss     (socket/listen! (:host opts) port)
          server {:conns (atom {}) :stopping (atom false)}
          ids    (atom 0)]
