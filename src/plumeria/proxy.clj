@@ -5,7 +5,8 @@
   X-Forwarded-* headers. Pure: addresses and CIDR ranges are parsed here by
   hand, since only plumeria.socket touches java.net. A failed parse only ever
   means 'not trusted' or 'not an IP', never trust."
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [plumeria.parse :as parse]))
 
 ;; ---- addresses and ranges ---------------------------------------------------
 (defn- parse-ipv4
@@ -104,3 +105,119 @@
   (boolean
    (when-let [bs (and ranges (parse-ip addr))]
      (some #(in-range? bs %) ranges))))
+
+;; ---- reading the headers ----------------------------------------------------
+(defn- split-unquoted
+  "Split `s` on `sep` outside double-quoted strings (a backslash escapes the
+  next character inside one). nil for an unterminated quote."
+  [s sep]
+  (loop [i 0 start 0 quoted? false parts []]
+    (if (= i (count s))
+      (when-not quoted? (conj parts (subs s start)))
+      (let [c (.charAt ^String s i)]
+        (cond
+          (and quoted? (= c \\)) (recur (+ i 2) start quoted? parts)
+          (= c \") (recur (inc i) start (not quoted?) parts)
+          (and (not quoted?) (= c sep)) (recur (inc i) (inc i) quoted? (conj parts (subs s start i)))
+          :else (recur (inc i) start quoted? parts))))))
+
+(defn- pair-value
+  "A Forwarded value: a token as is, a quoted string unquoted and unescaped;
+  nil for a stray quote."
+  [v]
+  (if (str/starts-with? v "\"")
+    (when (and (>= (count v) 2) (str/ends-with? v "\""))
+      (str/replace (subs v 1 (dec (count v))) #"\\(.)" "$1"))
+    (when-not (str/includes? v "\"") v)))
+
+(defn- parse-element [el]
+  (reduce (fn [m pair]
+            (let [pair (str/trim pair)]
+              (if (= "" pair)
+                m
+                (let [i (str/index-of pair "=")
+                      k (when (and i (pos? i)) (keyword (str/lower-case (str/trim (subs pair 0 i)))))
+                      v (when k (pair-value (str/trim (subs pair (inc i)))))]
+                  (cond
+                    (nil? v) (reduced nil)
+                    (#{:for :proto :host} k) (assoc m k v)
+                    :else m)))))
+          {}
+          (or (split-unquoted el \;) [])))
+
+(defn parse-forwarded
+  "A Forwarded header value (RFC 7239) as a vector of element maps with keys
+  among :for :proto :host, in order; nil when it is blank or malformed (a pair
+  without `=`, an unterminated or stray quote)."
+  [s]
+  (when-not (str/blank? s)
+    (when-let [els (split-unquoted s \,)]
+      (let [maps (map parse-element (remove str/blank? els))]
+        (when (and (seq maps) (every? some? maps)) (vec maps))))))
+
+(defn- items
+  "The non-blank, OWS-trimmed items of a comma list header, or []."
+  [v]
+  (if v (vec (remove str/blank? (map str/trim (str/split v #",")))) []))
+
+(defn- node-addr
+  "The IP address a for= node or X-Forwarded-For item names, without brackets
+  or port, or nil for anything that isn't one (unknown, _name, junk)."
+  [node]
+  (let [n (str/trim node)
+        a (cond
+            (str/starts-with? n "[") (second (re-matches #"\[([^\]]+)\](?::[0-9]+)?" n))
+            (parse-ip n) n
+            :else (second (re-matches #"([0-9.]+):[0-9]+" n)))]
+    (when (and a (parse-ip a)) a)))
+
+(defn- client-addr
+  "Walk the chain (the for= nodes, then the socket peer) from the right past
+  trusted hops: the first untrusted one is the client. A non-IP hop stops the
+  walk at the hop to its right; with every hop trusted, the leftmost wins."
+  [ranges nodes peer]
+  (let [chain (conj (vec nodes) peer)]
+    (loop [i (dec (count chain)) prev peer]
+      (let [a (node-addr (nth chain i))]
+        (cond
+          (nil? a) prev
+          (not (trusted? ranges a)) a
+          (zero? i) a
+          :else (recur (dec i) a))))))
+
+(defn- valid-port [s]
+  (when (and s (re-matches #"[0-9]{1,5}" s))
+    (let [n (parse-long s)] (when (<= 1 n 65535) n))))
+
+(defn forwarded-request
+  "`req` with :remote-addr, :scheme, :server-name and :server-port taken from
+  its Forwarded header, or failing that its X-Forwarded-* headers, when its
+  :remote-addr (the socket peer) falls in `ranges`. Unchanged otherwise, and
+  when `ranges` is nil. The client address is the rightmost hop that isn't a
+  trusted proxy; proto, host and port come from the value the nearest proxy
+  wrote (the rightmost)."
+  [req {:keys [ranges]}]
+  (let [peer (:remote-addr req)]
+    (if-not (trusted? ranges peer)
+      req
+      (let [h    (:headers req)
+            fwd  (parse-forwarded (get h "forwarded"))
+            [nodes proto host port]
+            (if fwd
+              [(keep :for fwd) (:proto (peek fwd)) (:host (peek fwd)) nil]
+              [(items (get h "x-forwarded-for")) (peek (items (get h "x-forwarded-proto")))
+               (peek (items (get h "x-forwarded-host"))) (peek (items (get h "x-forwarded-port")))])
+            proto (#{"http" "https"} (some-> proto str/lower-case))
+            host  (when-not (str/blank? host) host)
+            host-port (some->> host (re-find #":([0-9]+)$") second valid-port)
+            port  (cond
+                    (not (or host proto)) (:server-port req)
+                    host-port host-port
+                    (valid-port port) (valid-port port)
+                    proto (if (= "https" proto) 443 80)
+                    :else (:server-port req))]
+        (cond-> (assoc req
+                       :remote-addr (client-addr ranges nodes peer)
+                       :server-port port)
+          proto (assoc :scheme (keyword proto))
+          host  (assoc :server-name (parse/server-name host)))))))

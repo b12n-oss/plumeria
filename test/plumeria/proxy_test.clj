@@ -56,5 +56,86 @@
 (deftest trusted-full-form-ipv6
   (is (proxy/trusted? (proxy/trusted-ranges ["::1"]) "0:0:0:0:0:0:0:1")))
 
+;; ---- Forwarded and X-Forwarded-* ---------------------------------------------
+(deftest parse-forwarded-forms
+  (is (= [{:for "1.2.3.4"}] (proxy/parse-forwarded "for=1.2.3.4")))
+  (is (= [{:for "1.2.3.4" :proto "https" :host "ex.com"} {:for "5.6.7.8"}]
+         (proxy/parse-forwarded "for=1.2.3.4;proto=https;host=ex.com, for=5.6.7.8")))
+  (is (= [{:for "1.2.3.4" :proto "http"}] (proxy/parse-forwarded "For=1.2.3.4;PROTO=http")))
+  (is (= [{:for "[2001:db8::1]:4711"}] (proxy/parse-forwarded "for=\"[2001:db8::1]:4711\"")))
+  (is (= [{:for "a\"b"}] (proxy/parse-forwarded "for=\"a\\\"b\"")))
+  (is (= [{:host "a,b;c"}] (proxy/parse-forwarded "host=\"a,b;c\"")))
+  (is (= [{:for "unknown"} {:for "_hidden"}] (proxy/parse-forwarded "for=unknown, for=_hidden")))
+  (is (= [{:for "1.2.3.4"}] (proxy/parse-forwarded "for=1.2.3.4;by=x")))
+  (doseq [bad ["for" "for=\"1.2.3.4" "" "  "]]
+    (is (nil? (proxy/parse-forwarded bad)) (pr-str bad))))
+
+(def ^:private ranges (proxy/trusted-ranges ["127.0.0.1" "10.0.0.0/8"]))
+
+(defn- req-from [peer headers]
+  {:remote-addr peer :scheme :http :server-name "localhost" :server-port 8080 :headers headers})
+
+(defn- fwd [peer headers] (proxy/forwarded-request (req-from peer headers) {:ranges ranges}))
+
+(deftest untrusted-peer-changes-nothing
+  (let [r (req-from "8.8.8.8" {"x-forwarded-for" "1.2.3.4" "forwarded" "for=5.6.7.8;proto=https"})]
+    (is (= r (proxy/forwarded-request r {:ranges ranges})))))
+
+(deftest xff-one-proxy
+  (is (= {:remote-addr "1.2.3.4" :scheme :https :server-name "ex.com" :server-port 443}
+         (select-keys (fwd "127.0.0.1" {"x-forwarded-for" "1.2.3.4" "x-forwarded-proto" "https"
+                                        "x-forwarded-host" "ex.com"})
+                      [:remote-addr :scheme :server-name :server-port]))))
+
+(deftest xff-forged-leftmost
+  (is (= "1.2.3.4" (:remote-addr (fwd "127.0.0.1" {"x-forwarded-for" "6.6.6.6, 1.2.3.4"})))))
+
+(deftest xff-two-trusted-proxies
+  (is (= "1.2.3.4" (:remote-addr (fwd "127.0.0.1" {"x-forwarded-for" "1.2.3.4, 10.0.0.7"})))))
+
+(deftest walk-all-trusted-uses-leftmost
+  (is (= "10.0.0.5" (:remote-addr (fwd "127.0.0.1" {"x-forwarded-for" "10.0.0.5, 10.0.0.7"})))))
+
+(deftest walk-stops-at-non-ip
+  (is (= "10.0.0.7" (:remote-addr (fwd "127.0.0.1" {"x-forwarded-for" "1.2.3.4, unknown, 10.0.0.7"}))))
+  (is (= "127.0.0.1" (:remote-addr (fwd "127.0.0.1" {"forwarded" "for=_hidden"})))))
+
+(deftest xff-items-with-ports-and-brackets
+  (is (= "1.2.3.4" (:remote-addr (fwd "127.0.0.1" {"x-forwarded-for" "1.2.3.4:5678"}))))
+  (is (= "2001:db8::1" (:remote-addr (fwd "127.0.0.1" {"x-forwarded-for" "[2001:db8::1]"})))))
+
+(deftest forwarded-wins
+  (is (= {:remote-addr "1.2.3.4" :scheme :https :server-name "a.example" :server-port 443}
+         (select-keys (fwd "127.0.0.1" {"forwarded" "for=1.2.3.4;proto=https;host=a.example"
+                                        "x-forwarded-for" "9.9.9.9"})
+                      [:remote-addr :scheme :server-name :server-port]))))
+
+(deftest forwarded-rightmost-proto-host
+  (is (= {:scheme :https :server-name "new.example" :server-port 8443}
+         (select-keys (fwd "127.0.0.1" {"forwarded" (str "for=1.2.3.4;proto=http;host=old, "
+                                                         "for=10.0.0.7;proto=https;host=new.example:8443")})
+                      [:scheme :server-name :server-port]))))
+
+(deftest malformed-forwarded-falls-back
+  (is (= "5.6.7.8" (:remote-addr (fwd "127.0.0.1" {"forwarded" "for=\"1.2.3.4"
+                                                  "x-forwarded-for" "5.6.7.8"})))))
+
+(deftest port-selection
+  (let [port (fn [h] (:server-port (fwd "127.0.0.1" h)))]
+    (is (= 8443 (port {"x-forwarded-proto" "https" "x-forwarded-port" "8443"})))
+    (is (= 80 (port {"x-forwarded-proto" "http"})))
+    (is (= 443 (port {"x-forwarded-proto" "https" "x-forwarded-port" "99999"})))
+    (let [r (fwd "127.0.0.1" {"x-forwarded-proto" "ftp"})]
+      (is (= [:http 8080] [(:scheme r) (:server-port r)])))
+    (is (= :https (:scheme (fwd "127.0.0.1" {"x-forwarded-proto" "a, HTTPS"}))))))
+
+(deftest blank-headers-change-nothing
+  (let [r (req-from "127.0.0.1" {"x-forwarded-for" " " "x-forwarded-proto" ""})]
+    (is (= r (proxy/forwarded-request r {:ranges ranges})))))
+
+(deftest no-ranges-changes-nothing
+  (let [r (req-from "127.0.0.1" {"x-forwarded-for" "1.2.3.4"})]
+    (is (= r (proxy/forwarded-request r {:ranges nil})))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.proxy-test)]
   (when (pos? (+ fail error)) (System/exit 1)))
