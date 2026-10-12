@@ -47,6 +47,22 @@ echo "chunked -> $(printf '%s\n' "$out" | head -n 1) (${t}s)"
 case "$out" in *"hello from jolt http"*"/upload"*) ;; *) ok=0 ;; esac
 awk -v t="$t" 'BEGIN { exit !(t < 0.9) }' || ok=0
 
+# streamed upload (F.12): /count reads its body as it arrives, so a 200 MB
+# upload, with Content-Length and then chunked, must not grow the server's RSS
+# by anything like the upload's size. The bound is a quarter of it.
+big=$(mktemp)
+trap 'rm -f "$big"' EXIT
+dd if=/dev/zero of="$big" bs=1048576 count=200 2>/dev/null
+rss0=$(ps -o rss= -p "$PID" | tr -d ' ')
+cl=$(curl -s -m 120 -T "$big" -w ' %{time_total}' "http://127.0.0.1:${PORT}/count" | tr -d '\n')
+ch=$(cat "$big" | curl -s -m 120 -T - -w ' %{time_total}' "http://127.0.0.1:${PORT}/count" | tr -d '\n')
+rss1=$(ps -o rss= -p "$PID" | tr -d ' ')
+grow=$((rss1 - rss0))
+echo "streamed CL -> ${cl}s; chunked -> ${ch}s; RSS ${rss0} -> ${rss1} KB (+${grow} KB)"
+case "$cl" in "count 209715200"*) ;; *) ok=0 ;; esac
+case "$ch" in "count 209715200"*) ;; *) ok=0 ;; esac
+[ "$grow" -lt 51200 ] || ok=0
+
 kill "$PID" 2>/dev/null
 wait "$PID" 2>/dev/null
 echo "--- server output ---"; cat /tmp/jolt-http.out
