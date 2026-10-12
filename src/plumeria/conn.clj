@@ -342,3 +342,107 @@
           (if data
             (recur (conj pieces data) st')
             (join-pieces pieces (:decoded st'))))))))
+
+;; ---- streamed request bodies (F.12) ----------------------------------------
+;; The handler reads the body from the socket as it goes. One pull fn yields
+;; the next decoded bytes for both framings and records the end or the first
+;; failure in the state atom; the stream and drain! both go through it, so
+;; they agree on where the next request starts.
+
+(defn- pull-fn
+  "A fn of max-n answering up to max-n decoded body bytes (only what's
+  buffered, filling when nothing is), :end once the body is read through, or a
+  failure keyword, which it records as the state's :failure."
+  [rdr framing max-body state]
+  (let [cst  (atom (if (:chunked framing) (chunked-init) {:left (:length framing)}))
+        step (if (:chunked framing)
+               (fn [max-n]
+                 (let [r (chunked-next! rdr @cst max-body max-n)]
+                   (if (keyword? r)
+                     r
+                     (let [[st data] r] (reset! cst st) (or data :end)))))
+               (fn [max-n]
+                 (let [left (:left @cst)]
+                   (cond
+                     (zero? left) :end
+                     (zero? (avail rdr)) (let [r (fill! rdr)] (if (keyword? r) r (recur max-n)))
+                     :else (let [n (min left (avail rdr) max-n)]
+                             (swap! cst update :left - n)
+                             (take! rdr n))))))]
+    (fn [max-n]
+      (let [r (step max-n)]
+        (cond
+          (= r :end)    (do (swap! state assoc :done? true) :end)
+          (keyword? r)  (do (swap! state update :failure #(or % r)) r)
+          :else         r)))))
+
+(defn- io-failure [cause]
+  (java.io.IOException. (str "request body: " (name cause))))
+
+(defn body-stream
+  "A request body read from `rdr` as the reader goes, for `framing` {:length n}
+  (n > 0) or {:chunked true}. Answers {:stream InputStream :state atom}; the
+  atom holds :done? (read through to its end), :failure (the first failed
+  read's cause: :eof :timeout :bad :too-large :trailers-too-large), :started?,
+  :closed? and :finished?. The first read of any arity runs `on-first-read`
+  once. A read hands out only buffered bytes (filling when none are), -1 at the
+  end; a failed read, and every read after one, after close or after finish!,
+  throws IOException. close never touches the socket. `max-body` caps a chunked
+  body (a Content-Length is checked by the caller)."
+  [rdr framing & {:keys [max-body on-first-read]}]
+  (let [state (atom {:done? false :failure nil :started? false :closed? false :finished? false})
+        pull  (pull-fn rdr framing max-body state)
+        read-into
+        (fn [^bytes bs off len]
+          (let [{:keys [failure closed? finished? started? done?]} @state]
+            (cond
+              failure   (throw (io-failure failure))
+              closed?   (throw (io-failure :closed))
+              finished? (throw (io-failure :finished))
+              :else
+              (do (when-not started?
+                    (swap! state assoc :started? true)
+                    (when on-first-read (on-first-read)))
+                  (cond
+                    (zero? len) 0
+                    done? -1
+                    :else
+                    (let [r (pull len)]
+                      (cond
+                        (= r :end) -1
+                        (keyword? r) (throw (io-failure r))
+                        :else (do (System/arraycopy r 0 bs off (alength ^bytes r))
+                                  (alength ^bytes r)))))))))
+        stream (proxy [java.io.InputStream] []
+                 (read
+                   ([] (let [b (byte-array 1) n (read-into b 0 1)]
+                         (if (neg? n) -1 (bit-and (aget b 0) 0xff))))
+                   ([bs] (read-into bs 0 (alength ^bytes bs)))
+                   ([bs off len] (read-into bs off len)))
+                 (close [] (swap! state assoc :closed? true)))]
+    {:stream stream :state state ::pull pull}))
+
+(defn finish!
+  "Mark a body-stream finished: the handler has returned, so every later read
+  of its stream throws."
+  [body]
+  (swap! (:state body) assoc :finished? true))
+
+(defn drain!
+  "Read and discard what's left of a body-stream, at most `limit` decoded bytes.
+  True when that reaches the body's end, false when the limit comes first or a
+  read fails (recorded as :failure). Works after finish!."
+  [{:keys [state] :as body} & {:keys [limit] :or {limit 65536}}]
+  (let [pull (::pull body)]
+    (loop [dropped 0]
+      (let [{:keys [done? failure]} @state]
+        (cond
+          done? true
+          failure false
+          (> dropped limit) false
+          ;; one byte past the limit, so a body of exactly `limit` reaches :end
+          :else (let [r (pull (- (inc limit) dropped))]
+                  (cond
+                    (= r :end) true
+                    (keyword? r) false
+                    :else (recur (+ dropped (alength ^bytes r))))))))))
