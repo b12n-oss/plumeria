@@ -137,5 +137,19 @@
   (let [r (req-from "127.0.0.1" {"x-forwarded-for" "1.2.3.4"})]
     (is (= r (proxy/forwarded-request r {:ranges nil})))))
 
+(deftest forwarded-trailing-backslash
+  ;; a backslash closing the header inside quotes is malformed, never a throw
+  (is (nil? (proxy/parse-forwarded "for=\"\\")))
+  (is (= "9.9.9.9" (:remote-addr (fwd "127.0.0.1" {"forwarded" "for=\"\\"
+                                                  "x-forwarded-for" "9.9.9.9"})))))
+
+(deftest forwarded-host-alone-gets-default-port
+  ;; a Host without a port means the scheme's default, never the backend's port
+  (let [r (fwd "127.0.0.1" {"x-forwarded-host" "example.com"})]
+    (is (= ["example.com" :http 80] [(:server-name r) (:scheme r) (:server-port r)])))
+  (is (= 8443 (:server-port (fwd "127.0.0.1" {"x-forwarded-host" "example.com"
+                                              "x-forwarded-port" "8443"}))))
+  (is (= 443 (:server-port (fwd "127.0.0.1" {"forwarded" "host=example.com;proto=https"})))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.proxy-test)]
   (when (pos? (+ fail error)) (System/exit 1)))

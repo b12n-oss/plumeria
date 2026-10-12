@@ -112,7 +112,8 @@
   next character inside one). nil for an unterminated quote."
   [s sep]
   (loop [i 0 start 0 quoted? false parts []]
-    (if (= i (count s))
+    ;; >=, not =: a backslash closing the string skips past its end
+    (if (>= i (count s))
       (when-not quoted? (conj parts (subs s start)))
       (let [c (.charAt ^String s i)]
         (cond
@@ -214,8 +215,8 @@
                     (not (or host proto)) (:server-port req)
                     host-port host-port
                     (valid-port port) (valid-port port)
-                    proto (if (= "https" proto) 443 80)
-                    :else (:server-port req))]
+                    ;; a host without a port means the scheme's default port
+                    :else (if (= "https" (or proto (name (:scheme req)))) 443 80))]
         (cond-> (assoc req
                        :remote-addr (client-addr ranges nodes peer)
                        :server-port port)
