@@ -311,7 +311,8 @@
   predicate that throws is reported as :handler-threw and answers ::threw."
   [opts req]
   (let [p (:stream-body opts)]
-    (try (if (fn? p) (boolean (p req)) (true? p))
+    ;; ifn?, not fn?: a var (#'pred) is the usual way to pass a reloadable fn
+    (try (cond (true? p) true (ifn? p) (boolean (p req)) :else false)
          (catch Exception e
            (report! opts {:type :handler-threw :throwable e :request req})
            ::threw))))
@@ -344,7 +345,9 @@
     (if (and clen (> clen (:max-stream-body opts)))
       (do (write-resp! send! (:too-large failure-responses) "close" head?) false)
       (let [continue? (parse/expects-continue? parsed)
-            _         (reset! window {:read-ms (:body-read-ms opts)})
+            ;; :started-at marks the request as in flight, so the stop fn's
+            ;; drain doesn't take it for an idle connection
+            _         (reset! window {:read-ms (:body-read-ms opts) :started-at (conn/now-ms)})
             body      (conn/body-stream rdr framing
                                         {:max-body (:max-stream-body opts),
                                          :on-first-read #(when continue? (send! continue-bytes))})

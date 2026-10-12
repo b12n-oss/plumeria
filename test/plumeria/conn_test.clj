@@ -315,5 +315,14 @@
     (conn/finish! body)
     (is (true? (conn/drain! body {:limit 65536})))))
 
+(deftest body-stream-bounds-checked-before-reading
+  ;; an off/len past the array throws before any body byte is consumed
+  (let [[_ body] (stream-of (fake (b "abcdefgh")) {:length 8})
+        in (:stream body)]
+    (is (try (.read in (byte-array 4) 0 8) false
+             (catch IndexOutOfBoundsException _ true)))
+    (is (not (:done? @(:state body))))
+    (is (= "abcdefgh" (s (drain-stream in))) "nothing was lost")))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.conn-test)]
   (System/exit (if (pos? (+ fail error)) 1 0)))

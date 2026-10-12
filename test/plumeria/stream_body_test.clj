@@ -11,6 +11,8 @@
 
 (def ^:const PORT 18210)
 (def ^:const STALL-PORT 18211)
+(def ^:const STOP-PORT 18212)
+(def ^:const VAR-PORT 18213)
 (def ^:const CONTINUE "HTTP/1.1 100 Continue\r\n\r\n")
 
 (def ^:private events (atom []))
@@ -39,6 +41,8 @@
       "/s/catch"  (try (.readAllBytes in) {:status 200 :body "read"}
                        (catch java.io.IOException _ {:status 200 :body "caught"}))
       "/s/keep"   (do (reset! kept in) {:status 200 :body "kept"})
+      "/s/slow"   (do (Thread/sleep 600)
+                      {:status 200 :body (str "read " (alength ^bytes (.readAllBytes in)))})
       "/b/echo"   {:status 200 :body (.readAllBytes in)}
       {:status 200 :body "ok"})))
 
@@ -53,6 +57,8 @@
 (defonce ^:private servers
   (do (future (http/http-listen PORT handler base-opts))
       (future (http/http-listen STALL-PORT handler (assoc base-opts :body-read-ms 600)))
+      ;; a var predicate, the usual way to pass a reloadable fn
+      (future (http/http-listen VAR-PORT handler (assoc base-opts :stream-body #'stream?)))
       (Thread/sleep 400)
       :started))
 
@@ -214,5 +220,26 @@
         "a read after the handler returned throws")))
 
 ;; ALWAYS exit (the server futures never return): 0 on success, 1 on failure.
+;; the stop fn's drain lets an in-flight streamed request finish, even when its
+;; body arrived with the head and the handler hasn't read yet
+(deftest stop-lets-streamed-request-finish
+  (let [stop (http/http-listen STOP-PORT handler (assoc base-opts :stream-body true))
+        _    (Thread/sleep 200)
+        c    (client/connect "127.0.0.1" STOP-PORT)]
+    (client/set-recv-timeout! c 3000)
+    (client/send! c "POST /s/slow HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello")
+    (Thread/sleep 150)
+    (let [drained (future (stop 3000))
+          resp    (client/recv-all c)]
+      (client/close c)
+      (is (str/starts-with? resp "HTTP/1.1 200") resp)
+      (is (str/ends-with? resp "read 5") resp)
+      (is (true? @drained)))))
+
+(deftest var-predicate-streams
+  (let [resp (exchange VAR-PORT (str "POST /s/echo HTTP/1.1\r\nContent-Length: 2000\r\n"
+                                     "Connection: close\r\n\r\n" (apply str (repeat 2000 "v"))))]
+    (is (= "HTTP/1.1 200" (status-of resp)) resp)))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.stream-body-test)]
   (System/exit (if (pos? (+ fail error)) 1 0)))

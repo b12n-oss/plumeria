@@ -396,6 +396,11 @@
         (fn [^bytes bs off len]
           (let [{:keys [failure closed? finished? started? done?]} @state]
             (cond
+              ;; checked before any I/O, as InputStream does, so a bad call
+              ;; never consumes body bytes it can't hand back
+              (or (neg? off) (neg? len) (> len (- (alength bs) off)))
+              (throw (IndexOutOfBoundsException.
+                      (str "off " off ", len " len ", array " (alength bs))))
               failure   (throw (io-failure failure))
               closed?   (throw (io-failure :closed))
               finished? (throw (io-failure :finished))
