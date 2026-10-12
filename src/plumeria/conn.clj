@@ -389,7 +389,7 @@
   end; a failed read, and every read after one, after close or after finish!,
   throws IOException. close never touches the socket. `max-body` caps a chunked
   body (a Content-Length is checked by the caller)."
-  [rdr framing & {:keys [max-body on-first-read]}]
+  [rdr framing {:keys [max-body on-first-read]}]
   (let [state (atom {:done? false :failure nil :started? false :closed? false :finished? false})
         pull  (pull-fn rdr framing max-body state)
         read-into
@@ -432,7 +432,7 @@
   "Read and discard what's left of a body-stream, at most `limit` decoded bytes.
   True when that reaches the body's end, false when the limit comes first or a
   read fails (recorded as :failure). Works after finish!."
-  [{:keys [state] :as body} & {:keys [limit] :or {limit 65536}}]
+  [{:keys [state] :as body} {:keys [limit] :or {limit 65536}}]
   (let [pull (::pull body)]
     (loop [dropped 0]
       (let [{:keys [done? failure]} @state]

@@ -304,16 +304,16 @@
 
 (deftest body-stream-drain
   (let [[r body] (stream-of (fake (b (str (apply str (repeat 100 "x")) "NEXT"))) {:length 100})]
-    (is (true? (conn/drain! body :limit 65536)))
+    (is (true? (conn/drain! body {:limit 65536})))
     (is (:done? @(:state body)))
     (is (= "NEXT" (s (conn/read-body! r 4 1024)))))
   (let [[_ body] (stream-of (fake (byte-array 100000)) {:length 100000})]
-    (is (false? (conn/drain! body :limit 65536))))
+    (is (false? (conn/drain! body {:limit 65536}))))
   (let [[_ body] (stream-of (fake (byte-array 65536)) {:length 65536})]
-    (is (true? (conn/drain! body :limit 65536)) "exactly the limit is drained"))
+    (is (true? (conn/drain! body {:limit 65536})) "exactly the limit is drained"))
   (let [[_ body] (stream-of (fake (b "abcde")) {:length 5})]
     (conn/finish! body)
-    (is (true? (conn/drain! body :limit 65536)))))
+    (is (true? (conn/drain! body {:limit 65536})))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.conn-test)]
   (System/exit (if (pos? (+ fail error)) 1 0)))
