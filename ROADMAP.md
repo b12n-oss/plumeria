@@ -18,7 +18,7 @@ failure hook). Details are in each entry below.
 1. Small and urgent: `H.15` (done), `F.9` (done), `F.10` (done),
    `F.11` proxy headers, `P.1` a benchmark.
 2. What other servers ship and plumeria doesn't: `F.12` streamed request bodies
-   (`F.1` chunked ones are done), `F.6` WebSocket, `F.13` a Ring adapter entry point
+   (done), `F.6` WebSocket, `F.13` a Ring adapter entry point
    with async handlers, `F.14` gzip, `F.15` static files with caching and
    ranges, `F.16` cookies, `F.17` multipart.
 3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS,
@@ -202,8 +202,8 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   Content-Length, on HTTP/1.0, or with `chunked` missing or repeated is `400`;
   another coding before `chunked` is `501`. A chunked request with
   `Expect: 100-continue` gets the `100`. Header values are now trimmed of SP/HTAB
-  only, so `chunked<VT>` no longer frames as chunked. The body is still read
-  whole before the handler runs; streaming it is `F.12`.
+  only, so `chunked<VT>` no longer frames as chunked. The body is read whole
+  before the handler runs unless `:stream-body` picks the request (`F.12`).
 - [x] **`F.2` · Streaming responses** — (done 2026-07-30 — HTTP/1.1 chunked
   transfer-encoding on the response side. A handler returns
   `{:status 200 :stream (fn [write!] ...)}` instead of `:body`;
@@ -317,10 +317,17 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
 - [ ] **`F.11` · Proxy headers.** Opt-in: read `Forwarded`, or
   `X-Forwarded-For`/`-Proto`/`-Host`, into `:remote-addr`, `:scheme` and
   `:server-name`, trusting them only from configured proxy addresses.
-- [ ] **`F.12` · Stream request bodies.** The body is read whole before the
-  handler runs, so an upload is capped by `:max-body` and held in memory.
-  Give the handler an `InputStream` that reads from the socket as it goes,
-  keeping the request deadline and the `413` cap. Pairs with `F.1`.
+- [x] **`F.12` · Stream request bodies.** (done 2026-10-12) `:stream-body`
+  (`true`, or a predicate on the request without `:body`) picks requests whose
+  `:body` is an `InputStream` reading from the socket as the handler goes, for
+  Content-Length and chunked bodies (one step-wise decoder serves both the
+  buffered and the streamed chunked path). Its own limits: `:max-stream-body`
+  (default 1 GiB, `413`) and `:body-read-ms` (default 30 s per read, `408`);
+  no total deadline. The `100 Continue` goes out on the handler's first read. A
+  failed read throws `IOException`, and an escaping one answers the buffered
+  path's status and closes. An unread leftover is drained up to 64 KB before
+  the response, else the connection closes. `bb smoke` streams 200 MB both ways
+  (about 5.6 s each, RSS +11 MB, measured 2026-10-12).
 - [ ] **`F.13` · Ring adapter entry point and async handlers.** A
   `run-server handler opts` in the shape Ring adapters use, and Ring's
   three-argument `(handler req respond raise)` form, which Jetty and http-kit
@@ -335,7 +342,8 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   Jolt fixes it for every Ring library; try that upstream before writing a
   plumeria cookie parser.
 - [ ] **`F.17` · Multipart form uploads.** Ring's multipart middleware needs a
-  library that doesn't run on Jolt. Write a parser over `F.12`'s streamed body;
+  library that doesn't run on Jolt. Write a parser over `F.12`'s streamed body
+  (`:stream-body`, done);
   ring-chez-adapter's `multipart/` is the reference.
 - [ ] **`F.18` · Request logging and metrics.** Open connections, request
   counts and latencies, built on `F.10`'s hook.

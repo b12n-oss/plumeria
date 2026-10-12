@@ -11,7 +11,7 @@ when the socket is ready.
 ```mermaid
 flowchart TD
     socket["plumeria.socket<br/>listen! / accept! / read! / write! / close!<br/>over jolt.socket (java.net.Socket / ServerSocket)"]
-    conn["plumeria.conn<br/>buffered reader: read-head! / read-body!<br/>(complete-request framing, leftover bytes kept)"]
+    conn["plumeria.conn<br/>buffered reader: read-head! / read-body! / read-chunked!<br/>body-stream (a streamed body)<br/>(complete-request framing, leftover bytes kept)"]
     parse["plumeria.parse<br/>parse-head (request line + headers) + request (+ body)"]
     json["plumeria.json<br/>minimal JSON encode/decode"]
     response["plumeria.response<br/>HTTP/1.1 response renderer (+ json helper)"]
@@ -98,6 +98,30 @@ with `Expect: 100-continue` gets an interim `100 Continue` just before its body
 is read (a chunked body always gets it, since its size isn't known up front), so the client sends it at once instead of waiting (curl waits 1 s);
 a body past `:max-body` gets its `413` with no `100` first.
 
+### Streamed request bodies
+
+A request with a body that the `:stream-body` option picks (`true`, or a
+predicate on the request map without `:body`) skips the whole-body read. Its
+Content-Length is checked against `:max-stream-body` (over it is `413`, no
+`100`), the window switches to per-read mode (below), and the handler gets as
+`:body` the `InputStream` from `conn/body-stream`, which pulls decoded bytes
+from the reader as the handler reads. A chunked body goes through the same
+step-wise decoder as `read-chunked!`, so the F.1 limits apply with
+`:max-stream-body` in place of `:max-body`. The `100 Continue` is sent on the
+handler's first read rather than before the handler runs.
+
+The stream's state atom records whether the body was read to its end and the
+first failed read's cause. A failed read throws `IOException`; when the handler
+lets it escape, `core` answers the cause's status (`408`, `400`, `413`, `431`;
+a closed peer just closes) and closes the connection. A predicate that throws
+answers `500`. When the handler returns, the stream is finished, so a stored
+stream can never read the next request's bytes. Before the response is
+written, the connection's fate is settled: a body read to its end keeps the
+normal keep-alive rules; a failed read, or a `100` the client is still waiting
+for, closes; otherwise `conn/drain!` discards up to 64 KB of what's left and
+the connection is kept only if that reaches the end. The drain runs before the
+response because it decides the `Connection` header.
+
 ### Two clocks: an idle window and a request deadline
 
 Each connection holds a small **window**, and every read honours it.
@@ -112,6 +136,11 @@ Bytes of a pipelined next request already in the buffer start that clock at
 once. `conn/from-client` turns the time left into each read's socket timeout,
 and answers `:timeout` (rather than `:eof`, which means the peer closed) when a
 window runs out.
+
+A streamed body (above) uses a third mode instead: the window holds
+`{:read-ms (:body-read-ms opts)}`, and each read may wait `:body-read-ms` from
+its own start. There is no total deadline for such a body, and the handler's
+own work between reads isn't counted.
 
 These are deadlines rather than per-read timeouts on purpose. With a plain
 `setSoTimeout` on every read, a client sending one byte every few seconds would

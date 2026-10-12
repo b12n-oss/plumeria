@@ -81,7 +81,7 @@ The request map has these keys:
 | `:scheme` | `:http` |
 | `:headers` | `{lower-cased-name value}`; repeated header lines are joined with `","` (Cookie included, as ring-jetty does) |
 | `:server-port`, `:server-name`, `:remote-addr` | from the accepted socket and the `Host` header (`"localhost"` without one) |
-| `:body` | always a `java.io.ByteArrayInputStream` over the raw bytes, empty when there is no body |
+| `:body` | a `java.io.ByteArrayInputStream` over the raw bytes, empty when there is no body; for a request `:stream-body` picks, an `InputStream` that reads from the socket (below) |
 
 So a handler reads a JSON body with `(json/decode (slurp (:body req)))`.
 `plumeria.router` adds `:path-params`, percent-decoded as UTF-8 (a bad escape
@@ -151,7 +151,7 @@ jolt -m routed-server      # routing + JSON demo; curl http://127.0.0.1:18090/js
 # test suite (absolute paths + JOLT_PWD, so a source-mode bin/jolt, which
 # cd's into its checkout, still finds this project; `bb test` does all of
 # this, including the -A:test flag ring_compat needs)
-for t in socket parse request response conn json router keepalive framing stream body sse lifecycle error; do
+for t in socket parse request response conn json router keepalive framing chunked stream-body stream body sse lifecycle error; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
 # ring_compat pulls ring-core, a test-only git dep, so it runs with -A:test
@@ -161,9 +161,7 @@ JOLT_PWD="$PWD" JOLT_QUIET=1 jolt -A:test run "$PWD/test/plumeria/ring_compat_te
 
 ## Not yet (deferred to follow-on work)
 
-Streaming *request bodies* (a body, chunked or not, is read whole up to
-`:max-body` before the handler runs), WebSocket upgrade, a supervised worker
-pool, and TLS (`https://`).
+WebSocket upgrade, a supervised worker pool, and TLS (`https://`).
 
 Chunked request bodies are supported. A `Transfer-Encoding: chunked` body is
 decoded whole into `:body`, and its trailers are checked and dropped. A
@@ -173,6 +171,22 @@ gets `501`. The decoder caps a chunk-size line at 4096 bytes, the chunk count at
 `(max 16384 (quot max-body 64))`, the wire bytes at `max-body + 65536` and the
 trailers at 8192 bytes (`431`). An `Expect: 100-continue` on a chunked request
 gets its `100 Continue` before the body is read.
+
+Request bodies can also be streamed. By default a body is read whole, up to
+`:max-body`, before the handler runs. Set `:stream-body` to `true`, or to a
+predicate on the request map without `:body` such as
+`(fn [req] (= "/upload" (:uri req)))`, and a request it picks gets a `:body`
+`InputStream` that reads from the socket as the handler consumes it, for
+Content-Length and chunked bodies alike, so an upload is never held in memory.
+Such a body has its own limits: `:max-stream-body` (default 1 GiB; a larger
+`Content-Length` gets `413` before the handler runs) and `:body-read-ms`
+(default 30 s), how long one read may wait for bytes. The `100 Continue` goes
+out on the handler's first read, so a handler that answers without reading
+never invites the upload. A read that fails throws `IOException`; if the
+handler lets it escape, the server answers `408`, `400`, `413` or `431` as for
+a buffered body and closes the connection. When the handler leaves part of the
+body unread, the server drains up to 64 KB of it before responding and keeps
+the connection only if that reaches the end.
 
 Request framing is hardened against smuggling (RFC-7230 §3.3.3: `Transfer-Encoding`
 other than a lone `chunked` → `400` or `501` as above, invalid/duplicate `Content-Length` → `400`; a non-`tchar` header
