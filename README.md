@@ -80,13 +80,36 @@ The request map has these keys:
 | `:protocol` | `"HTTP/1.1"` or `"HTTP/1.0"` |
 | `:scheme` | `:http` |
 | `:headers` | `{lower-cased-name value}`; repeated header lines are joined with `","` (Cookie included, as ring-jetty does) |
-| `:server-port`, `:server-name`, `:remote-addr` | from the accepted socket and the `Host` header (`"localhost"` without one) |
+| `:server-port`, `:server-name`, `:remote-addr` | from the accepted socket and the `Host` header (`"localhost"` without one); from proxy headers when the peer is in `:trusted-proxies` (below) |
 | `:body` | a `java.io.ByteArrayInputStream` over the raw bytes, empty when there is no body; for a request `:stream-body` picks, an `InputStream` that reads from the socket (below) |
 
 So a handler reads a JSON body with `(json/decode (slurp (:body req)))`.
 `plumeria.router` adds `:path-params`, percent-decoded as UTF-8 (a bad escape
 answers `400`). Plumeria doesn't parse query strings or forms; ring-core's
 middleware does (below).
+
+**Behind a proxy.** A reverse proxy that terminates TLS makes every request look
+like it came from the proxy over plain HTTP. Name the proxy's addresses and the
+server reads what it says about the client:
+
+```clojure
+(http/http-listen 8080 handler {:trusted-proxies ["127.0.0.1" "10.0.0.0/8"]})
+```
+
+`:trusted-proxies` takes IPv4 and IPv6 addresses and CIDR ranges; a bad entry
+throws before the server binds. For a request whose peer is one of them,
+`:remote-addr`, `:scheme`, `:server-name` and `:server-port` come from its
+`Forwarded` header (RFC 7239) when it has one, else from `X-Forwarded-For`,
+`-Proto`, `-Host` and `-Port`. The client address is the rightmost entry in the
+chain that isn't a trusted proxy, so a client can't pose as another address by
+starting the chain itself. The scheme, host and port come from the value the
+nearest proxy wrote, and the port falls back to 443 or 80 by the forwarded
+scheme. A request from any other peer is left alone whatever headers it sends,
+and the headers stay in `:headers` either way.
+
+Because `Forwarded` wins when present, every trusted proxy must set or strip
+it. A proxy that only appends `X-Forwarded-For` and passes a client's own
+`Forwarded` header through lets that client choose its address.
 
 A response is `{:status :headers :body}`. A header value may be a collection,
 which goes out as one line per element (`"Set-Cookie" ["a=1" "b=2"]`). The
