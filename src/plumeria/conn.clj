@@ -236,23 +236,6 @@
 
 (defn- skip! [rdr n] (advance! rdr n))
 
-(defn- read-data!
-  "Append the next `size` bytes to `pieces` as they arrive, then consume the
-  CRLF that must follow. Answers the pieces, :bad, or the fill's keyword."
-  [rdr pieces size]
-  (loop [pieces pieces remaining size]
-    (if (pos? remaining)
-      (if (zero? (avail rdr))
-        (let [r (fill! rdr)] (if (keyword? r) r (recur pieces remaining)))
-        (let [n (min remaining (avail rdr))]
-          (recur (conj pieces (take! rdr n)) (- remaining n))))
-      (if (< (avail rdr) 2)
-        (let [r (fill! rdr)] (if (keyword? r) r (recur pieces 0)))
-        (let [ba @(:buf rdr) p @(:pos rdr)]
-          (if (and (= CR (aget ba p)) (= LF (aget ba (inc p))))
-            (do (skip! rdr 2) pieces)
-            :bad))))))
-
 (defn- valid-trailer? [{:keys [buf pos]} len]
   (let [line (String. ^bytes @buf (int @pos) (int len) "UTF-8")
         i    (str/index-of line ":")]
@@ -283,6 +266,62 @@
             0 pieces)
     out))
 
+(defn- chunked-init
+  "The decoder's state before a chunked body's first size line."
+  []
+  {:phase :size :left 0 :decoded 0 :chunks 0 :wire 0})
+
+(defn- chunked-next!
+  "One step of decoding a chunked body. Answers [st' data], where data is up to
+  `max-n` bytes of the current chunk (only what's buffered, filling when nothing
+  is), or nil once st' is :done (the last chunk, its trailers and their empty
+  line consumed). The CRLF after a chunk's data is consumed on the call after
+  the data runs out. A failure answers :eof, :timeout, :bad, :too-large or
+  :trailers-too-large. The limits are read-chunked!'s."
+  [rdr st max-body max-n]
+  (let [count-limit (chunk-count-limit max-body)
+        wire-limit  (+ max-body chunk-overhead-limit)]
+    (loop [{:keys [phase left decoded chunks wire] :as st} st]
+      (case phase
+        :done [st nil]
+        :data
+        (if (zero? (avail rdr))
+          (let [r (fill! rdr)] (if (keyword? r) r (recur st)))
+          (let [n (min left (avail rdr) max-n)
+                left' (- left n)]
+            [(assoc st :left left' :phase (if (zero? left') :crlf :data)) (take! rdr n)]))
+        :crlf
+        (if (< (avail rdr) 2)
+          (let [r (fill! rdr)] (if (keyword? r) r (recur st)))
+          (let [ba @(:buf rdr) p @(:pos rdr)]
+            (if (and (= CR (aget ba p)) (= LF (aget ba (inc p))))
+              (do (skip! rdr 2) (recur (assoc st :phase :size)))
+              :bad)))
+        :size
+        (if (> wire wire-limit)
+          :too-large
+          (let [len (next-line! rdr chunk-line-limit)]
+            (cond
+              (= len :over) :bad
+              (keyword? len) len
+              :else
+              (let [size (chunk-size rdr len (- max-body decoded))]
+                (cond
+                  (keyword? size) size
+                  (zero? size)
+                  (do (skip! rdr (+ len 2))
+                      (let [t (read-trailers! rdr)]
+                        (cond
+                          (keyword? t) t
+                          (> (+ wire len 2 t) wire-limit) :too-large
+                          :else [(assoc st :phase :done :wire (+ wire len 2 t)) nil])))
+                  (>= chunks count-limit) :too-large
+                  :else
+                  (do (skip! rdr (+ len 2))
+                      (recur (assoc st :phase :data :left size
+                                    :decoded (+ decoded size) :chunks (inc chunks)
+                                    :wire (+ wire len 2 size 2)))))))))))))
+
 (defn read-chunked!
   "Decode a chunked request body (RFC 9112 §7.1), leaving any bytes after it
   buffered. Answers the decoded byte-array, or :eof (peer closed), :timeout
@@ -291,31 +330,11 @@
   past `max-body`, more than (max 16384 (quot max-body 64)) chunks, or more than
   max-body + 65536 wire bytes) or :trailers-too-large (over 8192 bytes)."
   [rdr max-body]
-  (let [count-limit (chunk-count-limit max-body)
-        wire-limit  (+ max-body chunk-overhead-limit)]
-    (loop [pieces [] decoded 0 chunks 0 wire 0]
-      (if (> wire wire-limit)
-        :too-large
-        (let [len (next-line! rdr chunk-line-limit)]
-          (cond
-            (= len :over) :bad
-            (keyword? len) len
-            :else
-            (let [size (chunk-size rdr len (- max-body decoded))]
-              (cond
-                (keyword? size) size
-                (zero? size)
-                (do (skip! rdr (+ len 2))
-                    (let [t (read-trailers! rdr)]
-                      (cond
-                        (keyword? t) t
-                        (> (+ wire len 2 t) wire-limit) :too-large
-                        :else (join-pieces pieces decoded))))
-                (>= chunks count-limit) :too-large
-                :else
-                (do (skip! rdr (+ len 2))
-                    (let [ps (read-data! rdr pieces size)]
-                      (if (keyword? ps)
-                        ps
-                        (recur ps (+ decoded size) (inc chunks)
-                               (+ wire len 2 size 2)))))))))))))
+  (loop [pieces [] st (chunked-init)]
+    (let [r (chunked-next! rdr st max-body Integer/MAX_VALUE)]
+      (if (keyword? r)
+        r
+        (let [[st' data] r]
+          (if data
+            (recur (conj pieces data) st')
+            (join-pieces pieces (:decoded st'))))))))
