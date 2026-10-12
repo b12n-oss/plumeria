@@ -1,10 +1,13 @@
 (ns plumeria.conn
   "Per-connection buffered reader over a fill fn (socket/read! in production). Turns
   the stream of read chunks into 'read one complete request, keep the rest':
-  read-head! (until CRLFCRLF) and read-body! (N bytes) each leave leftover bytes
-  buffered for the next keep-alive request. Byte-exact; the head is decoded to a
-  string by the caller, the body may be binary."
-  (:require [plumeria.socket :as socket]))
+  read-head! (until CRLFCRLF), read-body! (N bytes) and read-chunked! (a chunked
+  body, decoded) each leave leftover bytes buffered for the next keep-alive
+  request. Byte-exact; the head is decoded to a string by the caller, the body
+  may be binary."
+  (:require [clojure.string :as str]
+            [plumeria.parse :as parse]
+            [plumeria.socket :as socket]))
 
 (defn now-ms
   "Milliseconds on the monotonic clock (System/nanoTime), for every deadline the
@@ -16,21 +19,15 @@
 (def ^:const CR 13)
 (def ^:const LF 10)
 
-(defn- concat-bytes [a b]
-  (let [na (alength a) nb (alength b) out (byte-array (+ na nb))]
-    (System/arraycopy a 0 out 0 na)
-    (System/arraycopy b 0 out na nb)
-    out))
-
 (defn- head-terminator
   "Index/length/cleanliness of the FIRST blank-line terminator in `ba`, or nil if
-  none is present yet. Recognizes CRLFCRLF (clean) and the bare-LF forms CRLF·LF,
+  none is present yet, scanning from index `start`. Recognizes CRLFCRLF (clean) and the bare-LF forms CRLF·LF,
   LF·CRLF, LFLF (dirty). Returns [idx term-len clean?]. Stopping at the FIRST blank
   line (not the first CRLFCRLF) prevents a bare-LF blank line from smuggling a
   request hidden after it before a later CRLFCRLF."
-  [ba]
+  [ba start]
   (let [n (alength ba)]
-    (loop [i 0]
+    (loop [i start]
       (if (> i (- n 2))
         nil
         (let [b (aget ba i)]
@@ -54,9 +51,51 @@
     out))
 
 (defn reader
-  "A reader over `fill` (0-arg fn -> more bytes | :eof), with an accumulating buffer."
+  "A reader over `fill` (0-arg fn -> more bytes | :eof), with an accumulating
+  buffer and a read offset into it. Reads advance :pos; only a fill copies, when
+  it moves the unread bytes to the front of a new buffer with the new chunk, so
+  many small reads inside one fill cost each byte one copy."
   [fill]
-  {:fill fill :buf (atom (byte-array 0))})
+  {:fill fill :buf (atom (byte-array 0)) :pos (atom 0)})
+
+(defn- avail
+  "How many buffered bytes are not yet read."
+  [rdr]
+  (- (alength @(:buf rdr)) @(:pos rdr)))
+
+(defn- fill!
+  "Read one more chunk into the buffer, keeping only the unread bytes. Answers
+  true, or the fill's keyword (:eof or :timeout)."
+  [{:keys [fill buf pos]}]
+  (let [chunk (fill)]
+    (if (keyword? chunk)
+      chunk
+      (let [cur @buf p @pos n (- (alength cur) p) nb (alength chunk)
+            out (byte-array (+ n nb))]
+        (System/arraycopy cur p out 0 n)
+        (System/arraycopy chunk 0 out n nb)
+        (reset! buf out)
+        (reset! pos 0)
+        true))))
+
+(defn- advance!
+  "Move the read offset `n` bytes on. A fully read buffer is dropped, and a read
+  prefix over 64 KB is cut off, so a connection doesn't hold a copy of the body
+  it just read until its next fill."
+  [{:keys [buf pos]} n]
+  (let [cur @buf p (+ @pos n) len (alength cur)]
+    (cond
+      (= p len)    (do (reset! buf (byte-array 0)) (reset! pos 0))
+      (> p 65536)  (do (reset! buf (slice cur p len)) (reset! pos 0))
+      :else        (reset! pos p))))
+
+(defn- take!
+  "The next `n` unread bytes as a fresh array; the caller has checked
+  (<= n (avail rdr))."
+  [{:keys [buf pos] :as rdr} n]
+  (let [p @pos out (slice @buf p (+ p n))]
+    (advance! rdr n)
+    out))
 
 (defn- window-deadline
   "The epoch-ms deadline a window map sets, or nil for none: the request
@@ -95,7 +134,7 @@
 (defn buffered?
   "True when bytes of a next request are already buffered (pipelined)."
   [rdr]
-  (pos? (alength @(:buf rdr))))
+  (pos? (avail rdr)))
 
 (defn read-head!
   "Head bytes up to (excl) the first blank-line terminator, remainder left
@@ -105,21 +144,19 @@
   terminator) / :timeout (the fill's deadline passed first) / :too-large (buffer
   exceeded max-head first)."
   [rdr max-head]
-  (let [{:keys [fill buf]} rdr]
+  (let [{:keys [buf pos]} rdr]
     (loop []
-      (let [cur @buf t (head-terminator cur)]
+      (let [cur @buf p @pos t (head-terminator cur p)]
         (cond
           (and t (nth t 2))
-          (let [idx (nth t 0) len (nth t 1) head (slice cur 0 idx)]
-            (reset! buf (slice cur (+ idx len) (alength cur)))
+          (let [idx (nth t 0) head (slice cur p idx)]
+            (advance! rdr (+ (- idx p) (nth t 1)))      ; the head and its terminator
             head)
           t :bad-terminator
-          (> (alength cur) max-head) :too-large
+          (> (avail rdr) max-head) :too-large
           :else
-          (let [chunk (fill)]
-            (if (keyword? chunk)                  ; :eof or :timeout
-              chunk
-              (do (reset! buf (concat-bytes cur chunk)) (recur)))))))))
+          (let [r (fill! rdr)]
+            (if (keyword? r) r (recur))))))))           ; :eof or :timeout
 
 (defn read-body!
   "Next `n` body bytes, remainder left buffered. Returns the body byte-array, or
@@ -128,14 +165,157 @@
   [rdr n max-body]
   (if (> n max-body)
     :too-large
-    (let [{:keys [fill buf]} rdr]
-      (loop []
-        (let [cur @buf]
-          (if (>= (alength cur) n)
-            (let [body (slice cur 0 n)]
-              (reset! buf (slice cur n (alength cur)))
-              body)
-            (let [chunk (fill)]
-              (if (keyword? chunk)                ; :eof or :timeout
-                chunk
-                (do (reset! buf (concat-bytes cur chunk)) (recur))))))))))
+    (loop []
+      (if (>= (avail rdr) n)
+        (take! rdr n)
+        (let [r (fill! rdr)]
+          (if (keyword? r) r (recur)))))))            ; :eof or :timeout
+
+;; ---- chunked request bodies (F.1) -----------------------------------------
+;; The limits ring-chez-adapter uses. A body may spend more wire bytes on
+;; framing than on payload only up to a point, and the chunk count is capped so
+;; one body can't cost an unbounded number of allocations.
+(def ^:private chunk-line-limit 4096)
+(def ^:private chunk-overhead-limit 65536)
+(def ^:private trailer-limit 8192)
+
+(defn- chunk-count-limit [max-body] (max 16384 (quot max-body 64)))
+
+;; A trailer arrives after framing and routing were decided, so it may not carry
+;; a field that would have changed them.
+(def ^:private forbidden-trailer-fields
+  #{"transfer-encoding" "content-length" "host" "connection" "trailer" "upgrade"
+    "expect"})
+
+(defn- line-end
+  "Length of the unread line before its CRLF, nil when no CRLF is buffered yet,
+  or :bad for a bare CR or LF on the way."
+  [{:keys [buf pos]}]
+  (let [ba @buf p @pos n (alength ba)]
+    (loop [i p]
+      (if (>= i n)
+        nil
+        (let [c (aget ba i)]
+          (cond
+            (= c LF) :bad
+            (= c CR) (cond (>= (inc i) n) nil
+                           (= LF (aget ba (inc i))) (- i p)
+                           :else :bad)
+            :else (recur (inc i))))))))
+
+(defn- next-line!
+  "Buffer the next CRLF-terminated line and answer its length (CRLF excluded),
+  leaving it unread. Answers :over once the line is longer than `limit`, :bad
+  for a bare CR or LF, or the fill's :eof/:timeout."
+  [rdr limit]
+  (loop []
+    (let [le (line-end rdr)]
+      (cond
+        (= le :bad) :bad
+        le (if (> le limit) :over le)
+        (> (avail rdr) (inc limit)) :over            ; can't end within limit
+        :else (let [r (fill! rdr)] (if (keyword? r) r (recur)))))))
+
+(defn- chunk-size
+  "The hex size on the `len`-byte line at the read offset, stopping at a ';'
+  (extensions are not checked). :bad without a digit or on any other byte,
+  :too-large as soon as the size passes `room`, so it never overflows."
+  [{:keys [buf pos]} len room]
+  (let [ba @buf p @pos end (+ p len)]
+    (loop [i p v 0 any? false]
+      (if (or (= i end) (= 59 (aget ba i)))         ; ';'
+        (if any? v :bad)
+        (let [c (aget ba i)
+              d (cond (<= 48 c 57) (- c 48)
+                      (<= 97 c 102) (- c 87)
+                      (<= 65 c 70) (- c 55))]
+          (cond
+            (nil? d) :bad
+            (> (+ (* v 16) d) room) :too-large
+            :else (recur (inc i) (+ (* v 16) d) true)))))))
+
+(defn- skip! [rdr n] (advance! rdr n))
+
+(defn- read-data!
+  "Append the next `size` bytes to `pieces` as they arrive, then consume the
+  CRLF that must follow. Answers the pieces, :bad, or the fill's keyword."
+  [rdr pieces size]
+  (loop [pieces pieces remaining size]
+    (if (pos? remaining)
+      (if (zero? (avail rdr))
+        (let [r (fill! rdr)] (if (keyword? r) r (recur pieces remaining)))
+        (let [n (min remaining (avail rdr))]
+          (recur (conj pieces (take! rdr n)) (- remaining n))))
+      (if (< (avail rdr) 2)
+        (let [r (fill! rdr)] (if (keyword? r) r (recur pieces 0)))
+        (let [ba @(:buf rdr) p @(:pos rdr)]
+          (if (and (= CR (aget ba p)) (= LF (aget ba (inc p))))
+            (do (skip! rdr 2) pieces)
+            :bad))))))
+
+(defn- valid-trailer? [{:keys [buf pos]} len]
+  (let [line (String. ^bytes @buf (int @pos) (int len) "UTF-8")
+        i    (str/index-of line ":")]
+    (boolean
+     (and i (pos? i)
+          (every? parse/tchar? (subs line 0 i))
+          (not (forbidden-trailer-fields (str/lower-case (subs line 0 i))))))))
+
+(defn- read-trailers!
+  "Consume the trailer section after the last chunk, through its empty line.
+  Answers the wire bytes it used, :bad, :trailers-too-large, or the fill's
+  keyword. Valid trailers are dropped."
+  [rdr]
+  (loop [used 0]
+    (let [len (next-line! rdr (- trailer-limit used 2))]
+      (cond
+        (= len :over) :trailers-too-large
+        (keyword? len) len
+        (zero? len) (do (skip! rdr 2) (+ used 2))
+        (valid-trailer? rdr len) (do (skip! rdr (+ len 2)) (recur (+ used len 2)))
+        :else :bad))))
+
+(defn- join-pieces [pieces total]
+  (let [out (byte-array total)]
+    (reduce (fn [off ^bytes piece]
+              (System/arraycopy piece 0 out off (alength piece))
+              (+ off (alength piece)))
+            0 pieces)
+    out))
+
+(defn read-chunked!
+  "Decode a chunked request body (RFC 9112 §7.1), leaving any bytes after it
+  buffered. Answers the decoded byte-array, or :eof (peer closed), :timeout
+  (the fill's deadline passed), :bad (malformed framing, a bare CR or LF, a size
+  line over 4096 bytes, a forbidden or malformed trailer), :too-large (decoded
+  past `max-body`, more than (max 16384 (quot max-body 64)) chunks, or more than
+  max-body + 65536 wire bytes) or :trailers-too-large (over 8192 bytes)."
+  [rdr max-body]
+  (let [count-limit (chunk-count-limit max-body)
+        wire-limit  (+ max-body chunk-overhead-limit)]
+    (loop [pieces [] decoded 0 chunks 0 wire 0]
+      (if (> wire wire-limit)
+        :too-large
+        (let [len (next-line! rdr chunk-line-limit)]
+          (cond
+            (= len :over) :bad
+            (keyword? len) len
+            :else
+            (let [size (chunk-size rdr len (- max-body decoded))]
+              (cond
+                (keyword? size) size
+                (zero? size)
+                (do (skip! rdr (+ len 2))
+                    (let [t (read-trailers! rdr)]
+                      (cond
+                        (keyword? t) t
+                        (> (+ wire len 2 t) wire-limit) :too-large
+                        :else (join-pieces pieces decoded))))
+                (>= chunks count-limit) :too-large
+                :else
+                (do (skip! rdr (+ len 2))
+                    (let [ps (read-data! rdr pieces size)]
+                      (if (keyword? ps)
+                        ps
+                        (recur ps (+ decoded size) (inc chunks)
+                               (+ wire len 2 size 2)))))))))))))

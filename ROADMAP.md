@@ -17,8 +17,8 @@ failure hook). Details are in each entry below.
 
 1. Small and urgent: `H.15` (done), `F.9` (done), `F.10` (done),
    `F.11` proxy headers, `P.1` a benchmark.
-2. What other servers ship and plumeria doesn't: `F.12` with `F.1` (streamed and
-   chunked request bodies), `F.6` WebSocket, `F.13` a Ring adapter entry point
+2. What other servers ship and plumeria doesn't: `F.12` streamed request bodies
+   (`F.1` chunked ones are done), `F.6` WebSocket, `F.13` a Ring adapter entry point
    with async handlers, `F.14` gzip, `F.15` static files with caching and
    ranges, `F.16` cookies, `F.17` multipart.
 3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS,
@@ -73,8 +73,9 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   `write-resp!` returns `(and (tcp/write! …) @ok?)`; the loop closes on a dead socket.)
 - [x] **`H.3` · Robust `Content-Length` parsing.** (done 2026-07-24 — `frame-body`:
   OWS-trim + digit check; invalid/negative → `400`; duplicate `Content-Length` → `400`.)
-- [x] **`H.4` · `Transfer-Encoding` request bodies rejected with `501`.** (done 2026-07-24;
-  actual dechunking is deferred — `F.1`.)
+- [x] **`H.4` · `Transfer-Encoding` request bodies rejected with `501`.** (done 2026-07-24.
+  Chunked bodies are decoded since `F.1`; another coding before `chunked` still
+  gets `501`.)
 - [x] **`H.5` · Close the residual arm→park race in `tcp/read!`.** (done 2026-07-24 —
   jolt.fiber wakeup permit. `tcp/read!`, `fire-interrupt!`, `write!` and `close!`
   wake the parked fiber via `jolt.fiber/unpark`, which records a one-shot permit
@@ -185,10 +186,24 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   caller meant. It now binds `127.0.0.1` unless `:host` names another interface;
   `{:host "0.0.0.0"}` serves every interface as before. ring-chez-adapter made
   the same call for the same reason.
+- [ ] **`H.16` · Hold the head to `:max-head` even when it arrives whole.**
+  `read-head!` checks the size only while no terminator is buffered, so a head
+  that arrives in one fill with its blank line can run past `:max-head`. Check
+  the terminator's index against the limit too, and answer `431`.
 
 ## HTTP feature completeness (deferred by the arc's scope)
 
-- [ ] **`F.1` · Chunked transfer-encoding** — request and response.
+- [x] **`F.1` · Chunked transfer-encoding.** (done 2026-10-12) The response half
+  shipped as `F.2`. Request bodies with `Transfer-Encoding: chunked` used to get
+  `501`; they're now decoded whole into `:body`, up to `:max-body` and inside the
+  request deadline, with ring-chez-adapter's limits (a 4096-byte size line,
+  `(max 16384 (quot max-body 64))` chunks, `max-body + 65536` wire bytes, 8192
+  bytes of trailers, framing and routing trailer fields refused). TE with
+  Content-Length, on HTTP/1.0, or with `chunked` missing or repeated is `400`;
+  another coding before `chunked` is `501`. A chunked request with
+  `Expect: 100-continue` gets the `100`. Header values are now trimmed of SP/HTAB
+  only, so `chunked<VT>` no longer frames as chunked. The body is still read
+  whole before the handler runs; streaming it is `F.12`.
 - [x] **`F.2` · Streaming responses** — (done 2026-07-30 — HTTP/1.1 chunked
   transfer-encoding on the response side. A handler returns
   `{:status 200 :stream (fn [write!] ...)}` instead of `:body`;

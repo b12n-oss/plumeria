@@ -290,13 +290,17 @@
                                       {:status s :body (reject-text s "bad request")}
                                       "close")
                          (let [clen (:length framing)
-                               _    (when (and (pos? clen) (<= clen (:max-body opts))
-                                               (parse/expects-continue? parsed))
+                               ;; a chunked body's size isn't known up front, so
+                               ;; it always gets the 100 (F.1)
+                               _    (when (and (parse/expects-continue? parsed)
+                                               (or (:chunked framing)
+                                                   (and (pos? clen) (<= clen (:max-body opts)))))
                                       (send! continue-bytes))
                                ;; the body shares the request deadline: no re-arm
-                               body (if (pos? clen)
-                                      (conn/read-body! rdr clen (:max-body opts))
-                                      (byte-array 0))]
+                               body (cond
+                                      (:chunked framing) (conn/read-chunked! rdr (:max-body opts))
+                                      (pos? clen) (conn/read-body! rdr clen (:max-body opts))
+                                      :else (byte-array 0))]
                            (disarm-window! window)          ; the request is in; the handler isn't timed
                            (let [head? (= :head (:request-method parsed))]
                              (cond
@@ -305,6 +309,10 @@
                                (write-resp! send! {:status 408 :body (reject-text 408)} "close" head?)
                                (= body :too-large)
                                (write-resp! send! {:status 413 :body "payload too large"} "close" head?)
+                               (= body :bad)
+                               (write-resp! send! {:status 400 :body "bad request"} "close" head?)
+                               (= body :trailers-too-large)
+                               (write-resp! send! {:status 431 :body "request header fields too large"} "close" head?)
                                :else
                                (let [req     (assoc parsed
                                                     :scheme      :http

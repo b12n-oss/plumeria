@@ -1,6 +1,7 @@
 (ns plumeria.parse-test
   "P3.T1 gate: the pure HTTP request parser."
   (:require [clojure.test :refer [deftest is run-tests]]
+            [clojure.string :as str]
             [plumeria.parse :as parse]))
 
 (deftest parses-request
@@ -67,8 +68,8 @@
   (is (= {:reject 400} (parse/frame-body "POST / HTTP/1.1\r\nContent-Length: -5")))
   (is (= {:reject 400} (parse/frame-body "POST / HTTP/1.1\r\nContent-Length: 5 x")))
   (is (= {:reject 400} (parse/frame-body "POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6")))
-  (is (= {:reject 501} (parse/frame-body "POST / HTTP/1.1\r\nTransfer-Encoding: chunked")))
-  (is (= {:reject 501} (parse/frame-body "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5")))
+  (is (= {:chunked true} (parse/frame-body "POST / HTTP/1.1\r\nTransfer-Encoding: chunked")))
+  (is (= {:reject 400} (parse/frame-body "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5")))
   ;; H.6 — a malformed field-name (whitespace before the colon, or empty) rejects
   ;; 400; a whitespace-colon Transfer-Encoding is 400 (malformed), NOT 501.
   (is (= {:reject 400} (parse/frame-body "POST / HTTP/1.1\r\nTransfer-Encoding : chunked")))
@@ -159,6 +160,35 @@
          (parse/connection-tokens "GET / HTTP/1.1\r\nConnection: close\r\nHost: x\r\nconnection:keep-alive")))
   (is (= #{"upgrade"} (parse/connection-tokens "GET / HTTP/1.1\r\nConnection: ,, Upgrade ,")))
   (is (= #{} (parse/connection-tokens "GET / HTTP/1.1\r\nHost: x"))))
+
+(deftest frame-body-transfer-encoding
+  (let [fb (fn [& lines] (parse/frame-body (str/join "\r\n" (cons "POST / HTTP/1.1" lines))))]
+    (is (= {:chunked true} (fb "Transfer-Encoding: chunked")))
+    (is (= {:chunked true} (fb "Transfer-Encoding: Chunked")))          ; case-insensitive
+    (is (= {:chunked true} (fb "Transfer-Encoding:  chunked ")))        ; OWS
+    (is (= {:reject 400}  (fb "Transfer-Encoding: chunked" "Content-Length: 5")))
+    (is (= {:reject 400}  (fb "Content-Length: 5" "Transfer-Encoding: chunked")))
+    (is (= {:reject 400}  (parse/frame-body "POST / HTTP/1.0\r\nTransfer-Encoding: chunked")))
+    (is (= {:reject 400}  (fb "Transfer-Encoding: ")))                  ; empty list
+    (is (= {:reject 400}  (fb "Transfer-Encoding: chunked,")))          ; empty element
+    (is (= {:reject 400}  (fb "Transfer-Encoding: , chunked")))
+    (is (= {:reject 400}  (fb "Transfer-Encoding: gzip")))              ; last isn't chunked
+    (is (= {:reject 400}  (fb "Transfer-Encoding: chunked, gzip")))
+    (is (= {:reject 400}  (fb "Transfer-Encoding: chunked, chunked")))  ; chunked twice
+    (is (= {:reject 400}  (fb "Transfer-Encoding: chunked" "Transfer-Encoding: chunked")))
+    (is (= {:reject 501}  (fb "Transfer-Encoding: gzip, chunked")))     ; another coding first
+    (is (= {:reject 501}  (fb "Transfer-Encoding: gzip" "Transfer-Encoding: chunked")))))
+
+(deftest frame-body-trims-only-ows
+  ;; OWS is SP/HTAB (RFC 9110 §5.6.3); a VT/FF/FS around a coding or a length
+  ;; must not vanish, or a front proxy and plumeria frame the body differently
+  (doseq [v [(str "chunked" (char 11)) (str (char 11) "chunked") (str "chunked" (char 12))
+             (str "chunked" (char 28)) "chu nked"]]
+    (is (= {:reject 400} (parse/frame-body (str "POST / HTTP/1.1\r\nTransfer-Encoding: " v)))
+        (pr-str v)))
+  (is (= {:reject 400} (parse/frame-body (str "POST / HTTP/1.1\r\nContent-Length: 5" (char 11)))))
+  (is (= {:chunked true} (parse/frame-body "POST / HTTP/1.1\r\nTransfer-Encoding: \tchunked\t")))
+  (is (= {:length 5} (parse/frame-body "POST / HTTP/1.1\r\nContent-Length: \t5 "))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.parse-test)]
   (when (pos? (+ fail error)) (System/exit 1)))
