@@ -85,6 +85,11 @@
                                               (atom {:idle-until (+ now 60000) :request-ms 100
                                                      :started-at (- now 1000)}))))))))
 
+;; a per-read window (F.12) times each fill from its own start; :read-ms 0
+;; has no time left, so the fill answers :timeout without touching the socket
+(deftest from-client-read-ms-window
+  (is (= :timeout ((:fill (conn/from-client :fake-client (atom {:read-ms 0})))))))
+
 ;; deadlines run on the monotonic clock, not the wall clock
 (deftest now-ms-is-the-monotonic-clock
   (let [before (quot (System/nanoTime) 1000000)

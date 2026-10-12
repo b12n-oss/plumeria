@@ -98,13 +98,15 @@
     out))
 
 (defn- window-deadline
-  "The epoch-ms deadline a window map sets, or nil for none: the request
-  deadline once the request has started, else the idle deadline."
+  "The deadline (now-ms) a window map sets for a fill starting now, or nil for
+  none: :read-ms from now in per-read mode, else the request deadline once the
+  request has started, else the idle deadline."
   [w]
   (when w
-    (if-let [started (:started-at w)]
-      (+ started (:request-ms w))
-      (:idle-until w))))
+    (cond
+      (:read-ms w)    (+ (now-ms) (:read-ms w))
+      (:started-at w) (+ (:started-at w) (:request-ms w))
+      :else           (:idle-until w))))
 
 (defn from-client
   "A reader that fills from socket/read! on `client`. With a `window` atom it
@@ -112,8 +114,10 @@
   {:idle-until ms :request-ms n :started-at ms-or-nil}: until a request's first
   bytes arrive, a fill waits at most until :idle-until; the first bytes stamp
   :started-at, and from then on fills wait at most until :started-at +
-  :request-ms, for the rest of the head and the body alike. A fill answers
-  :timeout once its deadline has passed, and :eof when the peer closed."
+  :request-ms, for the rest of the head and the body alike. A window of
+  {:read-ms n} (a streamed body, F.12) instead gives each fill n ms from its own
+  start. A fill answers :timeout once its deadline has passed, and :eof when the
+  peer closed."
   ([client] (reader (fn [] (socket/read! client))))
   ([client window]
    (reader (fn []
