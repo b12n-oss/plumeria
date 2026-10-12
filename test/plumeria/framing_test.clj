@@ -48,6 +48,8 @@
   (is (str/includes? (status "POST / HTTP/1.1\r\nContent-Length: 99\r\n\r\n") "413"))          ; body > max-body
   ;; an UNTERMINATED head that overflows max-head (no CRLFCRLF) -> 431
   (is (str/includes? (status (str "GET /" (apply str (repeat 90 "a")) " HTTP/1.1\r\n")) "431"))
+  ;; H.16: a TERMINATED head over max-head, sent in one write -> 431 too
+  (is (str/includes? (status (str "GET /" (apply str (repeat 90 "a")) " HTTP/1.1\r\n\r\n")) "431"))
   (is (str/includes? (status "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") "200")) ; valid
   ;; H.8: wire versions of the parser rules
   (is (str/includes? (status "GET / HTTP/9.9\r\nHost: x\r\n\r\n") "505"))                 ; unsupported version

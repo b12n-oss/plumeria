@@ -145,13 +145,16 @@
   buffered. A clean CRLFCRLF terminator returns the head byte-array; a bare-LF
   blank-line terminator (CRLF·LF / LF·CRLF / LFLF) returns :bad-terminator (the
   caller rejects 400 — RFC 9112 §2.2). Also returns :eof (peer closed before any
-  terminator) / :timeout (the fill's deadline passed first) / :too-large (buffer
-  exceeded max-head first)."
+  terminator) / :timeout (the fill's deadline passed first) / :too-large (the
+  head is over max-head, whether or not its terminator has arrived)."
   [rdr max-head]
   (let [{:keys [buf pos]} rdr]
     (loop []
       (let [cur @buf p @pos t (head-terminator cur p)]
         (cond
+          ;; H.16: a head that arrived whole is held to max-head as well, before
+          ;; its terminator is judged
+          (and t (> (- (nth t 0) p) max-head)) :too-large
           (and t (nth t 2))
           (let [idx (nth t 0) head (slice cur p idx)]
             (advance! rdr (+ (- idx p) (nth t 1)))      ; the head and its terminator
