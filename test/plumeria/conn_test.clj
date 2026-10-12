@@ -85,6 +85,11 @@
                                               (atom {:idle-until (+ now 60000) :request-ms 100
                                                      :started-at (- now 1000)}))))))))
 
+;; a per-read window (F.12) times each fill from its own start; :read-ms 0
+;; has no time left, so the fill answers :timeout without touching the socket
+(deftest from-client-read-ms-window
+  (is (= :timeout ((:fill (conn/from-client :fake-client (atom {:read-ms 0})))))))
+
 ;; deadlines run on the monotonic clock, not the wall clock
 (deftest now-ms-is-the-monotonic-clock
   (let [before (quot (System/nanoTime) 1000000)
@@ -200,6 +205,124 @@
     (conn/read-body! r 100000 1048576)
     (is (< (alength @(:buf r)) 65536) "a large consumed prefix is dropped")
     (is (= "NEXT" (s (conn/read-body! r 4 8192))))))
+
+;; ---- streamed request bodies (F.12) ----------------------------------------
+(defn- stream-of [fill framing & [opts]]
+  (let [r (conn/reader fill)]
+    [r (conn/body-stream r framing (merge {:max-body 1024 :on-first-read (fn [])} opts))]))
+
+(defn- drain-stream
+  "Read `in` 3 bytes at a time until -1; the bytes read."
+  [^java.io.InputStream in]
+  (let [out (java.io.ByteArrayOutputStream.) buf (byte-array 3)]
+    (loop []
+      (let [n (.read in buf 0 3)]
+        (when (pos? n) (.write out buf 0 n) (recur))))
+    (.toByteArray out)))
+
+(defn- throws-io? [f]
+  (try (f) false (catch java.io.IOException _ true)))
+
+(deftest body-stream-length-split-at-every-byte
+  (let [all (b "hello worldNEXT")]
+    (doseq [i (range 1 (alength all))]
+      (let [[r {:keys [stream state]}]
+            (stream-of (fake (java.util.Arrays/copyOfRange all 0 i)
+                             (java.util.Arrays/copyOfRange all i (alength all)))
+                       {:length 11})
+            buf (byte-array 3)]
+        (is (= "hello world" (s (drain-stream stream))) (str "split at " i))
+        (is (= [-1 -1] [(.read stream buf 0 3) (.read stream buf 0 3)]))
+        (is (:done? @state))
+        (is (= "NEXT" (s (conn/read-body! r 4 1024))) (str "leftover, split at " i))))))
+
+(deftest body-stream-chunked-split-at-every-byte
+  (let [all (b chunked-wire)]
+    (doseq [i (range 1 (alength all))]
+      (let [[r {:keys [stream state]}]
+            (stream-of (fake (java.util.Arrays/copyOfRange all 0 i)
+                             (java.util.Arrays/copyOfRange all i (alength all)))
+                       {:chunked true})]
+        (is (= "helloabc" (s (drain-stream stream))) (str "split at " i))
+        (is (= -1 (.read stream (byte-array 3) 0 3)))
+        (is (:done? @state))
+        (is (= "NEXT" (s (conn/read-body! r 4 1024))) (str "leftover, split at " i))))))
+
+(deftest body-stream-offset-reads
+  (let [[_ {:keys [stream]}] (stream-of (fake (b "0123456789")) {:length 10})
+        buf (byte-array 8)]
+    (is (= 4 (.read stream buf 2 4)))
+    (is (= [0 0] [(aget buf 0) (aget buf 1)]))
+    (is (= "0123" (String. buf 2 4 "UTF-8")))))
+
+(deftest body-stream-single-byte-reads
+  (let [[_ {:keys [stream]}] (stream-of (fake (byte-array (map unchecked-byte [200 0 255]))) {:length 3})]
+    (is (= [200 0 255 -1] (vec (repeatedly 4 #(.read stream)))))))
+
+(deftest body-stream-one-arity-read
+  (let [[_ {:keys [stream]}] (stream-of (fake (b "abc")) {:length 3})]
+    (is (pos? (.read stream (byte-array 4))))))
+
+(deftest body-stream-zero-len
+  (let [[_ {:keys [stream]}] (stream-of (fake (b "abc")) {:length 3})]
+    (is (= 0 (.read stream (byte-array 4) 0 0)))
+    (is (= "abc" (s (drain-stream stream))))))
+
+(deftest body-stream-failures
+  (doseq [[label fill framing opts cause]
+          [["bad chunk" (fake (b "zz\r\n")) {:chunked true} nil :bad]
+           ["eof mid-body" (fake (b "abc")) {:length 10} nil :eof]
+           ["timeout" (let [n (atom 0)] (fn [] (if (= 1 (swap! n inc)) (b "abc") :timeout))) {:length 10} nil :timeout]
+           ["too large" (fake (b "11\r\naaaaaaaaaaaaaaaaa\r\n0\r\n\r\n")) {:chunked true} {:max-body 16} :too-large]
+           ["trailers" (fake (b (str "2\r\nhi\r\n0\r\nX-A: " (apply str (repeat 9000 "a")) "\r\n\r\n")))
+            {:chunked true} nil :trailers-too-large]]]
+    (let [[_ {:keys [stream state]}] (stream-of fill framing opts)]
+      (is (throws-io? #(drain-stream stream)) label)
+      (is (= cause (:failure @state)) label)
+      (is (throws-io? #(.read stream)) (str label ", read again")))))
+
+(deftest body-stream-on-first-read-once
+  (let [n (atom 0)
+        [_ {:keys [stream]}] (stream-of (fake (b "abcdef")) {:length 6} {:on-first-read #(swap! n inc)})]
+    (dotimes [_ 3] (.read stream (byte-array 2) 0 2))
+    (is (= 1 @n)))
+  (let [n (atom 0)]
+    (stream-of (fake (b "abc")) {:length 3} {:on-first-read #(swap! n inc)})
+    (is (= 0 @n))))
+
+(deftest body-stream-close-and-finish
+  (let [fills (atom 0)
+        fill  (fn [] (swap! fills inc) (b "abc"))
+        [_ {:keys [stream state]}] (stream-of fill {:length 10})]
+    (.close stream)
+    (is (:closed? @state))
+    (is (throws-io? #(.read stream)))
+    (is (= 0 @fills) "close never reads the socket"))
+  (let [[_ body] (stream-of (fake (b "abc")) {:length 3})]
+    (conn/finish! body)
+    (is (throws-io? #(.read (:stream body))))))
+
+(deftest body-stream-drain
+  (let [[r body] (stream-of (fake (b (str (apply str (repeat 100 "x")) "NEXT"))) {:length 100})]
+    (is (true? (conn/drain! body {:limit 65536})))
+    (is (:done? @(:state body)))
+    (is (= "NEXT" (s (conn/read-body! r 4 1024)))))
+  (let [[_ body] (stream-of (fake (byte-array 100000)) {:length 100000})]
+    (is (false? (conn/drain! body {:limit 65536}))))
+  (let [[_ body] (stream-of (fake (byte-array 65536)) {:length 65536})]
+    (is (true? (conn/drain! body {:limit 65536})) "exactly the limit is drained"))
+  (let [[_ body] (stream-of (fake (b "abcde")) {:length 5})]
+    (conn/finish! body)
+    (is (true? (conn/drain! body {:limit 65536})))))
+
+(deftest body-stream-bounds-checked-before-reading
+  ;; an off/len past the array throws before any body byte is consumed
+  (let [[_ body] (stream-of (fake (b "abcdefgh")) {:length 8})
+        in (:stream body)]
+    (is (try (.read in (byte-array 4) 0 8) false
+             (catch IndexOutOfBoundsException _ true)))
+    (is (not (:done? @(:state body))))
+    (is (= "abcdefgh" (s (drain-stream in))) "nothing was lost")))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.conn-test)]
   (System/exit (if (pos? (+ fail error)) 1 0)))

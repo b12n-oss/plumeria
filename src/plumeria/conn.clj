@@ -98,13 +98,15 @@
     out))
 
 (defn- window-deadline
-  "The epoch-ms deadline a window map sets, or nil for none: the request
-  deadline once the request has started, else the idle deadline."
+  "The deadline (now-ms) a window map sets for a fill starting now, or nil for
+  none: :read-ms from now in per-read mode, else the request deadline once the
+  request has started, else the idle deadline."
   [w]
   (when w
-    (if-let [started (:started-at w)]
-      (+ started (:request-ms w))
-      (:idle-until w))))
+    (cond
+      (:read-ms w)    (+ (now-ms) (:read-ms w))
+      (:started-at w) (+ (:started-at w) (:request-ms w))
+      :else           (:idle-until w))))
 
 (defn from-client
   "A reader that fills from socket/read! on `client`. With a `window` atom it
@@ -112,8 +114,10 @@
   {:idle-until ms :request-ms n :started-at ms-or-nil}: until a request's first
   bytes arrive, a fill waits at most until :idle-until; the first bytes stamp
   :started-at, and from then on fills wait at most until :started-at +
-  :request-ms, for the rest of the head and the body alike. A fill answers
-  :timeout once its deadline has passed, and :eof when the peer closed."
+  :request-ms, for the rest of the head and the body alike. A window of
+  {:read-ms n} (a streamed body, F.12) instead gives each fill n ms from its own
+  start. A fill answers :timeout once its deadline has passed, and :eof when the
+  peer closed."
   ([client] (reader (fn [] (socket/read! client))))
   ([client window]
    (reader (fn []
@@ -236,23 +240,6 @@
 
 (defn- skip! [rdr n] (advance! rdr n))
 
-(defn- read-data!
-  "Append the next `size` bytes to `pieces` as they arrive, then consume the
-  CRLF that must follow. Answers the pieces, :bad, or the fill's keyword."
-  [rdr pieces size]
-  (loop [pieces pieces remaining size]
-    (if (pos? remaining)
-      (if (zero? (avail rdr))
-        (let [r (fill! rdr)] (if (keyword? r) r (recur pieces remaining)))
-        (let [n (min remaining (avail rdr))]
-          (recur (conj pieces (take! rdr n)) (- remaining n))))
-      (if (< (avail rdr) 2)
-        (let [r (fill! rdr)] (if (keyword? r) r (recur pieces 0)))
-        (let [ba @(:buf rdr) p @(:pos rdr)]
-          (if (and (= CR (aget ba p)) (= LF (aget ba (inc p))))
-            (do (skip! rdr 2) pieces)
-            :bad))))))
-
 (defn- valid-trailer? [{:keys [buf pos]} len]
   (let [line (String. ^bytes @buf (int @pos) (int len) "UTF-8")
         i    (str/index-of line ":")]
@@ -283,6 +270,62 @@
             0 pieces)
     out))
 
+(defn- chunked-init
+  "The decoder's state before a chunked body's first size line."
+  []
+  {:phase :size :left 0 :decoded 0 :chunks 0 :wire 0})
+
+(defn- chunked-next!
+  "One step of decoding a chunked body. Answers [st' data], where data is up to
+  `max-n` bytes of the current chunk (only what's buffered, filling when nothing
+  is), or nil once st' is :done (the last chunk, its trailers and their empty
+  line consumed). The CRLF after a chunk's data is consumed on the call after
+  the data runs out. A failure answers :eof, :timeout, :bad, :too-large or
+  :trailers-too-large. The limits are read-chunked!'s."
+  [rdr st max-body max-n]
+  (let [count-limit (chunk-count-limit max-body)
+        wire-limit  (+ max-body chunk-overhead-limit)]
+    (loop [{:keys [phase left decoded chunks wire] :as st} st]
+      (case phase
+        :done [st nil]
+        :data
+        (if (zero? (avail rdr))
+          (let [r (fill! rdr)] (if (keyword? r) r (recur st)))
+          (let [n (min left (avail rdr) max-n)
+                left' (- left n)]
+            [(assoc st :left left' :phase (if (zero? left') :crlf :data)) (take! rdr n)]))
+        :crlf
+        (if (< (avail rdr) 2)
+          (let [r (fill! rdr)] (if (keyword? r) r (recur st)))
+          (let [ba @(:buf rdr) p @(:pos rdr)]
+            (if (and (= CR (aget ba p)) (= LF (aget ba (inc p))))
+              (do (skip! rdr 2) (recur (assoc st :phase :size)))
+              :bad)))
+        :size
+        (if (> wire wire-limit)
+          :too-large
+          (let [len (next-line! rdr chunk-line-limit)]
+            (cond
+              (= len :over) :bad
+              (keyword? len) len
+              :else
+              (let [size (chunk-size rdr len (- max-body decoded))]
+                (cond
+                  (keyword? size) size
+                  (zero? size)
+                  (do (skip! rdr (+ len 2))
+                      (let [t (read-trailers! rdr)]
+                        (cond
+                          (keyword? t) t
+                          (> (+ wire len 2 t) wire-limit) :too-large
+                          :else [(assoc st :phase :done :wire (+ wire len 2 t)) nil])))
+                  (>= chunks count-limit) :too-large
+                  :else
+                  (do (skip! rdr (+ len 2))
+                      (recur (assoc st :phase :data :left size
+                                    :decoded (+ decoded size) :chunks (inc chunks)
+                                    :wire (+ wire len 2 size 2)))))))))))))
+
 (defn read-chunked!
   "Decode a chunked request body (RFC 9112 §7.1), leaving any bytes after it
   buffered. Answers the decoded byte-array, or :eof (peer closed), :timeout
@@ -291,31 +334,120 @@
   past `max-body`, more than (max 16384 (quot max-body 64)) chunks, or more than
   max-body + 65536 wire bytes) or :trailers-too-large (over 8192 bytes)."
   [rdr max-body]
-  (let [count-limit (chunk-count-limit max-body)
-        wire-limit  (+ max-body chunk-overhead-limit)]
-    (loop [pieces [] decoded 0 chunks 0 wire 0]
-      (if (> wire wire-limit)
-        :too-large
-        (let [len (next-line! rdr chunk-line-limit)]
-          (cond
-            (= len :over) :bad
-            (keyword? len) len
-            :else
-            (let [size (chunk-size rdr len (- max-body decoded))]
-              (cond
-                (keyword? size) size
-                (zero? size)
-                (do (skip! rdr (+ len 2))
-                    (let [t (read-trailers! rdr)]
+  (loop [pieces [] st (chunked-init)]
+    (let [r (chunked-next! rdr st max-body Integer/MAX_VALUE)]
+      (if (keyword? r)
+        r
+        (let [[st' data] r]
+          (if data
+            (recur (conj pieces data) st')
+            (join-pieces pieces (:decoded st'))))))))
+
+;; ---- streamed request bodies (F.12) ----------------------------------------
+;; The handler reads the body from the socket as it goes. One pull fn yields
+;; the next decoded bytes for both framings and records the end or the first
+;; failure in the state atom; the stream and drain! both go through it, so
+;; they agree on where the next request starts.
+
+(defn- pull-fn
+  "A fn of max-n answering up to max-n decoded body bytes (only what's
+  buffered, filling when nothing is), :end once the body is read through, or a
+  failure keyword, which it records as the state's :failure."
+  [rdr framing max-body state]
+  (let [cst  (atom (if (:chunked framing) (chunked-init) {:left (:length framing)}))
+        step (if (:chunked framing)
+               (fn [max-n]
+                 (let [r (chunked-next! rdr @cst max-body max-n)]
+                   (if (keyword? r)
+                     r
+                     (let [[st data] r] (reset! cst st) (or data :end)))))
+               (fn [max-n]
+                 (let [left (:left @cst)]
+                   (cond
+                     (zero? left) :end
+                     (zero? (avail rdr)) (let [r (fill! rdr)] (if (keyword? r) r (recur max-n)))
+                     :else (let [n (min left (avail rdr) max-n)]
+                             (swap! cst update :left - n)
+                             (take! rdr n))))))]
+    (fn [max-n]
+      (let [r (step max-n)]
+        (cond
+          (= r :end)    (do (swap! state assoc :done? true) :end)
+          (keyword? r)  (do (swap! state update :failure #(or % r)) r)
+          :else         r)))))
+
+(defn- io-failure [cause]
+  (java.io.IOException. (str "request body: " (name cause))))
+
+(defn body-stream
+  "A request body read from `rdr` as the reader goes, for `framing` {:length n}
+  (n > 0) or {:chunked true}. Answers {:stream InputStream :state atom}; the
+  atom holds :done? (read through to its end), :failure (the first failed
+  read's cause: :eof :timeout :bad :too-large :trailers-too-large), :started?,
+  :closed? and :finished?. The first read of any arity runs `on-first-read`
+  once. A read hands out only buffered bytes (filling when none are), -1 at the
+  end; a failed read, and every read after one, after close or after finish!,
+  throws IOException. close never touches the socket. `max-body` caps a chunked
+  body (a Content-Length is checked by the caller)."
+  [rdr framing {:keys [max-body on-first-read]}]
+  (let [state (atom {:done? false :failure nil :started? false :closed? false :finished? false})
+        pull  (pull-fn rdr framing max-body state)
+        read-into
+        (fn [^bytes bs off len]
+          (let [{:keys [failure closed? finished? started? done?]} @state]
+            (cond
+              ;; checked before any I/O, as InputStream does, so a bad call
+              ;; never consumes body bytes it can't hand back
+              (or (neg? off) (neg? len) (> len (- (alength bs) off)))
+              (throw (IndexOutOfBoundsException.
+                      (str "off " off ", len " len ", array " (alength bs))))
+              failure   (throw (io-failure failure))
+              closed?   (throw (io-failure :closed))
+              finished? (throw (io-failure :finished))
+              :else
+              (do (when-not started?
+                    (swap! state assoc :started? true)
+                    (when on-first-read (on-first-read)))
+                  (cond
+                    (zero? len) 0
+                    done? -1
+                    :else
+                    (let [r (pull len)]
                       (cond
-                        (keyword? t) t
-                        (> (+ wire len 2 t) wire-limit) :too-large
-                        :else (join-pieces pieces decoded))))
-                (>= chunks count-limit) :too-large
-                :else
-                (do (skip! rdr (+ len 2))
-                    (let [ps (read-data! rdr pieces size)]
-                      (if (keyword? ps)
-                        ps
-                        (recur ps (+ decoded size) (inc chunks)
-                               (+ wire len 2 size 2)))))))))))))
+                        (= r :end) -1
+                        (keyword? r) (throw (io-failure r))
+                        :else (do (System/arraycopy r 0 bs off (alength ^bytes r))
+                                  (alength ^bytes r)))))))))
+        stream (proxy [java.io.InputStream] []
+                 (read
+                   ([] (let [b (byte-array 1) n (read-into b 0 1)]
+                         (if (neg? n) -1 (bit-and (aget b 0) 0xff))))
+                   ([bs] (read-into bs 0 (alength ^bytes bs)))
+                   ([bs off len] (read-into bs off len)))
+                 (close [] (swap! state assoc :closed? true)))]
+    {:stream stream :state state ::pull pull}))
+
+(defn finish!
+  "Mark a body-stream finished: the handler has returned, so every later read
+  of its stream throws."
+  [body]
+  (swap! (:state body) assoc :finished? true))
+
+(defn drain!
+  "Read and discard what's left of a body-stream, at most `limit` decoded bytes.
+  True when that reaches the body's end, false when the limit comes first or a
+  read fails (recorded as :failure). Works after finish!."
+  [{:keys [state] :as body} {:keys [limit] :or {limit 65536}}]
+  (let [pull (::pull body)]
+    (loop [dropped 0]
+      (let [{:keys [done? failure]} @state]
+        (cond
+          done? true
+          failure false
+          (> dropped limit) false
+          ;; one byte past the limit, so a body of exactly `limit` reaches :end
+          :else (let [r (pull (- (inc limit) dropped))]
+                  (cond
+                    (= r :end) true
+                    (keyword? r) false
+                    :else (recur (+ dropped (alength ^bytes r))))))))))
