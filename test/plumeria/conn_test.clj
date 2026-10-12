@@ -54,6 +54,16 @@
   (let [r (conn/reader (fake (b "GET /aaaaaaaaaa HTTP/1.1 no terminator here")))]
     (is (= :too-large (conn/read-head! r 8)))))
 
+;; H.16: a head that arrives whole, terminator and all, is held to max-head too
+(deftest head-whole-past-max-head
+  (let [head "GET / HTTP/1.1\r\nX: aaaa"                                  ; 24 bytes
+        n    (count head)]
+    (is (= :too-large (conn/read-head! (conn/reader (fake (b (str head "\r\n\r\n")))) (dec n))))
+    (is (= head (s (conn/read-head! (conn/reader (fake (b (str head "\r\n\r\n")))) n)))
+        "exactly max-head is accepted")
+    (is (= :too-large (conn/read-head! (conn/reader (fake (b (str head "\n\n")))) (dec n)))
+        "the size check comes before the bare-LF terminator check")))
+
 (deftest body-too-large
   (let [r (conn/reader (fake (b "G / H\r\n\r\n")))]
     (conn/read-head! r 8192)

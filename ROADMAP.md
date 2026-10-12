@@ -186,10 +186,11 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   caller meant. It now binds `127.0.0.1` unless `:host` names another interface;
   `{:host "0.0.0.0"}` serves every interface as before. ring-chez-adapter made
   the same call for the same reason.
-- [ ] **`H.16` · Hold the head to `:max-head` even when it arrives whole.**
-  `read-head!` checks the size only while no terminator is buffered, so a head
-  that arrives in one fill with its blank line can run past `:max-head`. Check
-  the terminator's index against the limit too, and answer `431`.
+- [x] **`H.16` · Hold the head to `:max-head` even when it arrives whole.**
+  (done 2026-10-12) `read-head!` checked the size only while no terminator was
+  buffered, so a head that arrived in one fill with its blank line could run
+  past `:max-head`. It now checks the terminator's index against the limit
+  first, so such a head answers `431` (before any bare-LF terminator check).
 
 ## HTTP feature completeness (deferred by the arc's scope)
 
