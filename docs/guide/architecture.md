@@ -74,7 +74,10 @@ only; header lines are split on the first colon by a shared
 body) `conn/read-body!`, or `conn/read-chunked!` for a chunked body (decoded
 whole, trailers checked and dropped; a malformed body is `400`, oversized
 `413`, oversized trailers `431`) → `core` adds the socket-derived keys (`:scheme`,
-`:server-port`, `:server-name`, `:remote-addr`) and wraps the bytes as `:body`, a
+`:server-port`, `:server-name`, `:remote-addr`; when the peer is in
+`:trusted-proxies`, `plumeria.proxy/forwarded-request` rewrites them from the
+`Forwarded` or `X-Forwarded-*` headers, taking the rightmost untrusted hop as the
+client, F.11) and wraps the bytes as `:body`, a
 `ByteArrayInputStream` → the handler → a dispatch on
 `plumeria.response/body-kind` → write → either read the next request
 (keep-alive) or close. The body kind picks the writer: a `File` goes out with

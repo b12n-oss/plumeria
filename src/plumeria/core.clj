@@ -10,6 +10,7 @@
   (:require [plumeria.socket :as socket]
             [plumeria.conn :as conn]
             [plumeria.parse :as parse]
+            [plumeria.proxy :as proxy]
             [plumeria.response :as response]
             [clojure.string :as str]
             [jolt.fibers :as fib]))
@@ -264,13 +265,16 @@
 ;; ---- the connection loop --------------------------------------------------
 (defn- request-of
   "The Ring request map's head: the parse-head keys plus the socket-derived
-  ones. :body is the caller's."
-  [parsed client]
-  (assoc parsed
-         :scheme      :http
-         :server-port (socket/local-port client)
-         :server-name (parse/server-name (get-in parsed [:headers "host"]))
-         :remote-addr (socket/remote-addr client)))
+  ones, rewritten from proxy headers when the peer is a trusted proxy (F.11).
+  :body is the caller's."
+  [parsed client opts]
+  (proxy/forwarded-request
+   (assoc parsed
+          :scheme      :http
+          :server-port (socket/local-port client)
+          :server-name (parse/server-name (get-in parsed [:headers "host"]))
+          :remote-addr (socket/remote-addr client))
+   {:ranges (::proxy-ranges opts)}))
 
 (defn- respond!
   "Write the handler's response `resp` to `req`, and answer whether the
@@ -404,7 +408,7 @@
                                       "close")
                          (let [clen    (:length framing)
                                head?   (= :head (:request-method parsed))
-                               req0    (request-of parsed client)
+                               req0    (request-of parsed client opts)
                                stream? (when (or (:chunked framing) (pos? clen))
                                          (stream-body? opts req0))]
                            (cond
@@ -530,7 +534,11 @@
   :body; when it says yes, a request with a body gets a :body InputStream that
   reads from the socket as the handler goes, F.12), :max-stream-body (the 413
   cap for such a body, default 1 GiB), :body-read-ms (how long one read of it
-  may wait for bytes; expiry answers 408) and :on-error, a fn of one event map
+  may wait for bytes; expiry answers 408), :trusted-proxies (nil, or addresses
+  and CIDR ranges such as [\"127.0.0.1\" \"10.0.0.0/8\"]; a request from one of
+  them takes :remote-addr, :scheme, :server-name and :server-port from its
+  Forwarded or X-Forwarded-* headers, F.11; a bad entry throws before binding)
+  and :on-error, a fn of one event map
   called when something
   fails that the client didn't cause (default: default-on-error, one line on
   stderr). An event has :type (:handler-threw :render-failed :stream-threw
@@ -552,7 +560,9 @@
                         :write-ms WRITE-MS :max-connections MAX-CONNECTIONS
                         :drain-ms DRAIN-MS :on-error default-on-error
                         :stream-body nil :max-stream-body MAX-STREAM-BODY
-                        :body-read-ms BODY-READ-MS} opts)
+                        :body-read-ms BODY-READ-MS :trusted-proxies nil} opts)
+         ;; parsed before binding, so a bad entry throws with no port taken
+         opts   (assoc opts ::proxy-ranges (proxy/trusted-ranges (:trusted-proxies opts)))
          ss     (socket/listen! (:host opts) port)
          server {:conns (atom {}) :stopping (atom false)}
          ids    (atom 0)]

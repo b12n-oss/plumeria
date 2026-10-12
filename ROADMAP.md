@@ -16,7 +16,7 @@ already ships WebSocket, gzip, multipart, static files, a reverse proxy and a
 failure hook). Details are in each entry below.
 
 1. Small and urgent: `H.15` (done), `F.9` (done), `F.10` (done),
-   `F.11` proxy headers, `P.1` a benchmark.
+   `F.11` (done), `P.1` a benchmark.
 2. What other servers ship and plumeria doesn't: `F.12` streamed request bodies
    (done), `F.6` WebSocket, `F.13` a Ring adapter entry point
    with async handlers, `F.14` gzip, `F.15` static files with caching and
@@ -314,9 +314,13 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   only), `:write-timeout`, `:accept-failed` and `:connection-threw`. The default
   prints one line to stderr. Client-caused rejects and closed peers stay
   unreported; they belong in `F.18`'s request log.
-- [ ] **`F.11` · Proxy headers.** Opt-in: read `Forwarded`, or
-  `X-Forwarded-For`/`-Proto`/`-Host`, into `:remote-addr`, `:scheme` and
-  `:server-name`, trusting them only from configured proxy addresses.
+- [x] **`F.11` · Proxy headers.** (done 2026-10-12) `:trusted-proxies` takes
+  addresses and CIDR ranges (IPv4 and IPv6, parsed by hand in `plumeria.proxy`
+  since only `plumeria.socket` touches java.net). From a trusted peer,
+  `Forwarded` (or failing that `X-Forwarded-For`/`-Proto`/`-Host`/`-Port`)
+  sets `:remote-addr` (the rightmost untrusted hop), `:scheme`, `:server-name`
+  and `:server-port`. Every trusted proxy must set or strip `Forwarded`, since
+  it wins over `X-Forwarded-*`.
 - [x] **`F.12` · Stream request bodies.** (done 2026-10-12) `:stream-body`
   (`true`, or a predicate on the request without `:body`) picks requests whose
   `:body` is an `InputStream` reading from the socket as the handler goes, for
