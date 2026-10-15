@@ -1,6 +1,6 @@
-<p align="center"><img src="docs/images/logo.svg" alt="Plumeria logo: a five-petalled plumeria flower, cream with pink edges and a yellow centre" width="128"></p>
+<p align="center"><img src="docs/images/logo.svg" alt="Plumeria logo: a five-petalled plumeria flower, cream with pink edges and a yellow centre" width="160"></p>
 
-# Plumeria
+<h1 align="center">Plumeria</h1>
 
 A keep-alive HTTP/1.1 server with one [Jolt](https://github.com/jolt-lang/jolt)
 fiber per connection. Each connection runs on a lightweight fiber and uses
