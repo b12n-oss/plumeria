@@ -16,7 +16,7 @@ flowchart TD
     json["plumeria.json<br/>minimal JSON encode/decode"]
     response["plumeria.response<br/>HTTP/1.1 response renderer (+ json helper)"]
     router["plumeria.router<br/>routes-as-data dispatch + path params + *catch-all, 404/405 on miss"]
-    core["plumeria.core<br/>http-listen: accept loop + a fiber per connection"]
+    core["plumeria.core<br/>http-listen / run-server: accept loop + a fiber per connection"]
 
     socket --> conn --> core
     parse --> core
@@ -30,7 +30,9 @@ handler, including one built by `router`.
 
 ## Concurrency model
 
-`http-listen` binds a `ServerSocket`, runs the accept loop on a fiber, and
+`http-listen` (and `run-server`, the Ring-adapter face of the same start,
+which answers a handle `{:port :host :stop}`) binds a `ServerSocket`, runs the
+accept loop on a fiber, and
 spawns one more fiber (`jolt.fibers/spawn`) for every accepted connection. It
 keeps a registry of open connections, which the connection cap
 (`:max-connections`, `503` past it), the write-deadline reaper and the stop

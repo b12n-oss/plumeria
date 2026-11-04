@@ -89,7 +89,10 @@ jolt -m routed-server
 A handler gets a Ring request map (`:request-method`, `:uri`,
 `:query-string`, `:headers`, and a `:body` that is an `InputStream`), so
 `(fn [req] {:status 200 :body (str "you asked for " (:uri req))})` is a whole
-handler. See `examples/routed_server.clj`. `http-listen` takes an opts map
+handler. See `examples/routed_server.clj`. `run-server handler {:port n}` is
+the Ring-adapter shape of the same server: it answers a handle whose `:port` is
+the port actually bound (`{:port 0}` takes any free one) and `stop-server`
+stops it. `http-listen` takes an opts map
 (`{:host :max-head :max-body :idle-ms :request-ms :max-requests :write-ms
 :max-connections :drain-ms}`) to tune the defaults. It binds `127.0.0.1` unless
 `:host` says otherwise, so pass `{:host "0.0.0.0"}` to serve other machines. It returns at once with a

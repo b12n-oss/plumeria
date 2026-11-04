@@ -52,9 +52,11 @@
 
 (defn reader
   "A reader over `fill` (0-arg fn -> more bytes | :eof), with an accumulating
-  buffer and a read offset into it. Reads advance :pos; only a fill copies, when
-  it moves the unread bytes to the front of a new buffer with the new chunk, so
-  many small reads inside one fill cost each byte one copy."
+  buffer and a read offset into it. Reads advance :pos; a fill copies, when it
+  moves the unread bytes to the front of a new buffer with the new chunk, so
+  many small reads inside one fill cost each byte one copy. A Content-Length
+  body larger than the buffer skips fill! and is copied straight into a buffer
+  of its own (read-body!)."
   [fill]
   {:fill fill :buf (atom (byte-array 0)) :pos (atom 0)})
 

@@ -614,7 +614,7 @@
   "Stop the server behind `handle` (from run-server): stops accepting, closes
   idle connections, lets in-flight requests finish for up to `drain-ms`
   (default :drain-ms) and closes the rest. Blocks until then and answers true
-  when every connection finished in time. Safe to call again: a stopped
-  server answers true at once."
+  when every connection finished in time. Safe to call again: once every
+  connection has finished, a further stop answers true at once."
   ([handle] ((:stop handle)))
   ([handle drain-ms] ((:stop handle) drain-ms)))

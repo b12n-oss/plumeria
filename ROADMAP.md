@@ -19,7 +19,7 @@ failure hook). Details are in each entry below.
    `F.11` (done), `P.1` a benchmark.
 2. What other servers ship and plumeria doesn't: `F.12` streamed request bodies
    (done), `F.6` WebSocket, `F.13` a Ring adapter entry point
-   with async handlers, `F.14` gzip, `F.15` static files with caching and
+   (sync half done), `F.13b` async handlers, `F.14` gzip, `F.15` static files with caching and
    ranges, `F.16` cookies, `F.17` multipart.
 3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS,
    `F.18` request logging and metrics.
@@ -336,10 +336,16 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   path's status and closes. An unread leftover is drained up to 64 KB before
   the response, else the connection closes. `bb smoke` streams 200 MB both ways
   (about 5.6 s each, RSS +11 MB, measured 2026-10-12).
-- [ ] **`F.13` · Ring adapter entry point and async handlers.** A
-  `run-server handler opts` in the shape Ring adapters use, and Ring's
-  three-argument `(handler req respond raise)` form, which Jetty and http-kit
-  both accept. This is what makes plumeria a drop-in replacement.
+- [x] **`F.13` · Ring adapter entry point.** (sync half done 2026-11-04)
+  `run-server handler opts` in the shape Ring adapters use: `opts` is
+  `http-listen`'s map plus `:port` (default 3000; 0 takes any free port), and
+  it answers a handle `{:port :host :stop}` whose `:port` is the port actually
+  bound. `stop-server handle [drain-ms]` drains and stops, answering true when
+  every connection finished in time; a further stop once everything has
+  finished answers true at once. `http-listen` is unchanged: both are faces of
+  one private `start-server!`. The async form is `F.13b`.
+- [ ] **`F.13b` · Async handlers.** Ring's three-argument
+  `(handler req respond raise)` form, which Jetty and http-kit both accept.
 - [ ] **`F.14` · gzip.** Middleware that compresses a response when the client
   accepts it. Jolt's `java.util.zip.GZIPOutputStream` works (checked on 0.8.21).
 - [ ] **`F.15` · Static files.** `ETag`/`Last-Modified` with `304`, and
@@ -367,15 +373,19 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   socket writes) shipped in jolt 0.8.22; re-measured 2026-11-04 on 0.8.23 over
   loopback: 32 MB GET 8.73 s → 0.03 s, 4 MB POST 1.22 s → 0.14 s, 32 MB POST
   12.0 s → 2.7 s. The POST gap is `P.2`.
-- [ ] **`P.2` · Buffered body reads copy quadratically.** `conn/fill!`
-  allocates a fresh buffer and copies every unread byte on each fill (64 KB
-  reads), so a 32 MB Content-Length body does about 8 GB of memcpy before the
-  handler runs: the same 512-fill pattern alone takes 1.5 s in isolation,
-  against 0.03 s for the same bytes going out (0.8.23, 2026-11-04). `read-body!` knows
-  `n`, so it can size the body once and fill straight into it; the head and
-  chunked paths can grow geometrically. `Arrays/copyOf` is still 1.2 ms per
-  64 KB on 0.8.23 against 13 µs for `byte-array` + `System/arraycopy`, so keep
-  the latter until jolt-lang/jolt#1495 (filed 2026-11-04, fix in review) ships.
+- [x] **`P.2` · Buffered body reads copy quadratically.** (done 2026-11-04)
+  `conn/fill!` copies every unread byte into a fresh buffer on each 64 KB fill,
+  so a 32 MB Content-Length body did about 8 GB of memcpy before the handler
+  ran. `read-body!` now fills the body in place, in a buffer that starts at
+  64 KB and at least doubles as chunks arrive, never past the length: memory
+  follows the bytes received rather than the header (an idle client that sent
+  only a `Content-Length` holds 64 KB, not `:max-body`), copying is linear, and
+  a chunk that overruns the body stays as the next request's buffer without a
+  copy. 32 MB POST over loopback on jolt 0.8.23: 2.28-2.48 s before, 0.91 s
+  after. The head and chunked paths are unchanged (bounded by `:max-head` and
+  chunk size). `Arrays/copyOf` is still 1.2 ms per 64 KB on 0.8.23 against
+  13 µs for `byte-array` + `System/arraycopy`, so `socket.clj` keeps the latter
+  until jolt-lang/jolt#1495 (PR #1496, in review) ships.
 
 ## Bigger track — the actor kernel (Layer B)
 
