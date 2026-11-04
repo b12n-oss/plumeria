@@ -1,8 +1,13 @@
 (ns plumeria.gzip-test
   "F.14: plumeria.gzip, the gzip middleware. Pure helpers, wrap-gzip called
   directly, then (further down) the same over a real server."
-  (:require [clojure.test :refer [deftest is run-tests]]
-            [plumeria.gzip :as gzip]))
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is run-tests]]
+            [plumeria.core :as http]
+            [plumeria.gzip :as gzip]
+            [plumeria.response :as response]
+            [plumeria.test-client :as client])
+  (:import (java.net Socket)))
 
 ;; ---- negotiation and header helpers ----
 
@@ -231,6 +236,168 @@
         thrown (try ((:stream out) (fn [_] nil)) nil (catch clojure.lang.ExceptionInfo e e))]
     (is (= {:x 1} (ex-data thrown)))
     (is (= 0 (gzip/open-compressors)))))
+
+;; ---- over a real server ----
+
+(defn- read-line-bytes
+  "One CRLF-terminated line from `in`, without the CRLF; nil at EOF."
+  [^java.io.InputStream in]
+  (let [out (java.io.ByteArrayOutputStream.)]
+    (loop [prev -1]
+      (let [c (.read in)]
+        (cond
+          (neg? c) (when (pos? (.size out)) (String. (.toByteArray out) "UTF-8"))
+          (and (= c 10) (= prev 13))
+          (let [b (.toByteArray out)] (String. b 0 (dec (alength b)) "UTF-8"))
+          :else (do (.write out c) (recur c)))))))
+
+(defn- read-n ^bytes [^java.io.InputStream in n]
+  (let [b (byte-array n)]
+    (loop [off 0]
+      (when (< off n)
+        (let [r (.read in b off (- n off))]
+          (when (pos? r) (recur (+ off r))))))
+    b))
+
+(defn- read-chunk
+  "One chunk's payload from a chunked body; nil for the terminating chunk."
+  [in]
+  (let [n (Long/parseLong (first (str/split (read-line-bytes in) #";")) 16)]
+    (if (zero? n)
+      (do (read-line-bytes in) nil)
+      (let [b (read-n in n)] (read-line-bytes in) b))))
+
+(defn- read-head [in]
+  (loop [lines []]
+    (let [l (read-line-bytes in)]
+      (if (or (nil? l) (= "" l)) (str/join "\n" lines) (recur (conj lines (str/lower-case l)))))))
+
+(defn- head-value [head name]
+  (some (fn [l] (when (str/starts-with? l (str name ": ")) (subs l (+ 2 (count name)))))
+        (str/split head #"\n")))
+
+(defn- read-response
+  "One response from `in`: {:head (lower-cased, \n-joined) :body bytes}.
+  `head?` true reads no body."
+  ([in] (read-response in false))
+  ([in head?]
+   (let [head (read-head in)
+         cl   (head-value head "content-length")
+         body (cond
+                (or head? (str/includes? head " 304 ")) (byte-array 0)
+                cl (read-n in (Long/parseLong cl))
+                (= "chunked" (head-value head "transfer-encoding"))
+                (let [out (java.io.ByteArrayOutputStream.)]
+                  (loop [] (when-let [^bytes c (read-chunk in)] (.write out c 0 (alength c)) (recur)))
+                  (.toByteArray out))
+                :else (read-all-bytes in))]
+     {:head head :body body})))
+
+(defn- open [port]
+  (let [s (client/connect "127.0.0.1" port)]
+    (client/set-recv-timeout! s 3000)
+    [s (java.io.BufferedInputStream. (.getInputStream ^Socket s))]))
+
+(defn- get-req [path & [extra]]
+  (str "GET " path " HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n" (or extra "") "\r\n"))
+
+(def ^:private stream-text (apply str (repeat 30000 "0123456789")))
+(def ^:private seq-parts ["alpha " "beta " "gamma"])
+(def ^:private sse-gate (atom (promise)))
+(def ^:private tracked (atom nil))
+
+(defn- random-bytes ^bytes [n]
+  (let [r (java.util.Random. 42) b (byte-array n)] (.nextBytes r b) b))
+
+(defn- wire-handler [req]
+  (case (:uri req)
+    "/buffered" (text-resp text-2000)
+    "/stream"   (text-resp (java.io.ByteArrayInputStream. (.getBytes stream-text "UTF-8")))
+    "/seq"      (text-resp seq-parts)
+    "/fn"       (stream-resp (fn [write!] (write! "one ") (write! "two")))
+    "/sse"      (response/sse (fn [send!]
+                                (send! {:data "one"})
+                                (deref @sse-gate 3000 :timeout)
+                                (send! {:data "two"})))
+    "/tracked"  (let [closed (atom false)]
+                  (reset! tracked closed)
+                  (text-resp (tracked-source (random-bytes (* 4 1024 1024)) closed)))
+    "/small"    (text-resp (apply str (repeat 900 "a")))
+    "/png"      {:status 200 :headers {"Content-Type" "image/png"} :body text-2000}
+    "/br"       {:status 200 :headers {"Content-Type" "text/plain" "Content-Encoding" "br"} :body text-2000}
+    {:status 404 :body "no"}))
+
+(def ^:private server (http/run-server (gzip/wrap-gzip wire-handler) {:port 0 :idle-ms 5000}))
+(def ^:private wire-port (:port server))
+
+(defn- exchange-one [path & [extra]]
+  (let [[s in] (open wire-port)]
+    (client/send! s (get-req path (str "Connection: close\r\n" (or extra ""))))
+    (let [r (read-response in)] (client/close s) r)))
+
+(defn- await-true [f ms]
+  (loop [left ms] (cond (f) true (neg? left) false :else (do (Thread/sleep 20) (recur (- left 20))))))
+
+(deftest wire-each-body-kind
+  (doseq [[path want framing] [["/buffered" text-2000 :length] ["/stream" stream-text :chunked]
+                               ["/seq" (apply str seq-parts) :chunked] ["/fn" "one two" :chunked]]]
+    (let [{:keys [head body]} (exchange-one path)]
+      (is (= "gzip" (head-value head "content-encoding")) path)
+      (is (= "accept-encoding" (head-value head "vary")) path)
+      (if (= :length framing)
+        (is (= (str (alength ^bytes body)) (head-value head "content-length")) path)
+        (is (= "chunked" (head-value head "transfer-encoding")) path))
+      (is (= want (gunzip body)) path))))
+
+(deftest wire-keepalive-after-compressed
+  (let [[s in] (open wire-port)]
+    (client/send! s (str (get-req "/stream") (get-req "/buffered" "Connection: close\r\n")))
+    (let [a (read-response in) b (read-response in)]
+      (client/close s)
+      (is (= stream-text (gunzip (:body a))))
+      (is (= text-2000 (gunzip (:body b)))))))
+
+(deftest wire-sse-sync-flush
+  (reset! sse-gate (promise))
+  (let [[s in] (open wire-port)]
+    (client/send! s (get-req "/sse" "Connection: close\r\n"))
+    (let [head (read-head in)
+          first-chunk (read-chunk in)
+          gi (java.util.zip.GZIPInputStream. (java.io.ByteArrayInputStream. first-chunk))
+          buf (byte-array 100)]
+      (is (= "gzip" (head-value head "content-encoding")))
+      (is (= "data: one\n\n" (String. buf 0 (.read gi buf) "UTF-8")))
+      (deliver @sse-gate :go)
+      (let [out (java.io.ByteArrayOutputStream.)]
+        (.write out first-chunk 0 (alength first-chunk))
+        (loop [] (when-let [^bytes c (read-chunk in)] (.write out c 0 (alength c)) (recur)))
+        (client/close s)
+        (is (= "data: one\n\ndata: two\n\n" (gunzip (.toByteArray out))))))))
+
+(deftest wire-head-and-hangup-close-source
+  (let [before (gzip/open-compressors)
+        [s in] (open wire-port)]
+    (client/send! s "HEAD /tracked HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+    (let [{:keys [head body]} (read-response in true)]
+      (is (= "gzip" (head-value head "content-encoding")))
+      (is (neg? (.read ^java.io.InputStream in)) "no body after a HEAD")
+      (client/close s)
+      (is (await-true (fn [] @@tracked) 1000) "HEAD closed the source")
+      (is (await-true (fn [] (= before (gzip/open-compressors))) 1000))))
+  (let [before (gzip/open-compressors)
+        [s in] (open wire-port)]
+    (client/send! s (get-req "/tracked" "Connection: close\r\n"))
+    (read-head in)
+    (client/close s)
+    (is (await-true (fn [] @@tracked) 2000) "a hang-up closed the source")
+    (is (await-true (fn [] (= before (gzip/open-compressors))) 2000))))
+
+(deftest wire-small-and-png-uncompressed
+  (is (nil? (head-value (:head (exchange-one "/small")) "content-encoding")))
+  (is (nil? (head-value (:head (exchange-one "/png")) "content-encoding")))
+  (let [{:keys [head body]} (exchange-one "/br")]
+    (is (= "br" (head-value head "content-encoding")))
+    (is (= text-2000 (String. ^bytes body "UTF-8")))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.gzip-test)]
   (when (pos? (+ fail error)) (System/exit 1)))
