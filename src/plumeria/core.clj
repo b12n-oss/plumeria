@@ -24,7 +24,7 @@
 (def ^:const MAX-BODY (* 10 1024 1024))
 (def ^:const IDLE-MS 15000)
 (def ^:const REQUEST-MS 30000)
-(def ^:const MAX-REQUESTS 100)
+(def ^:const MAX-REQUESTS 1000)                         ; nginx keepalive_requests
 (def ^:const WRITE-MS 30000)
 (def ^:const MAX-CONNECTIONS 1024)
 (def ^:const DRAIN-MS 10000)
@@ -570,7 +570,7 @@
   bind, default 127.0.0.1; 0.0.0.0 serves every interface), :max-head :max-body
   :idle-ms (wait for a request's first byte; expiry closes silently)
   :request-ms (from a request's first byte to its last; expiry answers 408)
-  :max-requests, :write-ms (how long one write may wait on a peer that isn't
+  :max-requests (default 1000; the response that reaches it closes), :write-ms (how long one write may wait on a peer that isn't
   reading; expiry closes the connection), :max-connections (past it a new
   connection gets 503 and is closed), :drain-ms (the stop fn's default
   grace period), :stream-body (nil, true, or a fn of the request map without
