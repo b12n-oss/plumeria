@@ -385,36 +385,25 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   streamed POST (F.12) and the buffered POST (P.2) separately. The ports are
   fixed (8080-8083) so the cells match ring-chez's; the runner refuses a port
   that already has a listener and kills only the listeners it started.
-- [ ] **`P.3` · The keep-alive request path: ~44 us of server time per
-  request.** `P.1`'s numbers, read as 1/throughput at c=10 (ten connections
-  over several carriers, so not a per-request latency): about 44 us for
-  plumeria against 23 us for ring-chez `:threads` (handler on a worker
-  thread) and 17 us on the JVM; ring-chez `:fibers`, handler on the fiber
-  like plumeria, measures 57 us at c=10 and the same ~58 us as plumeria at
-  c=100. Micro-measured 2026-11-04: `parse-header-line` 2.3 us per header
-  (`ows-trim` is a regex replace), `bare-eol?` 5.5 us (`nth` on a string per
-  char), `frame-body` re-splits and re-parses the head `parse-head` already
-  parsed (~20 us for the two together on a 4-header request), `render` 7 us
-  (`safe-header?` runs a regex per header). About 28 of the 44 us. Profile the path with `jolt.profile` (jolt ≥ 0.8.23's execution
-  profiler) on a keep-alive run: `socket/read!`'s 64 KB allocation per read,
-  `parse-head`'s string decode and header split, `response/render`'s string
-  building, `arm-window!` and the registry atoms are the candidates. Also
-  decide the `:max-requests` default: 100 closes every hundredth keep-alive
-  connection (1% reconnects in the `ka=` column); the JVM adapters have no
-  cap.
-- [x] **`P.2` · Buffered body reads copy quadratically.** (done 2026-11-04)
-  `conn/fill!` copies every unread byte into a fresh buffer on each 64 KB fill,
-  so a 32 MB Content-Length body did about 8 GB of memcpy before the handler
-  ran. `read-body!` now fills the body in place, in a buffer that starts at
-  64 KB and at least doubles as chunks arrive, never past the length: memory
-  follows the bytes received rather than the header (an idle client that sent
-  only a `Content-Length` holds 64 KB, not `:max-body`), copying is linear, and
-  a chunk that overruns the body stays as the next request's buffer without a
-  copy. 32 MB POST over loopback on jolt 0.8.23: 2.28-2.48 s before, 0.91 s
-  after. The head and chunked paths are unchanged (bounded by `:max-head` and
-  chunk size). `Arrays/copyOf` is still 1.2 ms per 64 KB on 0.8.23 against
-  13 µs for `byte-array` + `System/arraycopy`, so `socket.clj` keeps the latter
-  until jolt-lang/jolt#1495 (PR #1496, in review) ships.
+- [x] **`P.3` · The keep-alive request path.** (first pass done 2026-11-04)
+  The `P.1` benchmark put plumeria at 22.7k / 18.2k req/s on keep-alive
+  against a bare `jolt.socket` + fibers loop at 42-50k on the same host, so
+  the runtime was not the limit. Measured causes and fixes: the parser's
+  regex and char-seq helpers became index loops, and the head is parsed once
+  (`parse/analyze`, which core calls in place of three re-parses); the
+  renderer builds the head in one `StringBuilder` with a loop header check;
+  and `socket/read!` reads through one buffer per connection, sized by what
+  has arrived, because jolt's `InputStream.read` allocates the requested
+  length per call (64 KB of heap per request before: 2.2 GB and 282 ms of
+  collection per 20k requests, 0.9 GB and 167 ms after). `bb bench-micro`:
+  parse-head + frame-body + connection-tokens 39 -> 11.6 us (as `analyze`),
+  render-bytes + dropped-headers 7.6 -> 4.5 us. Back to back on a quiet
+  host: `main` 17.8-20.1k (c=10) and 20.2-20.8k (c=100), this pass
+  24.8-27.6k and 25.5-26.3k, p99 at c=100 29-36 ms -> 18-21 ms. Short of the
+  35k estimate. Next, in measured order: jolt's per-call recv overhead
+  (~6 KB and several us per read, reported upstream), the remaining
+  `str/split`s in `analyze`, and the `:max-requests` default of 100 (1%
+  reconnects; a policy call).
 
 ## Bigger track — the actor kernel (Layer B)
 

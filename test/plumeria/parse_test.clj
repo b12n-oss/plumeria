@@ -190,5 +190,50 @@
   (is (= {:chunked true} (parse/frame-body "POST / HTTP/1.1\r\nTransfer-Encoding: \tchunked\t")))
   (is (= {:length 5} (parse/frame-body "POST / HTTP/1.1\r\nContent-Length: \t5 "))))
 
+;; P.3 pins: the loop rewrites of ows-trim, bare-eol? and split-target must
+;; answer exactly as the regex/nth versions did
+(deftest ows-trim-edges
+  (is (= "" (get-in (parse/parse-head "GET / HTTP/1.1\r\nX: \t ") [:headers "x"])))
+  (is (= "a\u000Bb" (get-in (parse/parse-head "GET / HTTP/1.1\r\nX:  a\u000Bb\t") [:headers "x"]))))
+
+(deftest bare-cr-at-end-rejects
+  (is (= {:reject 400} (parse/frame-body "GET / HTTP/1.1\r\nHost: x\r"))))
+
+(deftest absolute-form-any-case
+  (is (= ["/p" "q"] (parse/split-target "HtTpS://h/p?q")))
+  (is (= ["/" nil] (parse/split-target "HTTP://h"))))
+
+;; P.3: analyze is one pass over the head answering what the three views do
+(deftest analyze-agrees-with-the-views
+  (doseq [h ["GET / HTTP/1.1\r\nHost: x"
+             "POST /a?b HTTP/1.1\r\nContent-Length: 5\r\nConnection: close"
+             "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked"
+             "POST / HTTP/1.0\r\nTransfer-Encoding: chunked"
+             "GET / HTTP/2.0\r\nHost: x"
+             "GET  / HTTP/1.1"
+             ""
+             "GET / HTTP/1.1\r\nBad Name: x"
+             "GET / HTTP/1.1\r\nX: a\nY: b"
+             "GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1"
+             "GET / HTTP/1.0\r\nConnection: Keep-Alive, Foo\r\nConnection: ,TE"]]
+    (let [a (parse/analyze h)]
+      (is (= (parse/parse-head h) (:request a)) h)
+      (is (= (parse/frame-body h) (:framing a)) h)
+      (is (= (parse/connection-tokens h) (:connection a)) h))))
+
+(deftest analyze-repeated-connection-lines-close
+  (is (contains? (:connection (parse/analyze "GET / HTTP/1.1\r\nConnection: keep-alive\r\nConnection: close"))
+                 "close")))
+
+;; final review: connection-tokens never needed a request line, so a head with
+;; none answers #{} as before analyze; and SP before a Unicode line terminator
+;; is inner whitespace now (the old regex's $ stripped it), pinned on purpose
+(deftest connection-tokens-without-a-request-line
+  (is (= #{} (parse/connection-tokens "\r\n"))))
+
+(deftest ows-before-a-unicode-line-terminator-is-kept
+  (is (= "a \u0085" (get-in (parse/parse-head "GET / HTTP/1.1\r\nX: a \u0085") [:headers "x"])))
+  (is (= "a  " (get-in (parse/parse-head "GET / HTTP/1.1\r\nX: a  ") [:headers "x"]))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.parse-test)]
   (when (pos? (+ fail error)) (System/exit 1)))

@@ -8,6 +8,8 @@
 
 (def ^:private tchar-specials (set "!#$%&'*+-.^_`|~"))
 
+(declare head-parts head-of framing-of connection-of)   ; the one-pass parts (P.3), below
+
 (defn tchar?
   "RFC-7230 §3.2.6 token char: ALPHA / DIGIT / one of !#$%&'*+-.^_`|~."
   [ch]
@@ -16,12 +18,27 @@
       (<= 97 (int ch) 122)    ; a-z
       (contains? tchar-specials ch)))
 
+(defn- token-string?
+  "True for a non-empty string of tchars (RFC 9110 §5.6.2 token), by index over
+  the String rather than a char seq: it runs for every header name of every
+  request."
+  [^String s]
+  (let [n (.length s)]
+    (and (pos? n)
+         (loop [i 0]
+           (or (= i n)
+               (and (tchar? (.charAt s i)) (recur (inc i))))))))
+
 (defn- ows-trim
   "Strip OWS, SP and HTAB only (RFC 9110 §5.6.3), from both ends of `s`.
   str/trim also strips VT, FF and other controls, which would let
   `chunked<VT>` or `5<VT>` frame a body a front proxy reads differently."
-  [s]
-  (str/replace s #"^[ \t]+|[ \t]+$" ""))
+  [^String s]
+  (let [n   (.length s)
+        ows (fn [i] (let [c (.charAt s i)] (or (= c \space) (= c \tab))))
+        b   (loop [i 0] (if (and (< i n) (ows i)) (recur (inc i)) i))
+        e   (loop [j n] (if (and (> j b) (ows (dec j))) (recur (dec j)) j))]
+    (if (and (zero? b) (= e n)) s (.substring s b e))))
 
 (defn- parse-header-line
   "Parse one header line into [lowercased-field-name, OWS-trimmed field-value].
@@ -38,14 +55,18 @@
     (if (nil? c)
       :invalid
       (let [name (subs l 0 c)]
-        (if (and (seq name) (every? tchar? name))
+        (if (token-string? name)
           [(str/lower-case name) (ows-trim (subs l (inc c)))]
           :invalid)))))
 
-(def ^:private version-re
+(defn- http-version?
   "RFC 9112 §2.3 HTTP-version = HTTP-name \"/\" DIGIT \".\" DIGIT, HTTP-name
-  case-sensitive."
-  (re-pattern "HTTP/[0-9][.][0-9]"))
+  case-sensitive, checked by index."
+  [^String v]
+  (let [digit? (fn [i] (let [c (int (.charAt v i))] (<= 48 c 57)))]
+    (and (= 8 (.length v))
+         (.startsWith v "HTTP/")
+         (digit? 5) (= \. (.charAt v 6)) (digit? 7))))
 
 (def ^:private supported-versions #{"HTTP/1.0" "HTTP/1.1"})
 
@@ -60,9 +81,9 @@
       (let [method (subs line 0 sp1)
             target (subs line (inc sp1) sp2)
             version (subs line (inc sp2))]
-        (when (and (seq method) (every? tchar? method)
+        (when (and (token-string? method)
                    (seq target)
-                   (re-matches version-re version))
+                   (http-version? version))
           [method target version])))))
 
 (defn split-target
@@ -71,9 +92,11 @@
   target (case-insensitive http:// or https://) is reduced to its path, an empty
   path becoming \"/\" (for origin-form too: \"?x\" gives [\"/\" \"x\"])."
   [target]
-  (let [abs?   (re-find (re-pattern "^(?i)https?://") target)
-        target (if abs?
-                 (let [rest-of (subs target (count abs?))
+  (let [^String target target
+        abs-n  (cond (.regionMatches target true 0 "http://" 0 7)  7
+                     (.regionMatches target true 0 "https://" 0 8) 8)
+        target (if abs-n
+                 (let [rest-of (subs target abs-n)
                        i       (str/index-of rest-of "/")
                        q       (str/index-of rest-of "?")]
                    (cond (and i (or (nil? q) (< i q))) (subs rest-of i)
@@ -108,21 +131,7 @@
   (a non-tchar char in the field-name, an empty name, or no colon) are dropped
   from the map — frame-body is the layer that rejects them with 400."
   [head]
-  (let [lines (str/split head #"\r\n")
-        rl    (request-line (first lines))]
-    (when rl
-      (let [[uri qs] (split-target (nth rl 1))]
-        {:request-method (keyword (str/lower-case (nth rl 0)))
-         :uri uri
-         :query-string qs
-         :protocol (nth rl 2)
-         :headers (reduce (fn [m l]
-                            (let [r (parse-header-line l)]
-                              (if (vector? r)
-                                (update m (first r) (fn [old] (if old (str old "," (second r)) (second r))))
-                                m)))
-                          {}
-                          (rest lines))}))))
+  (let [[rl hs] (head-parts head)] (head-of rl hs)))
 
 (defn expects-continue?
   "True when parse-head's map `req` asks for an interim 100 before its body:
@@ -142,32 +151,24 @@
   §7.6.1) and repeated lines combine (§5.3), so \"close, TE\" holds \"close\".
   Empty list elements are skipped."
   [head]
-  (into #{}
-        (comp (keep (fn [l]
-                      (let [r (parse-header-line l)]
-                        (when (and (vector? r) (= "connection" (first r))) (second r)))))
-              (mapcat (fn [v] (str/split v #",")))
-              (map str/trim)
-              (remove str/blank?)
-              (map str/lower-case))
-        (rest (str/split head #"\r\n"))))
+  (connection-of (mapv parse-header-line (rest (str/split head #"\r\n")))))
 
 (defn- bare-eol?
   "True if head string `s` contains a bare CR (a CR not immediately followed by
   LF) or a bare LF (an LF not part of a CRLF pair) — a line-terminator smuggling
   vector (RFC 9112 §2.2). One O(n) pass: CRLF pairs are skipped, so any CR without
   a following LF, or any LF reached directly, is bare."
-  [s]
-  (let [n (count s)]
+  [^String s]
+  (let [n (.length s)]
     (loop [i 0]
       (if (>= i n)
         false
-        (let [ch (nth s i)]
+        (let [ch (int (.charAt s i))]
           (cond
-            (= ch \return) (if (and (< (inc i) n) (= (nth s (inc i)) \newline))
-                             (recur (+ i 2))
-                             true)
-            (= ch \newline) true
+            (= ch 13) (if (and (< (inc i) n) (= 10 (int (.charAt s (inc i)))))
+                        (recur (+ i 2))
+                        true)
+            (= ch 10) true
             :else (recur (inc i))))))))
 
 (defn- frame-chunked
@@ -178,9 +179,8 @@
   than chunked is 400 (§6.3), as is chunked twice (§6.1); another coding before
   the final chunked is 501 (none is supported); exactly chunked is
   {:chunked true}."
-  [head named cl?]
-  (let [version (nth (request-line (first (str/split head #"\r\n"))) 2 nil)
-        codings (->> named
+  [version named cl?]
+  (let [codings (->> named
                      (keep (fn [[k v]] (when (= k "transfer-encoding") v)))
                      (str/join ",")
                      (#(str/split % #"," -1))
@@ -188,7 +188,7 @@
     (cond
       cl?                                          {:reject 400}
       (= "HTTP/1.0" version)                       {:reject 400}
-      (some (fn [c] (or (= "" c) (not-every? tchar? c))) codings)
+      (some (fn [c] (not (token-string? c))) codings)
       {:reject 400}                                ; empty, or not a token
       (not= "chunked" (last codings))              {:reject 400}
       (< 1 (count (filter #{"chunked"} codings)))  {:reject 400}
@@ -211,28 +211,90 @@
   Content-Length -> {:length 0}. Scans the RAW head lines (not the deduped headers
   map) so it can see duplicates."
   [head]
-  (if (bare-eol? head)
-    {:reject 400}
-    (let [lines  (rest (str/split head #"\r\n"))
-          parsed (map parse-header-line lines)]
+  (let [[rl hs] (head-parts head)] (framing-of head rl hs)))
+
+
+;; ---- one pass over the head (P.3) -----------------------------------------
+;; parse-head, frame-body and connection-tokens used to split the head and parse
+;; every header line again each; core called all three per request. They are
+;; views of analyze now, which splits once and parses each header line once.
+
+(defn- head-parts
+  "[request-line parsed-header-lines] for a head: one split, one
+  parse-header-line per line. connection-tokens skips this, since it never
+  needed the request line (a head without one answers #{} there)."
+  [head]
+  (let [lines (str/split head #"\r\n")]
+    [(request-line (first lines)) (mapv parse-header-line (rest lines))]))
+
+(defn- head-of
+  "parse-head's answer from the request line `rl` (or nil) and the parsed
+  header lines `hs` (parse-header-line's answers, in order)."
+  [rl hs]
+  (when rl
+    (let [[uri qs] (split-target (nth rl 1))]
+      {:request-method (keyword (str/lower-case (nth rl 0)))
+       :uri uri
+       :query-string qs
+       :protocol (nth rl 2)
+       :headers (persistent!
+                 (reduce (fn [m r]
+                           (if (vector? r)
+                             (let [k (first r) old (get m k)]
+                               (assoc! m k (if old (str old "," (second r)) (second r))))
+                             m))
+                         (transient {})
+                         hs))})))
+
+(defn- all-digits? [^String v]
+  (let [n (.length v)]
+    (and (pos? n)
+         (loop [i 0]
+           (or (= i n)
+               (and (<= 48 (int (.charAt v i)) 57) (recur (inc i))))))))
+
+(defn- framing-of
+  "frame-body's answer for `head` from its request line and parsed header lines."
+  [head rl hs]
+  (cond
+    (bare-eol? head)                                   {:reject 400}
+    (some (fn [r] (= r :invalid)) hs)                  {:reject 400}
+    (and rl (not (supported-versions (nth rl 2))))     {:reject 505}
+    :else
+    (let [named (filterv vector? hs)
+          te?   (some (fn [[k _]] (= k "transfer-encoding")) named)
+          cls   (into [] (keep (fn [[k v]] (when (= k "content-length") v))) named)]
       (cond
-        (some (fn [r] (= r :invalid)) parsed) {:reject 400}
-        (let [rl (request-line (first (str/split head #"\r\n")))]
-          (and rl (not (supported-versions (nth rl 2)))))
-        {:reject 505}
+        te?                (frame-chunked (nth rl 2 nil) named (seq cls))
+        (>= (count cls) 2) {:reject 400}
+        (empty? cls)       {:length 0}
         :else
-        (let [named (filter vector? parsed)
-              te?   (some (fn [[k _]] (= k "transfer-encoding")) named)
-              cls   (keep (fn [[k v]] (when (= k "content-length") v)) named)]
-          (cond
-            te?                (frame-chunked head named (seq cls))
-            (>= (count cls) 2) {:reject 400}
-            (empty? cls)       {:length 0}
-            :else
-            (let [v (first cls)]                       ; parse-header-line already OWS-trimmed
-              (if (and (seq v) (every? (fn [ch] (<= 48 (int ch) 57)) (seq v)))
-                (if-let [n (parse-long v)] {:length n} {:reject 400})   ; all-digits but overflows long -> 400
-                {:reject 400}))))))))
+        (let [v (first cls)]                       ; parse-header-line already OWS-trimmed
+          (if (all-digits? v)
+            (if-let [n (parse-long v)] {:length n} {:reject 400})   ; all-digits but overflows long -> 400
+            {:reject 400}))))))
+
+(defn- connection-of
+  "connection-tokens' answer from the parsed header lines."
+  [hs]
+  (into #{}
+        (comp (keep (fn [r] (when (and (vector? r) (= "connection" (first r))) (second r))))
+              (mapcat (fn [v] (str/split v #",")))
+              (map str/trim)
+              (remove str/blank?)
+              (map str/lower-case))
+        hs))
+
+(defn analyze
+  "One pass over a request head STRING: {:request (parse-head's answer)
+  :framing (frame-body's answer) :connection (connection-tokens' set)}. The
+  head is split into lines once and each header line parsed once; the three
+  public fns are views of this."
+  [head]
+  (let [[rl hs] (head-parts head)]
+    {:request    (head-of rl hs)
+     :framing    (framing-of head rl hs)
+     :connection (connection-of hs)}))
 
 (defn request
   "Parse a full HTTP request STRING into the parse-head keys plus :body, a

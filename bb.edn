@@ -139,6 +139,14 @@
                                        "bash" "benchmark/run.sh")]
              (System/exit exit)))}
 
+  bench-micro
+  {:doc "Micro-benchmark: microseconds per call of the parser and renderer on ab's request."
+   :task (do
+           (check-jolt!)
+           (let [{:keys [exit]} (shell {:extra-env jolt-env :continue true}
+                                       jolt "run" (str project-dir "/benchmark/micro.clj"))]
+             (System/exit exit)))}
+
   ;; ─────────────────────────────── Run / dev ───────────────────────────────
 
   serve
@@ -168,7 +176,7 @@
                line   (fn [t] (println (format "  bb %-11s %s" t (brief t))))
                groups [["Verify"     ["doctor"]]
                        ["Test"       ["test"]]
-                       ["HTTP"       ["smoke" "leak-check" "emfile-check" "bench" "serve"]]
+                       ["HTTP"       ["smoke" "leak-check" "emfile-check" "bench" "bench-micro" "serve"]]
                        ["Dev"        ["eval" "repl"]]
                        ["Info"       ["info"]]]]
            (doseq [[title names] groups]
