@@ -12,7 +12,8 @@ when the socket is ready.
 flowchart TD
     socket["plumeria.socket<br/>listen! / accept! / read! / write! / close!<br/>over jolt.socket (java.net.Socket / ServerSocket)"]
     conn["plumeria.conn<br/>buffered reader: read-head! / read-body! / read-chunked!<br/>body-stream (a streamed body)<br/>(complete-request framing, leftover bytes kept)"]
-    parse["plumeria.parse<br/>parse-head (request line + headers) + request (+ body)"]
+    parse["plumeria.parse<br/>analyze: the request head in one pass<br/>(Ring keys + body framing + Connection tokens)"]
+    proxy["plumeria.proxy<br/>:trusted-proxies, Forwarded / X-Forwarded-*"]
     json["plumeria.json<br/>minimal JSON encode/decode"]
     response["plumeria.response<br/>HTTP/1.1 response renderer (+ json helper)"]
     router["plumeria.router<br/>routes-as-data dispatch + path params + *catch-all, 404/405 on miss"]
@@ -20,6 +21,7 @@ flowchart TD
 
     socket --> conn --> core
     parse --> core
+    parse --> proxy --> core
     json --> response --> core
     router -.->|handler| core
 ```
@@ -64,10 +66,14 @@ Two consequences follow, and both are rules for anyone changing this code:
 
 `plumeria.core/serve-connection` runs a per-connection **loop**, not a
 single request: `plumeria.conn/read-head!` (a complete request head, up
-to the terminating CRLFCRLF) → `plumeria.parse/parse-head` (which builds the Ring keys `:request-method`,
-`:uri`, `:query-string`, `:protocol` and `:headers`) →
-`plumeria.parse/frame-body` (the RFC-7230 §3.3.3 body-framing decision —
-a non-`tchar` header field-name (or empty) → `400`, a bare `CR`/`LF` anywhere in
+to the terminating CRLFCRLF) → `plumeria.parse/analyze`, one pass over the
+head that answers `{:request :framing :connection}`: the Ring keys
+`:request-method`, `:uri`, `:query-string`, `:protocol` and `:headers`, the
+`Connection` tokens, and the body framing. (`parse-head`, `frame-body` and
+`connection-tokens` are the same three answers one at a time, kept for callers
+and tests; a test pins that they agree with `analyze`.) The framing is the
+RFC-7230 §3.3.3 body-framing decision (a
+non-`tchar` header field-name (or empty) → `400`, a bare `CR`/`LF` anywhere in
 the head → `400`, a `Transfer-Encoding` other than a lone `chunked` → `400` (or
 `501` for another coding before `chunked`), invalid/duplicate `Content-Length`
 → `400`, else a byte length or chunked; header values are trimmed of SP/HTAB
@@ -90,6 +96,12 @@ chunked path too. An `InputStream` body is closed in a `finally`, whichever way
 the response ended. Framing — turning the stream of `socket/read!` chunks into
 "one complete request, keep the leftover bytes for the next one" — lives
 entirely in `conn`, not in `core`.
+
+Each connection reads through one 64 KB buffer of its own, and each read asks
+the socket for what has arrived (`available()`, at least 4 KB) and answers a
+fresh array of exactly that. jolt's `InputStream.read` allocates the length it
+is asked for on every call (jolt-lang/jolt#1500), so asking for the whole
+64 KB cost 64 KB of garbage per request.
 
 Keep-alive follows HTTP/1.1 rules: persist unless the request sends
 `Connection: close`; an HTTP/1.0 request must send `Connection: keep-alive` to
@@ -223,7 +235,9 @@ this repository.
 Tests are plain `clojure.test` scripts run with `jolt run`, each ending with a
 run-and-exit tail. `socket_test` covers the socket layer directly: concurrent
 echo round trips on fibers, a read timing out to `:eof`, `:eof` on a closed
-peer, `accept!` after close, and `write!` to a closed socket. The wire tests
+peer, `accept!` after close, `write!` to a closed socket, reads through a reused
+buffer answering fresh arrays, and a small read allocating only for what
+arrived. The wire tests
 (`keepalive`, `framing`, `stream`, `sse`) start a real `http-listen` and drive it
 with `plumeria.test-client`, a small `java.net.Socket` client that sends raw
 request bytes and reads raw response bytes, so a test sees exactly what went
