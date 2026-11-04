@@ -17,17 +17,23 @@ Written in **Clojure on the Jolt runtime (Chez Scheme)**, not the JVM.
 ```clojure
 (require '[plumeria.core :as http])
 
-(def stop!
-  (http/http-listen 18090
+(def server
+  (http/run-server
     (fn [req]
       {:status 200
        :headers {"Content-Type" "text/plain"}
-       :body (str "you asked for " (:uri req) "\n")})))
+       :body (str "you asked for " (:uri req) "\n")})
+    {:port 18090}))
 ;; $ curl http://127.0.0.1:18090/hi   ->   you asked for /hi
-;; http-listen returns at once. (stop!) stops accepting, lets in-flight requests
-;; finish, closes idle connections, and returns once they are all gone.
-;; It binds 127.0.0.1 only; (http/http-listen 18090 handler {:host "0.0.0.0"})
-;; serves other machines.
+;; The Ring adapter shape: run-server returns at once with a handle whose
+;; :port is the port actually bound ({:port 0} takes any free one), and
+;; (http/stop-server server) stops accepting, lets in-flight requests finish,
+;; closes idle connections, and returns once they are all gone.
+;; It binds 127.0.0.1 only; {:port 18090 :host "0.0.0.0"} serves other machines.
+
+;; The same server with the port as an argument and a bare stop fn:
+(def stop! (http/http-listen 18090 (fn [req] {:status 200 :body "hi\n"})))
+;; (stop!) drains and stops, as (http/stop-server server) does above.
 ```
 
 ## Requirements

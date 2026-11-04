@@ -52,9 +52,11 @@
 
 (defn reader
   "A reader over `fill` (0-arg fn -> more bytes | :eof), with an accumulating
-  buffer and a read offset into it. Reads advance :pos; only a fill copies, when
-  it moves the unread bytes to the front of a new buffer with the new chunk, so
-  many small reads inside one fill cost each byte one copy."
+  buffer and a read offset into it. Reads advance :pos; a fill copies, when it
+  moves the unread bytes to the front of a new buffer with the new chunk, so
+  many small reads inside one fill cost each byte one copy. A Content-Length
+  body larger than the buffer skips fill! and is copied straight into a buffer
+  of its own (read-body!)."
   [fill]
   {:fill fill :buf (atom (byte-array 0)) :pos (atom 0)})
 
@@ -165,18 +167,53 @@
           (let [r (fill! rdr)]
             (if (keyword? r) r (recur))))))))           ; :eof or :timeout
 
+;; A Content-Length is the client's claim, so a body buffer is sized by the
+;; bytes that have actually arrived, not by the header: it starts at 64 KB and
+;; doubles as chunks come in, never past n. An idle client that sent only a
+;; header holds 64 KB, not :max-body, and the copying stays linear (each byte
+;; is moved at most twice on average) rather than fill!'s copy of every unread
+;; byte on every chunk.
+(def ^:private body-initial-capacity 65536)
+
+(defn- grown-capacity
+  "The capacity a body buffer of `cap` bytes grows to so that `need` bytes fit:
+  at least double, never past `n`."
+  [cap need n]
+  (min n (max need (* 2 cap))))
+
 (defn read-body!
   "Next `n` body bytes, remainder left buffered. Returns the body byte-array, or
   :eof (peer closed with < n bytes) / :timeout (the fill's deadline passed
-  first) / :too-large (n > max-body)."
-  [rdr n max-body]
-  (if (> n max-body)
-    :too-large
-    (loop []
-      (if (>= (avail rdr) n)
-        (take! rdr n)
-        (let [r (fill! rdr)]
-          (if (keyword? r) r (recur)))))))            ; :eof or :timeout
+  first) / :too-large (n > max-body). A body larger than the buffer is filled
+  in place as chunks arrive, in a buffer that grows with the bytes received."
+  [{:keys [fill buf pos] :as rdr} n max-body]
+  (cond
+    (> n max-body)      :too-large
+    (>= (avail rdr) n)  (take! rdr n)
+    :else
+    (let [have (avail rdr)
+          out  (byte-array (min n (max have body-initial-capacity)))]
+      (System/arraycopy @buf @pos out 0 have)
+      (advance! rdr have)                          ; drops the fully read buffer
+      (loop [out out off have]
+        (if (= off n)
+          out                                      ; capacity reached n exactly
+          (let [chunk (fill)]
+            (if (keyword? chunk)
+              chunk                                ; :eof or :timeout
+              (let [nb   (alength chunk)
+                    want (min nb (- n off))
+                    need (+ off want)
+                    out  (if (> need (alength out))
+                           (let [bigger (byte-array (grown-capacity (alength out) need n))]
+                             (System/arraycopy out 0 bigger 0 off)
+                             bigger)
+                           out)]
+                (System/arraycopy chunk 0 out off want)
+                (when (< want nb)                  ; the overrun is the next request's
+                  (reset! buf chunk)
+                  (reset! pos want))
+                (recur out need)))))))))
 
 ;; ---- chunked request bodies (F.1) -----------------------------------------
 ;; The limits ring-chez-adapter uses. A body may spend more wire bytes on

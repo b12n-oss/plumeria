@@ -18,6 +18,8 @@
 ;; Loopback unless :host says otherwise, so a server is only reachable from the
 ;; network when asked to be.
 (def ^:const HOST "127.0.0.1")
+;; run-server's default port, as ring-chez-adapter and most Ring adapters use.
+(def ^:const PORT 3000)
 (def ^:const MAX-HEAD 65536)
 (def ^:const MAX-BODY (* 10 1024 1024))
 (def ^:const IDLE-MS 15000)
@@ -138,19 +140,19 @@
   like a failed write instead of escaping the connection fiber."
   ([send! in n] (pump! send! in n nil))
   ([send! ^java.io.InputStream in n on-read-error]
-  (let [buf (byte-array WRITE-SLICE)]
-    (loop [sent 0]
-      (if (>= sent n)
-        true
-        (let [r (try (.read in buf 0 (int (min WRITE-SLICE (- n sent))))
-                     (catch java.io.IOException e
-                       (when on-read-error (on-read-error e))
-                       -1))]
-          (if (pos? r)
-            (let [out (byte-array r)]
-              (System/arraycopy buf 0 out 0 r)
-              (and (send! out) (recur (+ sent r))))
-            false)))))))
+   (let [buf (byte-array WRITE-SLICE)]
+     (loop [sent 0]
+       (if (>= sent n)
+         true
+         (let [r (try (.read in buf 0 (int (min WRITE-SLICE (- n sent))))
+                      (catch java.io.IOException e
+                        (when on-read-error (on-read-error e))
+                        -1))]
+           (if (pos? r)
+             (let [out (byte-array r)]
+               (System/arraycopy buf 0 out 0 r)
+               (and (send! out) (recur (+ sent r))))
+             false)))))))
 
 (defn- write-file!
   "Write a response whose :body is a java.io.File: the header block with the
@@ -523,6 +525,46 @@
         (try (serve-connection id entry handler opts server)
              (catch Exception _ (drop!)))))))
 
+(defn- start-server!
+  "Bind `port` on (:host opts) and serve each connection with `handler` on its
+  own fiber (the body of http-listen). Answers the server handle
+  {:port <bound port> :host <interface> :stop <stop fn>}; http-listen hands out
+  the :stop alone, run-server the whole handle."
+  [port handler opts]
+  (let [opts   (merge {:host HOST :max-head MAX-HEAD :max-body MAX-BODY :idle-ms IDLE-MS
+                       :request-ms REQUEST-MS :max-requests MAX-REQUESTS
+                       :write-ms WRITE-MS :max-connections MAX-CONNECTIONS
+                       :drain-ms DRAIN-MS :on-error default-on-error
+                       :stream-body nil :max-stream-body MAX-STREAM-BODY
+                       :body-read-ms BODY-READ-MS :trusted-proxies nil} opts)
+        ;; parsed before binding, so a bad entry throws with no port taken
+        opts   (assoc opts ::proxy-ranges (proxy/trusted-ranges (:trusted-proxies opts)))
+        ss     (socket/listen! (:host opts) port)
+        server {:conns (atom {}) :stopping (atom false)}
+        ids    (atom 0)]
+    (start-reaper! server opts)
+    (fib/spawn
+     (fn []
+       (loop [backoff ACCEPT-BACKOFF-MS]
+         (let [client (socket/accept! ss)]
+           (cond
+             (nil? client) nil                 ; the listener closed: stop! ran
+             ;; out of fds, or a connection aborted before we took it: wait and
+             ;; retry rather than end the loop (H.14). The pending connection
+             ;; stays in the kernel backlog until an accept succeeds.
+             (= :failed client)
+             (do (report! opts {:type :accept-failed :backoff-ms backoff})
+                 (Thread/sleep backoff)
+                 (recur (min ACCEPT-BACKOFF-MAX-MS (* 2 backoff))))
+             :else
+             (do (admit! client ids handler opts server)
+                 (recur ACCEPT-BACKOFF-MS)))))))
+    {:port (socket/bound-port ss)
+     :host (:host opts)
+     :stop (fn stop!
+             ([] (stop! (:drain-ms opts)))
+             ([drain-ms] (drain! ss server drain-ms)))}))
+
 (defn http-listen
   "Listen on `port` and serve each connection with (handler req) on its own
   fiber, keep-alive by HTTP/1.1 rules. `opts` may set :host (the interface to
@@ -556,35 +598,23 @@
   then closes whatever is left. It blocks until then and answers true when
   every connection finished in time."
   ([port handler] (http-listen port handler {}))
-  ([port handler opts]
-   (let [opts   (merge {:host HOST :max-head MAX-HEAD :max-body MAX-BODY :idle-ms IDLE-MS
-                        :request-ms REQUEST-MS :max-requests MAX-REQUESTS
-                        :write-ms WRITE-MS :max-connections MAX-CONNECTIONS
-                        :drain-ms DRAIN-MS :on-error default-on-error
-                        :stream-body nil :max-stream-body MAX-STREAM-BODY
-                        :body-read-ms BODY-READ-MS :trusted-proxies nil} opts)
-         ;; parsed before binding, so a bad entry throws with no port taken
-         opts   (assoc opts ::proxy-ranges (proxy/trusted-ranges (:trusted-proxies opts)))
-         ss     (socket/listen! (:host opts) port)
-         server {:conns (atom {}) :stopping (atom false)}
-         ids    (atom 0)]
-     (start-reaper! server opts)
-     (fib/spawn
-      (fn []
-        (loop [backoff ACCEPT-BACKOFF-MS]
-          (let [client (socket/accept! ss)]
-            (cond
-              (nil? client) nil                 ; the listener closed: stop! ran
-              ;; out of fds, or a connection aborted before we took it: wait and
-              ;; retry rather than end the loop (H.14). The pending connection
-              ;; stays in the kernel backlog until an accept succeeds.
-              (= :failed client)
-              (do (report! opts {:type :accept-failed :backoff-ms backoff})
-                  (Thread/sleep backoff)
-                  (recur (min ACCEPT-BACKOFF-MAX-MS (* 2 backoff))))
-              :else
-              (do (admit! client ids handler opts server)
-                  (recur ACCEPT-BACKOFF-MS)))))))
-     (fn stop!
-       ([] (stop! (:drain-ms opts)))
-       ([drain-ms] (drain! ss server drain-ms))))))
+  ([port handler opts] (:stop (start-server! port handler opts))))
+
+(defn run-server
+  "The Ring-adapter shape of http-listen: (run-server handler opts) binds and
+  serves `handler` as http-listen does, with the port in the map. `opts` is
+  http-listen's option map (see its docstring) plus :port, default 3000; a
+  :port of 0 takes any free port. Answers at once with a handle, a plain map
+  {:port :host :stop}: :port is the port actually bound, :host the interface,
+  and ((:stop h)) is the same call as (stop-server h)."
+  ([handler] (run-server handler {}))
+  ([handler opts] (start-server! (get opts :port PORT) handler (dissoc opts :port))))
+
+(defn stop-server
+  "Stop the server behind `handle` (from run-server): stops accepting, closes
+  idle connections, lets in-flight requests finish for up to `drain-ms`
+  (default :drain-ms) and closes the rest. Blocks until then and answers true
+  when every connection finished in time. Safe to call again: once every
+  connection has finished, a further stop answers true at once."
+  ([handle] ((:stop handle)))
+  ([handle drain-ms] ((:stop handle) drain-ms)))

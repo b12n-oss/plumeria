@@ -41,6 +41,12 @@
     (is (= 20 (count (filter true? ok))))
     (socket/close! ss)))
 
+(deftest bound-port-reports-the-kernel-chosen-port
+  (let [ss (socket/listen! "127.0.0.1" 0)]
+    (is (pos? (socket/bound-port ss)))
+    (is (= (.getLocalPort ss) (socket/bound-port ss)))
+    (socket/close! ss)))
+
 (deftest read-returns-exactly-the-bytes-sent
   ;; more than one READ-CHUNK: every read! answers a byte array holding exactly
   ;; what arrived, so the concatenation equals the payload

@@ -72,3 +72,9 @@
   [^Socket s]
   (try (.getLocalPort s)
        (catch Exception _ -1)))
+
+(defn bound-port
+  "The port a listener is bound to, or -1 on any failure."
+  [^ServerSocket ss]
+  (try (.getLocalPort ss)
+       (catch Exception _ -1)))
