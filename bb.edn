@@ -11,6 +11,7 @@
 ;;   bb smoke           end-to-end curl gate  (=> HTTP-SMOKE OK)
 ;;   bb leak-check      200-request RSS-stability spot-check
 ;;   bb emfile-check    the server keeps accepting after running out of fds (H.14)
+;;   bb bench           ab matrix vs minimal Undertow/Jetty (benchmark/README.md)
 ;;   bb serve           run the demo hello server on :18090 (Ctrl-C to stop)
 ;;   bb eval "(+ 1 2)"  evaluate a Jolt form
 ;;   bb repl            start a Jolt REPL with this project on the path
@@ -130,6 +131,14 @@
                                        "bash" "script/emfile-check.sh")]
              (System/exit exit)))}
 
+  bench
+  {:doc "ab matrix: plumeria vs minimal Undertow/Jetty (RCA=<ring-chez checkout> adds it). See benchmark/README.md."
+   :task (do
+           (check-jolt!)
+           (let [{:keys [exit]} (shell {:extra-env {"JOLT" jolt} :continue true}
+                                       "bash" "benchmark/run.sh")]
+             (System/exit exit)))}
+
   ;; ─────────────────────────────── Run / dev ───────────────────────────────
 
   serve
@@ -159,7 +168,7 @@
                line   (fn [t] (println (format "  bb %-11s %s" t (brief t))))
                groups [["Verify"     ["doctor"]]
                        ["Test"       ["test"]]
-                       ["HTTP"       ["smoke" "leak-check" "emfile-check" "serve"]]
+                       ["HTTP"       ["smoke" "leak-check" "emfile-check" "bench" "serve"]]
                        ["Dev"        ["eval" "repl"]]
                        ["Info"       ["info"]]]]
            (doseq [[title names] groups]
