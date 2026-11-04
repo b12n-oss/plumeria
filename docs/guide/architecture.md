@@ -17,6 +17,7 @@ flowchart TD
     json["plumeria.json<br/>minimal JSON encode/decode"]
     response["plumeria.response<br/>HTTP/1.1 response renderer (+ json helper)"]
     router["plumeria.router<br/>routes-as-data dispatch + path params + *catch-all, 404/405 on miss"]
+    gzip["plumeria.gzip<br/>wrap-gzip: Ring middleware, gzip for buffered and streamed bodies"]
     core["plumeria.core<br/>http-listen / run-server: accept loop + a fiber per connection"]
 
     socket --> conn --> core
@@ -24,11 +25,18 @@ flowchart TD
     parse --> proxy --> core
     json --> response --> core
     router -.->|handler| core
+    response --> gzip -.->|wraps the handler| core
 ```
 
 Each layer only touches the one below it. Only `socket` touches `java.net`;
 `core` orchestrates `conn` (framing), `parse`, and `response`, and serves any
-handler, including one built by `router`.
+handler, including one built by `router`. `gzip` sits outside the server: it
+is middleware around the handler, and it turns each body into one of the same
+kind (bytes, an `InputStream`, a `:stream` fn), so `core` writes and closes a
+compressed body exactly as it would the original. Every compressor it opens
+holds native zlib memory and is ended on every path: at the end of the body,
+on a throw, on a client that hangs up, and when `core` closes an `InputStream`
+body it never read (a HEAD).
 
 ## Concurrency model
 
