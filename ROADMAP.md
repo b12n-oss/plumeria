@@ -20,7 +20,7 @@ failure hook). Details are in each entry below.
 2. What other servers ship and plumeria doesn't: `F.12` streamed request bodies
    (done), `F.6` WebSocket, `F.13` a Ring adapter entry point
    (sync half done), `F.13b` async handlers, `F.14` gzip, `F.15` static files with caching and
-   ranges, `F.16` cookies, `F.17` multipart.
+   ranges, `F.16` cookies (done), `F.17` multipart.
 3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS,
    `F.18` request logging and metrics.
 
@@ -352,13 +352,17 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   `Range`/`206` for media and resumed downloads. Ring's `file-response` runs
   once `jolt-lang/time` provides `java.util.Locale` (see `F.16`), but it has no
   `ETag` or ranges, so plumeria still needs its own for those.
-- [ ] **`F.16` · Cookies.** `ring.middleware.cookies` fails to load on Jolt
-  core because it has no `java.util.Locale`. `jolt-lang/time` provides one
-  (RFC 0014 `:jolt/provides`), and with it as a dep the middleware loads, parses
-  `Cookie` and renders `Set-Cookie` with a `ZonedDateTime` `:expires` and a
-  `Duration` `:max-age` (checked 2026-11-04 on jolt 0.8.23; ring 1.15 itself
-  takes no `java.util.Date`). So this is a documented dependency plus a `ring_compat_test`
-  case, not a parser.
+- [x] **`F.16` · Cookies.** (done 2026-11-04) `ring.middleware.cookies` and
+  `ring.middleware.session` need `java.util.Locale`, which Jolt core lacks and
+  `jolt-lang/time` provides (RFC 0014 `:jolt/provides`). It is a documented
+  dependency for users, in plumeria's `:test` alias only, and no library code
+  changed. `ring_compat_test` pins it over a real server: a `Cookie` header
+  parsed into `:cookies`; two `Set-Cookie` lines with `Max-Age`, `Path`,
+  `HttpOnly`, a `ZonedDateTime` `:expires` and a value with `=` and a space
+  round-tripping through ring's codec; two client `Cookie` lines (joined with
+  `,` by plumeria) giving two cookies; and a memory-store session over two
+  connections. A `java.util.Date` `:expires` fails on the JVM too, since ring
+  1.15 extends its date protocol to `ZonedDateTime` only.
 - [ ] **`F.17` · Multipart form uploads.** Ring's multipart middleware needs a
   library that doesn't run on Jolt. Write a parser over `F.12`'s streamed body
   (`:stream-body`, done);

@@ -148,13 +148,27 @@ depend on ring-core; add it to your own `deps.edn`:
                          :git/sha "1b2bdf11bcd057720141124e5f33c6f3e2a46790"}}}
 ```
 
-Anything that needs `java.util.Locale` fails on Jolt core, which has none. That
-rules out `ring.middleware.cookies` and `ring.util.response/file-response`
-until `jolt-lang/time`, which provides one, is tried with them (`F.16` in the
-ROADMAP); return a
-`java.io.File` as the `:body` instead. Because repeated request headers are
-joined with `","`, a client that sends several `Cookie` lines gives a handler
-one comma-joined value.
+**Cookies and sessions.** `ring.middleware.cookies` and
+`ring.middleware.session` need `java.util.Locale`, which Jolt core doesn't
+have. [jolt-lang/time](https://github.com/jolt-lang/time) provides one, so add
+it next to ring-core:
+
+```clojure
+io.github.jolt-lang/time {:git/url "https://github.com/jolt-lang/time.git"
+                          :git/sha "2c58d9c709a25d80608757c3026f4c656a994ef1"}
+```
+
+With it, both work against a real server (`ring_compat_test`): `:cookies` is
+parsed from the request, each response cookie goes out as its own `Set-Cookie`
+line, `:expires` takes a `java.time.ZonedDateTime` (ring 1.15 doesn't take a
+`java.util.Date`, on the JVM either) and `:max-age` an int or a `Duration`,
+and the default memory session store keeps a session across connections. A
+client that sends several `Cookie` lines gets them joined with `","`, which
+ring's parser splits back into separate cookies.
+
+`ring.util.response/file-response` also needs `java.util.Locale` and loads
+with jolt-lang/time too, but plumeria doesn't test it; returning a
+`java.io.File` as the `:body` needs nothing extra.
 
 ## Run it
 
