@@ -100,3 +100,131 @@
       (str/blank? vary)                     "Accept-Encoding"
       (some #{"*" "accept-encoding"} tokens) vary
       :else                                 (str vary ", Accept-Encoding"))))
+
+;; ---- response headers (Ring header names may be in any case) ----
+
+(defn- hkey
+  "The key in `headers` whose lower-cased name is `lc`, or nil."
+  [headers lc]
+  (some (fn [k] (when (= lc (str/lower-case (str k))) k)) (keys headers)))
+
+(defn- hget [headers lc] (when-let [k (hkey headers lc)] (get headers k)))
+
+(defn- hdissoc [headers lc] (if-let [k (hkey headers lc)] (dissoc headers k) headers))
+
+(defn- hupdate
+  "Set header `lc` to (f old-value), under its existing key, else under `canonical`."
+  [headers lc canonical f]
+  (let [k (or (hkey headers lc) canonical)]
+    (assoc (or headers {}) k (f (get headers k)))))
+
+;; ---- compressors ----
+
+;; compressors created and not yet ended; each one holds a native zlib stream
+(def ^:private live (atom 0))
+
+(defn open-compressors
+  "How many compressors this middleware has created and not yet ended. Each
+  holds native zlib memory, so after every response settles this returns to
+  what it was. A diagnostic, and what the tests check."
+  []
+  @live)
+
+(def ^:private ^:const SLICE 65536)
+
+(defn- end-compressor!
+  "Close `gz` (ending its native stream) and count it ended. Never throws."
+  [^java.util.zip.GZIPOutputStream gz]
+  (try (.close gz) (catch Exception _ nil))
+  (swap! live dec)
+  nil)
+
+(defn- gzip-bytes
+  "`b` gzipped whole. The input goes to zlib in 64 KB slices, never as one
+  write: a zlib call is C, which jolt's preemption can't interrupt, so one
+  slice is the longest the carrier is held."
+  ^bytes [^bytes b]
+  (let [n  (alength b)
+        bo (java.io.ByteArrayOutputStream. (int (max 64 (quot n 4))))
+        gz (java.util.zip.GZIPOutputStream. bo)]
+    (swap! live inc)
+    (try
+      (loop [off 0]
+        (when (< off n)
+          (.write gz b off (min SLICE (- n off)))
+          (recur (+ off SLICE))))
+      (.finish gz)
+      (finally (end-compressor! gz)))
+    (.toByteArray bo)))
+
+;; ---- the middleware ----
+
+(defn- compressor-for
+  "A fn that turns `resp` into its compressed form (body or :stream replaced),
+  or nil when the body isn't one this middleware handles."
+  [resp min-size]
+  (let [body (:body resp)]
+    (cond
+      (or (string? body) (bytes? body))
+      (let [b (if (string? body) (.getBytes ^String body "UTF-8") body)]
+        (when (>= (alength ^bytes b) min-size)
+          (fn [] (assoc resp :body (gzip-bytes b)))))
+      :else nil)))
+
+(defn- bodyless-or-partial? [status]
+  (or (<= 100 status 199) (= 204 status) (= 206 status) (= 304 status)))
+
+(defn- strip-request-etags [req]
+  (reduce (fn [req h] (if (get-in req [:headers h]) (update-in req [:headers h] strip-gz-etags) req))
+          req ["if-none-match" "if-match"]))
+
+(defn- with-vary [resp] (update resp :headers hupdate "vary" "Vary" merge-vary))
+
+(defn- with-gz-etag [resp]
+  (if (hkey (:headers resp) "etag")
+    (update resp :headers hupdate "etag" "ETag" (fn [v] (gz-etag (str v))))
+    resp))
+
+(defn- gzip-response
+  [req resp accepted? {:keys [min-size compressible? compress?]}]
+  (let [hs        (:headers resp)
+        status    (or (:status resp) 200)
+        encoded?  (some? (hkey hs "content-encoding"))
+        no-xform? (str/includes? (str/lower-case (str (hget hs "cache-control"))) "no-transform")]
+    (cond
+      (not (compress? req resp)) resp
+      (= 304 status)
+      (if (and accepted? (not encoded?) (not no-xform?)) (-> resp with-gz-etag with-vary) resp)
+      (or (bodyless-or-partial? status) encoded? no-xform?
+          (not (compressible? (some-> (hget hs "content-type") str))))
+      resp
+      :else
+      (if-let [compress (compressor-for resp min-size)]
+        (if accepted?
+          (-> (compress)
+              (update :headers hdissoc "content-length")
+              (update :headers hupdate "content-encoding" "Content-Encoding" (constantly "gzip"))
+              with-gz-etag
+              with-vary)
+          (with-vary resp))
+        resp))))
+
+(defn wrap-gzip
+  "Ring middleware: gzip the response when the client accepts it. Options:
+  :min-size (default 1024): a String or byte[] body shorter than this many
+    bytes goes out as is (a stream is always compressed);
+  :compressible? (default compressible?): a fn of the Content-Type value;
+  :compress? (default always): (fn [request response] bool), false leaves
+    the response untouched; the BREACH opt-out.
+  A response is compressed only when its status isn't 1xx, 204, 206 or 304,
+  it has no Content-Encoding, Cache-Control doesn't say no-transform, and the
+  type is compressible. Any response that could be compressed gets Vary:
+  Accept-Encoding. A 304 for a gzip client gets the -gz ETag a compressed 200
+  would have carried."
+  ([handler] (wrap-gzip handler {}))
+  ([handler opts]
+   (let [opts (merge {:min-size 1024 :compressible? compressible? :compress? (constantly true)} opts)]
+     (fn [req]
+       (let [accepted? (accepts-gzip? (get-in req [:headers "accept-encoding"]))
+             resp      (handler (if accepted? (strip-request-etags req) req))]
+         (if (map? resp) (gzip-response req resp accepted? opts) resp))))))
