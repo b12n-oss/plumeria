@@ -81,6 +81,10 @@ A request runs all five, so about 46 us of single-core work; with ten
 connections spread over several carriers that is consistent with the 44 us
 of 1/throughput the `ka c=10` cell measures.
 
+After the P.3 pass (same date, same jolt): `analyze` 11.60 us in place of
+the first three rows (parse-head 5.62, frame-body 6.75, connection-tokens
+4.69 as separate views), `render-bytes` 3.47, `dropped-headers` 1.04.
+
 ## Ephemeral ports: read a `plain` failure here before blaming the server
 
 In `plain` mode every request is its own connection and the server closes it,
@@ -158,3 +162,10 @@ What the table says:
 `POST /upload-buffered`, read whole through `read-body!` (the P.2 path),
 0.901 to 0.913 s. Both POSTs are bounded by curl's send and the 64 KB socket
 reads; the buffered one was 2.3 to 2.5 s before `P.2`.
+
+**After P.3** (2026-11-04, same host, load under 4, plumeria alone, two
+back-to-back rounds against `main` at `1472160`): `ka c=10` 17.8-20.1k on
+`main`, 24.8-27.6k after; `ka c=100` 20.2-20.8k on `main`, 25.5-26.3k after,
+p99 29-36 ms down to 18-21 ms. The bare `jolt.socket` + fibers floor
+measured 42-45k in the same rounds. 32 MB GET and POST cells unchanged
+(GET 0.019-0.026 s, POST 0.88-0.91 s streamed and buffered).
