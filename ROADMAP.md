@@ -378,14 +378,24 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   lands at about 3k req/s; on keep-alive plumeria does 22.7k at c=10 and
   18.2k at c=100 against 55-63k for the JVM references, 43.6k for ring-chez
   `:threads` and 17.7k for ring-chez `:fibers`. Full table and reading in
-  `benchmark/README.md`. `jolt-lang/jolt#1318` (one-step socket writes)
-  shipped in jolt 0.8.22: 32 MB GET 8.73 s → 0.03 s, 32 MB POST 12.0 s →
-  0.9 s after `P.2`.
-- [ ] **`P.3` · The keep-alive request path costs ~44 us.** `P.1`'s numbers:
-  a kept-alive request costs plumeria about 44 us at c=10 against 23 us for
-  ring-chez `:threads` (handler on a worker thread) and 17 us on the JVM;
-  ring-chez `:fibers`, handler on the fiber like plumeria, is in the same
-  band. Profile the path with `jolt.profile` (jolt ≥ 0.8.23's execution
+  `benchmark/README.md`, with a caveat that this host's plain and JVM
+  keep-alive figures sit well under ring-chez's published same-class numbers,
+  so only rows from one run compare. The BIG cells track the 32 MB GET
+  (0.03 s since jolt 0.8.22's one-step socket writes, 8.73 s before), the
+  streamed POST (F.12) and the buffered POST (P.2) separately. The ports are
+  fixed (8080-8083) so the cells match ring-chez's; the runner refuses a port
+  that already has a listener and kills only the listeners it started.
+- [ ] **`P.3` · The keep-alive request path: ~44 us of server time per
+  request.** `P.1`'s numbers, read as 1/throughput at c=10 (ten connections
+  over several carriers, so not a per-request latency): about 44 us for
+  plumeria against 23 us for ring-chez `:threads` (handler on a worker
+  thread) and 17 us on the JVM; ring-chez `:fibers`, handler on the fiber
+  like plumeria, measures 57 us at c=10 and the same ~58 us as plumeria at
+  c=100. Micro-measured 2026-11-04: `parse-header-line` 2.3 us per header
+  (`ows-trim` is a regex replace), `bare-eol?` 5.5 us (`nth` on a string per
+  char), `frame-body` re-splits and re-parses the head `parse-head` already
+  parsed (~20 us for the two together on a 4-header request), `render` 7 us
+  (`safe-header?` runs a regex per header). About 28 of the 44 us. Profile the path with `jolt.profile` (jolt ≥ 0.8.23's execution
   profiler) on a keep-alive run: `socket/read!`'s 64 KB allocation per read,
   `parse-head`'s string decode and header split, `response/render`'s string
   building, `arm-window!` and the registry atoms are the candidates. Also

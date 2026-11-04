@@ -48,16 +48,41 @@ PROBE="$ROOT/benchmark/probes/plain-drop-probe.py"
 RCA_LABEL="ring-chez-${RCA_STRATEGY}"
 # `mktemp -t PREFIX` is the BSD spelling and GNU reads it as a template, so a
 # full template under TMPDIR is the spelling both accept.
-UNDERTOW_LOG="$(mktemp "${TMPDIR:-/tmp}/undertow-bench.XXXXXX")"
-JETTY_LOG="$(mktemp "${TMPDIR:-/tmp}/jetty-bench.XXXXXX")"
-PLUMERIA_LOG="$(mktemp "${TMPDIR:-/tmp}/plumeria-bench.XXXXXX")"
-RCA_LOG="$(mktemp "${TMPDIR:-/tmp}/ring-chez-bench.XXXXXX")"
+LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/plumeria-bench.XXXXXX")"
+UNDERTOW_LOG="$LOG_DIR/undertow.log"
+JETTY_LOG="$LOG_DIR/jetty.log"
+PLUMERIA_LOG="$LOG_DIR/plumeria.log"
+RCA_LOG="$LOG_DIR/ring-chez.log"
 UNDERTOW_PID=""
 JETTY_PID=""
 PLUMERIA_PID=""
 RCA_PID=""
+BIG_FILE=""
+STARTED=0                        # set after preflight: only then are the ports ours to kill
 
 wants() { case " $SERVERS " in *" $1 "*) return 0;; *) return 1;; esac; }
+
+# Fixed ports, so a cell is comparable with ring-chez's table. A port that
+# already has a listener is refused up front: otherwise the bench server fails
+# to bind, wait_up's curl is answered by the stranger, and the matrix measures
+# (and cleanup later kills) the wrong program.
+listener_pids() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null || true; }
+
+preflight() {
+  local name port busy=0
+  for name in undertow jetty plumeria rca; do
+    wants "$name" || continue
+    case "$name" in
+      undertow) port="$UNDERTOW_PORT";; jetty) port="$JETTY_PORT";;
+      plumeria) port="$PLUMERIA_PORT";; rca) port="$RCA_PORT";;
+    esac
+    if [ -n "$(listener_pids "$port")" ]; then
+      echo "port $port ($name) already has a listener (pid $(listener_pids "$port" | tr '\n' ' ')); refusing to run" >&2
+      busy=1
+    fi
+  done
+  [ "$busy" = 0 ] || exit 2
+}
 
 log_for_port() {
   case "$1" in
@@ -108,8 +133,14 @@ diagnose() { # port mode
   return 0
 }
 
+# Only listeners: after preflight, a listener on one of our ports is a server
+# this script started (the JVM ones are grandchildren of the subshell, so the
+# PID kill above doesn't reach them). A client socket that happens to use the
+# port number is never touched.
 kill_port() {
-  lsof -ti tcp:"$1" 2>/dev/null | xargs kill 2>/dev/null || true
+  local pids
+  pids="$(listener_pids "$1")"
+  [ -n "$pids" ] && kill $pids 2>/dev/null || true
 }
 
 cleanup() {
@@ -117,13 +148,16 @@ cleanup() {
   [ -n "$JETTY_PID" ] && kill "$JETTY_PID" 2>/dev/null || true
   [ -n "$PLUMERIA_PID" ] && kill "$PLUMERIA_PID" 2>/dev/null || true
   [ -n "$RCA_PID" ] && kill "$RCA_PID" 2>/dev/null || true
-  kill_port "$UNDERTOW_PORT"
-  kill_port "$JETTY_PORT"
-  kill_port "$PLUMERIA_PORT"
-  kill_port "$RCA_PORT"
-  rm -f "${BIG_FILE:-}"
+  if [ "$STARTED" = 1 ]; then
+    kill_port "$UNDERTOW_PORT"
+    kill_port "$JETTY_PORT"
+    kill_port "$PLUMERIA_PORT"
+    kill_port "$RCA_PORT"
+  fi
+  [ -n "$BIG_FILE" ] && rm -f "$BIG_FILE" || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
 
 wait_up() { # port label logfile
   local port="$1" label="$2" log="$3" i
@@ -205,21 +239,46 @@ run_ab() { # label port mode c [path]   (mode: plain|ka)
   fi
 }
 
-# The large-transfer cells (plumeria only: the references don't serve /big or
-# /upload): three timed curls each of a 32 MB GET and a 32 MB POST.
-run_big() { # label port
-  local label="$1" port="$2" i t
+# The large-transfer cells (plumeria only: the references don't serve these
+# routes): three timed curls each of a 32 MB GET /big, a 32 MB POST /upload
+# (a streamed body, F.12) and a 32 MB POST /upload-buffered (read whole before
+# the handler, the P.2 path). A non-200, a short body or a failed curl prints
+# FAILED with what came back instead of a timing.
+BIG_BYTES=33554432
+big_get() { # label port
+  local label="$1" port="$2" i out code size t
   for i in 1 2 3; do
-    t=$(curl -s -m 120 -o /dev/null -w '%{time_total}' "http://127.0.0.1:$port/big")
-    printf '%-18s %-5s %-6s %10ss\n' "$label" "GET" "32MB" "$t"
-  done
-  for i in 1 2 3; do
-    t=$(curl -s -m 120 -o /dev/null --data-binary @"$BIG_FILE" -w '%{time_total}' "http://127.0.0.1:$port/upload")
-    printf '%-18s %-5s %-6s %10ss\n' "$label" "POST" "32MB" "$t"
+    out=$(curl -s -m 120 -o /dev/null -w '%{http_code} %{size_download} %{time_total}' "http://127.0.0.1:$port/big" 2>&1) || out="000 0 curl-exit-$?"
+    read -r code size t <<<"$out"
+    if [ "$code" = "200" ] && [ "$size" = "$BIG_BYTES" ]; then
+      printf '%-18s %-5s %-16s %10ss\n' "$label" "GET" "/big 32MB" "$t"
+    else
+      printf '%-18s %-5s %-16s %10s  <- FAILED: %s\n' "$label" "GET" "/big 32MB" "" "$out"
+    fi
   done
 }
+big_post() { # label port path
+  local label="$1" port="$2" path="$3" i out body code t
+  for i in 1 2 3; do
+    out=$(curl -s -m 120 --data-binary @"$BIG_FILE" -w '\n%{http_code} %{time_total}' "http://127.0.0.1:$port$path" 2>&1) || out="$(printf '\n000 curl-exit-%s' "$?")"
+    body="$(head -n1 <<<"$out")"
+    read -r code t <<<"$(tail -n1 <<<"$out")"
+    if [ "$code" = "200" ] && [ "$body" = "count $BIG_BYTES" ]; then
+      printf '%-18s %-5s %-16s %10ss\n' "$label" "POST" "$path 32MB" "$t"
+    else
+      printf '%-18s %-5s %-16s %10s  <- FAILED: %s %s\n' "$label" "POST" "$path 32MB" "" "$code" "$(head -c 80 <<<"$body")"
+    fi
+  done
+}
+run_big() { # label port
+  big_get "$1" "$2"
+  big_post "$1" "$2" /upload
+  big_post "$1" "$2" /upload-buffered
+}
 
-echo "n=$N  c_list='$C_LIST'  servers='$SERVERS'${RCA:+  rca=$RCA ($RCA_STRATEGY)}"
+echo "n=$N  c_list='$C_LIST'  servers='$SERVERS'${RCA:+  rca=$RCA ($RCA_STRATEGY)}  logs=$LOG_DIR"
+preflight
+STARTED=1
 
 PORTS=""
 if wants undertow; then
@@ -280,7 +339,7 @@ fi
 
 if [ -n "${BIG:-}" ] && wants plumeria; then
   echo
-  echo "--- 32 MB GET /big and POST /upload (plumeria; three timed curls each) ---"
+  echo "--- 32 MB GET /big, POST /upload (streamed), POST /upload-buffered (plumeria; three timed curls each) ---"
   BIG_FILE="$(mktemp "${TMPDIR:-/tmp}/plumeria-32m.XXXXXX")"
   dd if=/dev/zero of="$BIG_FILE" bs=1048576 count=32 2>/dev/null
   run_big plumeria "$PLUMERIA_PORT"
