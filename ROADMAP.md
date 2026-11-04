@@ -16,7 +16,7 @@ already ships WebSocket, gzip, multipart, static files, a reverse proxy and a
 failure hook). Details are in each entry below.
 
 1. Small and urgent: `H.15` (done), `F.9` (done), `F.10` (done),
-   `F.11` (done), `P.1` a benchmark.
+   `F.11` (done), `P.1` a benchmark (done).
 2. What other servers ship and plumeria doesn't: `F.12` streamed request bodies
    (done), `F.6` WebSocket, `F.13` a Ring adapter entry point
    (sync half done), `F.13b` async handlers, `F.14` gzip, `F.15` static files with caching and
@@ -368,11 +368,40 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
 
 ## Performance
 
-- [ ] **`P.1` · Benchmark.** Match ring-chez-adapter's `ab` setup (plus `wrk`)
-  so a claim about speed has numbers behind it. `jolt-lang/jolt#1318` (one-step
-  socket writes) shipped in jolt 0.8.22; re-measured 2026-11-04 on 0.8.23 over
-  loopback: 32 MB GET 8.73 s → 0.03 s, 4 MB POST 1.22 s → 0.14 s, 32 MB POST
-  12.0 s → 2.7 s. The POST gap is `P.2`.
+- [x] **`P.1` · Benchmark.** (done 2026-11-04) `bb bench` runs
+  ring-chez-adapter's `ab` matrix (plain and keep-alive, c=10 and c=100,
+  `/plaintext` and `/json`, TIME_WAIT settle, a raw-socket drop probe on a
+  failed cell) against minimal Undertow and Jetty references in
+  `benchmark/`, and against ring-chez itself with `RCA=<checkout>`;
+  `BIG=1` adds 32 MB GET and POST cells. First findings (M-series Mac, jolt
+  0.8.23 nightly, `-n 10000`): `plain` is the connect cost and every server
+  lands at about 3k req/s; on keep-alive plumeria does 22.7k at c=10 and
+  18.2k at c=100 against 55-63k for the JVM references, 43.6k for ring-chez
+  `:threads` and 17.7k for ring-chez `:fibers`. Full table and reading in
+  `benchmark/README.md`, with a caveat that this host's plain and JVM
+  keep-alive figures sit well under ring-chez's published same-class numbers,
+  so only rows from one run compare. The BIG cells track the 32 MB GET
+  (0.03 s since jolt 0.8.22's one-step socket writes, 8.73 s before), the
+  streamed POST (F.12) and the buffered POST (P.2) separately. The ports are
+  fixed (8080-8083) so the cells match ring-chez's; the runner refuses a port
+  that already has a listener and kills only the listeners it started.
+- [ ] **`P.3` · The keep-alive request path: ~44 us of server time per
+  request.** `P.1`'s numbers, read as 1/throughput at c=10 (ten connections
+  over several carriers, so not a per-request latency): about 44 us for
+  plumeria against 23 us for ring-chez `:threads` (handler on a worker
+  thread) and 17 us on the JVM; ring-chez `:fibers`, handler on the fiber
+  like plumeria, measures 57 us at c=10 and the same ~58 us as plumeria at
+  c=100. Micro-measured 2026-11-04: `parse-header-line` 2.3 us per header
+  (`ows-trim` is a regex replace), `bare-eol?` 5.5 us (`nth` on a string per
+  char), `frame-body` re-splits and re-parses the head `parse-head` already
+  parsed (~20 us for the two together on a 4-header request), `render` 7 us
+  (`safe-header?` runs a regex per header). About 28 of the 44 us. Profile the path with `jolt.profile` (jolt ≥ 0.8.23's execution
+  profiler) on a keep-alive run: `socket/read!`'s 64 KB allocation per read,
+  `parse-head`'s string decode and header split, `response/render`'s string
+  building, `arm-window!` and the registry atoms are the candidates. Also
+  decide the `:max-requests` default: 100 closes every hundredth keep-alive
+  connection (1% reconnects in the `ka=` column); the JVM adapters have no
+  cap.
 - [x] **`P.2` · Buffered body reads copy quadratically.** (done 2026-11-04)
   `conn/fill!` copies every unread byte into a fresh buffer on each 64 KB fill,
   so a 32 MB Content-Length body did about 8 GB of memcpy before the handler

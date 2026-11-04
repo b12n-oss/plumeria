@@ -163,6 +163,7 @@ bb test          # run the test suite   (bb test socket -> just one ns)
 bb smoke         # end-to-end curl gate  => HTTP-SMOKE OK (covers keep-alive reuse)
 bb leak-check    # 200-request RSS-stability spot-check
 bb emfile-check  # still accepting after running out of fds (H.14)
+bb bench         # ab matrix vs minimal Undertow/Jetty (and ring-chez-adapter with RCA=…); benchmark/README.md
 bb serve         # run the demo server on :18090
 bb tasks         # list everything       (bb info -> grouped cheat-sheet)
 ```
