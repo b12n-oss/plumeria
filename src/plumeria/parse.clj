@@ -16,12 +16,27 @@
       (<= 97 (int ch) 122)    ; a-z
       (contains? tchar-specials ch)))
 
+(defn- token-string?
+  "True for a non-empty string of tchars (RFC 9110 §5.6.2 token), by index over
+  the String rather than a char seq: it runs for every header name of every
+  request."
+  [^String s]
+  (let [n (.length s)]
+    (and (pos? n)
+         (loop [i 0]
+           (or (= i n)
+               (and (tchar? (.charAt s i)) (recur (inc i))))))))
+
 (defn- ows-trim
   "Strip OWS, SP and HTAB only (RFC 9110 §5.6.3), from both ends of `s`.
   str/trim also strips VT, FF and other controls, which would let
   `chunked<VT>` or `5<VT>` frame a body a front proxy reads differently."
-  [s]
-  (str/replace s #"^[ \t]+|[ \t]+$" ""))
+  [^String s]
+  (let [n   (.length s)
+        ows (fn [i] (let [c (.charAt s i)] (or (= c \space) (= c \tab))))
+        b   (loop [i 0] (if (and (< i n) (ows i)) (recur (inc i)) i))
+        e   (loop [j n] (if (and (> j b) (ows (dec j))) (recur (dec j)) j))]
+    (if (and (zero? b) (= e n)) s (.substring s b e))))
 
 (defn- parse-header-line
   "Parse one header line into [lowercased-field-name, OWS-trimmed field-value].
@@ -38,14 +53,18 @@
     (if (nil? c)
       :invalid
       (let [name (subs l 0 c)]
-        (if (and (seq name) (every? tchar? name))
+        (if (token-string? name)
           [(str/lower-case name) (ows-trim (subs l (inc c)))]
           :invalid)))))
 
-(def ^:private version-re
+(defn- http-version?
   "RFC 9112 §2.3 HTTP-version = HTTP-name \"/\" DIGIT \".\" DIGIT, HTTP-name
-  case-sensitive."
-  (re-pattern "HTTP/[0-9][.][0-9]"))
+  case-sensitive, checked by index."
+  [^String v]
+  (let [digit? (fn [i] (let [c (int (.charAt v i))] (<= 48 c 57)))]
+    (and (= 8 (.length v))
+         (.startsWith v "HTTP/")
+         (digit? 5) (= \. (.charAt v 6)) (digit? 7))))
 
 (def ^:private supported-versions #{"HTTP/1.0" "HTTP/1.1"})
 
@@ -60,9 +79,9 @@
       (let [method (subs line 0 sp1)
             target (subs line (inc sp1) sp2)
             version (subs line (inc sp2))]
-        (when (and (seq method) (every? tchar? method)
+        (when (and (token-string? method)
                    (seq target)
-                   (re-matches version-re version))
+                   (http-version? version))
           [method target version])))))
 
 (defn split-target
@@ -71,9 +90,11 @@
   target (case-insensitive http:// or https://) is reduced to its path, an empty
   path becoming \"/\" (for origin-form too: \"?x\" gives [\"/\" \"x\"])."
   [target]
-  (let [abs?   (re-find (re-pattern "^(?i)https?://") target)
-        target (if abs?
-                 (let [rest-of (subs target (count abs?))
+  (let [^String target target
+        abs-n  (cond (.regionMatches target true 0 "http://" 0 7)  7
+                     (.regionMatches target true 0 "https://" 0 8) 8)
+        target (if abs-n
+                 (let [rest-of (subs target abs-n)
                        i       (str/index-of rest-of "/")
                        q       (str/index-of rest-of "?")]
                    (cond (and i (or (nil? q) (< i q))) (subs rest-of i)
@@ -157,17 +178,17 @@
   LF) or a bare LF (an LF not part of a CRLF pair) — a line-terminator smuggling
   vector (RFC 9112 §2.2). One O(n) pass: CRLF pairs are skipped, so any CR without
   a following LF, or any LF reached directly, is bare."
-  [s]
-  (let [n (count s)]
+  [^String s]
+  (let [n (.length s)]
     (loop [i 0]
       (if (>= i n)
         false
-        (let [ch (nth s i)]
+        (let [ch (int (.charAt s i))]
           (cond
-            (= ch \return) (if (and (< (inc i) n) (= (nth s (inc i)) \newline))
-                             (recur (+ i 2))
-                             true)
-            (= ch \newline) true
+            (= ch 13) (if (and (< (inc i) n) (= 10 (int (.charAt s (inc i)))))
+                        (recur (+ i 2))
+                        true)
+            (= ch 10) true
             :else (recur (inc i))))))))
 
 (defn- frame-chunked
@@ -188,7 +209,7 @@
     (cond
       cl?                                          {:reject 400}
       (= "HTTP/1.0" version)                       {:reject 400}
-      (some (fn [c] (or (= "" c) (not-every? tchar? c))) codings)
+      (some (fn [c] (not (token-string? c))) codings)
       {:reject 400}                                ; empty, or not a token
       (not= "chunked" (last codings))              {:reject 400}
       (< 1 (count (filter #{"chunked"} codings)))  {:reject 400}

@@ -190,5 +190,18 @@
   (is (= {:chunked true} (parse/frame-body "POST / HTTP/1.1\r\nTransfer-Encoding: \tchunked\t")))
   (is (= {:length 5} (parse/frame-body "POST / HTTP/1.1\r\nContent-Length: \t5 "))))
 
+;; P.3 pins: the loop rewrites of ows-trim, bare-eol? and split-target must
+;; answer exactly as the regex/nth versions did
+(deftest ows-trim-edges
+  (is (= "" (get-in (parse/parse-head "GET / HTTP/1.1\r\nX: \t ") [:headers "x"])))
+  (is (= "a\u000Bb" (get-in (parse/parse-head "GET / HTTP/1.1\r\nX:  a\u000Bb\t") [:headers "x"]))))
+
+(deftest bare-cr-at-end-rejects
+  (is (= {:reject 400} (parse/frame-body "GET / HTTP/1.1\r\nHost: x\r"))))
+
+(deftest absolute-form-any-case
+  (is (= ["/p" "q"] (parse/split-target "HtTpS://h/p?q")))
+  (is (= ["/" nil] (parse/split-target "HTTP://h"))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.parse-test)]
   (when (pos? (+ fail error)) (System/exit 1)))
