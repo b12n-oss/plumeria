@@ -47,7 +47,8 @@ Written in **Clojure on the Jolt runtime (Chez Scheme)**, not the JVM.
 flowchart TD
     socket["plumeria.socket<br/>listen! / accept! / read! / write! / close! over jolt.socket"]
     conn["plumeria.conn<br/>per-connection buffered reader (complete-request framing)"]
-    parse["plumeria.parse<br/>pure request parser (request line + headers + body)"]
+    parse["plumeria.parse<br/>pure request-head parser (request line + headers + body framing)"]
+    proxy["plumeria.proxy<br/>:trusted-proxies, Forwarded / X-Forwarded-*"]
     json["plumeria.json<br/>minimal JSON encode/decode"]
     response["plumeria.response<br/>pure HTTP/1.1 response renderer (+ json helper)"]
     router["plumeria.router<br/>routes-as-data dispatch + path params + *catch-all, 404/405 on miss"]
@@ -55,6 +56,7 @@ flowchart TD
 
     socket --> conn --> core
     parse --> core
+    parse --> proxy --> core
     json --> response --> core
     router -.->|handler| core
 ```
@@ -146,8 +148,10 @@ depend on ring-core; add it to your own `deps.edn`:
                          :git/sha "1b2bdf11bcd057720141124e5f33c6f3e2a46790"}}}
 ```
 
-Anything that needs `java.util.Locale` fails on Jolt today. That rules out
-`ring.middleware.cookies` and `ring.util.response/file-response`; return a
+Anything that needs `java.util.Locale` fails on Jolt core, which has none. That
+rules out `ring.middleware.cookies` and `ring.util.response/file-response`
+until `jolt-lang/time`, which provides one, is tried with them (`F.16` in the
+ROADMAP); return a
 `java.io.File` as the `:body` instead. Because repeated request headers are
 joined with `","`, a client that sends several `Cookie` lines gives a handler
 one comma-joined value.
@@ -164,6 +168,7 @@ bb smoke         # end-to-end curl gate  => HTTP-SMOKE OK (covers keep-alive reu
 bb leak-check    # 200-request RSS-stability spot-check
 bb emfile-check  # still accepting after running out of fds (H.14)
 bb bench         # ab matrix vs minimal Undertow/Jetty (and ring-chez-adapter with RCA=…); benchmark/README.md
+bb bench-micro   # the request parser and renderer, microseconds per call
 bb serve         # run the demo server on :18090
 bb tasks         # list everything       (bb info -> grouped cheat-sheet)
 ```
@@ -188,6 +193,25 @@ done
 JOLT_PWD="$PWD" JOLT_QUIET=1 jolt -A:test run "$PWD/test/plumeria/ring_compat_test.clj"
 ```
 </details>
+
+## Performance
+
+`bb bench` runs `ab` against plumeria and minimal Undertow and Jetty servers,
+all on the same bare handler (`benchmark/README.md` has the method and the
+caveats). On one M-series Mac, keep-alive, one run (2026-11-04):
+
+| | c=10 | c=100 |
+|---|---:|---:|
+| undertow | 69.3k req/s | 69.5k req/s |
+| jetty | 68.3k req/s | 71.3k req/s |
+| plumeria | 28.3k req/s | 29.2k req/s |
+
+That machine caps new connections at about 3k/s for every server, so the
+non-keep-alive cells there measure the host, not the servers. A 32 MB GET
+takes about 0.025 s over loopback. A 32 MB POST takes 0.9 s, bound by jolt's
+socket read; on a jolt build with the fix in jolt-lang/jolt#1503 it takes
+0.025 to 0.037 s. `bb bench-micro` times the request parser and renderer on
+their own.
 
 ## Not yet (deferred to follow-on work)
 
@@ -232,7 +256,10 @@ Two clocks bound each connection. Waiting for a request's first byte is bounded
 by `:idle-ms` (15 s by default), and running out closes the connection without a
 response. From the first byte, the rest of the head and the whole body must
 arrive within `:request-ms` (30 s by default), or the client gets `408`. So a
-client that drips one byte at a time can't hold a connection open.
+client that drips one byte at a time can't hold a connection open. A kept-alive
+connection serves at most `:max-requests` requests (1000 by default, nginx's
+`keepalive_requests`), and the response that reaches the cap carries
+`Connection: close`.
 
 Responses are checked on the way out. A `HEAD` request gets the headers a GET
 would get and no body (a handler that skips building the body can set

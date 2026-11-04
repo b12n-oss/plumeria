@@ -22,7 +22,7 @@ If you use [Babashka](https://babashka.org/), `bb doctor` checks that your
 
 ```sh
 cd plumeria
-bb test                              # all 14 namespaces
+bb test                              # all 18 namespaces
 bb test socket                       # just one
 ```
 
@@ -33,7 +33,7 @@ pulls ring-core (a test-only git dep) and needs `-A:test`; `bb test` adds that
 flag for you.
 
 ```sh
-for t in socket parse request response conn json router keepalive framing stream body sse lifecycle error; do
+for t in socket parse request response conn json router proxy keepalive framing chunked stream-body stream body sse lifecycle error; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
 # ring_compat pulls ring-core, a test-only git dep, so it runs with -A:test
@@ -94,7 +94,9 @@ the Ring-adapter shape of the same server: it answers a handle whose `:port` is
 the port actually bound (`{:port 0}` takes any free one) and `stop-server`
 stops it. `http-listen` takes an opts map
 (`{:host :max-head :max-body :idle-ms :request-ms :max-requests :write-ms
-:max-connections :drain-ms}`) to tune the defaults. It binds `127.0.0.1` unless
+:max-connections :drain-ms :stream-body :max-stream-body :body-read-ms
+:trusted-proxies :on-error}`) to tune the defaults; the README and
+`http-listen`'s docstring say what each does. It binds `127.0.0.1` unless
 `:host` says otherwise, so pass `{:host "0.0.0.0"}` to serve other machines. It returns at once with a
 stop fn. Calling it stops accepting, lets in-flight requests finish, closes
 idle connections, and returns `true` once they're all gone (or `false` if some
