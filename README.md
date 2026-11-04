@@ -166,9 +166,10 @@ and the default memory session store keeps a session across connections. A
 client that sends several `Cookie` lines gets them joined with `","`, which
 ring's parser splits back into separate cookies.
 
-`ring.util.response/file-response` also needs `java.util.Locale` and loads
-with jolt-lang/time too, but plumeria doesn't test it; returning a
-`java.io.File` as the `:body` needs nothing extra.
+`ring.util.response` loads without it, but `file-response` needs
+`java.util.Locale` when called (for its `Last-Modified` date). With
+jolt-lang/time it answers `200` with `Last-Modified`, checked by hand and not
+tested here. Returning a `java.io.File` as the `:body` needs nothing extra.
 
 ## Run it
 

@@ -137,6 +137,7 @@
     (is (some #{"set-cookie: m=x"} lines))
     (doseq [part ["Max-Age=60" "Path=/" "HttpOnly" "Expires=Tue, 01 Jan 2030 00:00:00 GMT"]]
       (is (and n (str/includes? n part)) (str part " in " n)))
+    ;; ring encodes the value (a%3Db+c); decoding it here checks the encoding
     (is (= "a=b c" (some->> n (re-find #"set-cookie: n=([^;]+);") second codec/form-decode-str)))))
 
 (deftest two-cookie-lines-give-two-cookies

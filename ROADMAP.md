@@ -359,7 +359,7 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   changed. `ring_compat_test` pins it over a real server: a `Cookie` header
   parsed into `:cookies`; two `Set-Cookie` lines with `Max-Age`, `Path`,
   `HttpOnly`, a `ZonedDateTime` `:expires` and a value with `=` and a space
-  round-tripping through ring's codec; two client `Cookie` lines (joined with
+  that ring encodes as `a%3Db+c`; two client `Cookie` lines (joined with
   `,` by plumeria) giving two cookies; and a memory-store session over two
   connections. A `java.util.Date` `:expires` fails on the JVM too, since ring
   1.15 extends its date protocol to `ZonedDateTime` only.
