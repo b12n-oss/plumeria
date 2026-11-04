@@ -62,6 +62,25 @@ table). `DIAGNOSE=0` skips it.
 non-200, a short body or a failed curl prints `FAILED` in place of a timing.
 The references don't serve those routes.
 
+## Micro
+
+`bb bench-micro` (`benchmark/micro.clj`) times the parser and renderer on the
+exact head ab sends with `-k`, warmed, microseconds per call. `run.sh` says
+how fast a whole request is; this says where the time goes. Baseline
+(2026-11-04, jolt v0.8.23-320 nightly, before the P.3 work):
+
+| fn | us per call |
+|---|---:|
+| `parse/parse-head` | 10.57 |
+| `parse/frame-body` | 18.77 |
+| `parse/connection-tokens` | 9.73 |
+| `response/render-bytes` | 5.86 |
+| `response/dropped-headers` | 1.62 |
+
+A request runs all five, so about 46 us of single-core work; with ten
+connections spread over several carriers that is consistent with the 44 us
+of 1/throughput the `ka c=10` cell measures.
+
 ## Ephemeral ports: read a `plain` failure here before blaming the server
 
 In `plain` mode every request is its own connection and the server closes it,
