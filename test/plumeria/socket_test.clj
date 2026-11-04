@@ -6,7 +6,8 @@
   (:require [clojure.test :refer [deftest is run-tests]]
             [plumeria.socket :as socket]
             [plumeria.test-client :as client]
-            [jolt.fibers :as fib])
+            [jolt.fibers :as fib]
+            [jolt.profile :as prof])
   (:import (java.net ServerSocket)))
 
 (defn- echo-server
@@ -45,6 +46,48 @@
   (let [ss (socket/listen! "127.0.0.1" 0)]
     (is (pos? (socket/bound-port ss)))
     (is (= (.getLocalPort ss) (socket/bound-port ss)))
+    (socket/close! ss)))
+
+(deftest read-into-a-reused-buffer-answers-fresh-arrays
+  ;; P.3: a connection reads through one buffer of its own; each read! still
+  ;; answers a new array holding exactly what arrived, never the buffer itself,
+  ;; so a reader that keeps an earlier chunk doesn't see it overwritten
+  (let [ss      (socket/listen! "127.0.0.1" 0)
+        c       (client/connect "127.0.0.1" (.getLocalPort ss))
+        srv     (socket/accept! ss)
+        buf     (byte-array 65536)
+        payload (byte-array (map #(unchecked-byte (mod % 251)) (range 200000)))]
+    (doto (.getOutputStream c) (.write payload) (.flush))
+    (client/close c)
+    (let [chunks (loop [acc []]
+                   (let [r (socket/read! srv 2000 buf)]
+                     (if (bytes? r) (recur (conj acc r)) acc)))
+          got    (into [] cat chunks)]
+      (is (every? #(not (identical? buf %)) chunks))
+      (is (= (count payload) (count got)))
+      (is (= (vec payload) got) "earlier chunks were not overwritten by later reads"))
+    (socket/close! srv)
+    (socket/close! ss)))
+
+(deftest a-small-read-allocates-for-what-arrived
+  ;; P.3: jolt's InputStream.read(b off len) allocates `len` bytes of native
+  ;; memory per call, so asking for the whole 64 KB buffer cost 64 KB of heap
+  ;; and ~8 us on every request. read! asks for what is there (at least 4 KB)
+  (let [ss  (socket/listen! "127.0.0.1" 0)
+        c   (client/connect "127.0.0.1" (.getLocalPort ss))
+        srv (socket/accept! ss)
+        buf (byte-array 65536)
+        msg (byte-array 120)
+        out (.getOutputStream c)
+        one (fn [] (.write out msg) (.flush out) (socket/read! srv 1000 buf))]
+    (dotimes [_ 200] (one))                               ; warm
+    (let [m (prof/measure (dotimes [_ 200] (one)))]
+      ;; the measure includes the client's write and jolt's per-call recv work
+      ;; (~6 KB for even a 128-byte read); a whole-buffer read is ~72 KB
+      (is (< (/ (:allocated-bytes m) 200) 32768)
+          (str "bytes allocated per 120-byte read: " (quot (:allocated-bytes m) 200))))
+    (client/close c)
+    (socket/close! srv)
     (socket/close! ss)))
 
 (deftest read-returns-exactly-the-bytes-sent

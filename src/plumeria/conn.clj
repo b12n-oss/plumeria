@@ -122,11 +122,12 @@
   peer closed."
   ([client] (reader (fn [] (socket/read! client))))
   ([client window]
+   (let [buf (byte-array socket/READ-CHUNK)]           ; one read buffer per connection
    (reader (fn []
              (if-let [d (window-deadline @window)]
                (let [left (- d (now-ms))]
                  (if (pos? left)
-                   (let [r (socket/read! client left)]
+                   (let [r (socket/read! client left buf)]
                      (cond
                        (bytes? r)
                        (do (when-not (:started-at @window)
@@ -135,7 +136,7 @@
                        (>= (now-ms) d) :timeout
                        :else :eof))
                    :timeout))
-               (socket/read! client))))))
+               (socket/read! client 0 buf)))))))
 
 (defn buffered?
   "True when bytes of a next request are already buffered (pipelined)."
