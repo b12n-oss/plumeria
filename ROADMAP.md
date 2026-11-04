@@ -40,11 +40,11 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   with an `sse` Server-Sent Events helper. Requests and responses are
   Ring-shaped (`F.8`): handlers get `:request-method`, `:uri` and an
   `InputStream` `:body`, and may return a `File`, `InputStream` or seq body.
-- **Tooling** — `clojure.test` suite (15 namespaces via `bb test`), a `curl`
+- **Tooling** — `clojure.test` suite (18 namespaces via `bb test`), a `curl`
   smoke gate, a leak spot-check, and the `bb` task runner. A GitHub Actions
   workflow (`.github/workflows/ci.yml`) runs `bb doctor`, `bb test`, `bb smoke`
   and `bb emfile-check` on Ubuntu (epoll) and macOS (kqueue) with jolt pinned
-  to 0.8.21, through `jlt-commons/setup-jolt`. Since 2026-10-12 it runs only
+  to 0.8.23, through `jlt-commons/setup-jolt`. Since 2026-10-12 it runs only
   when started by hand (`gh workflow run ci.yml`), to save runner minutes while
   the repo is private; the automatic PR and `main` triggers come back when it
   goes public.
@@ -155,8 +155,10 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   write that makes no progress, not a long download: `jolt.socket` copies
   each array into native memory byte by byte (about 4 MB/s, measured
   2026-10-08), so a whole-response deadline would cut off a healthy client
-  fetching a large body. `lifecycle_test` covers a stalled reader and a slow
-  reader that keeps reading.
+  fetching a large body. Since jolt 0.8.22 (jolt#1318) the copy is one step
+  and the throughput note is history; the per-slice deadline stays, since it
+  bounds progress, not length. `lifecycle_test` covers a stalled reader and a
+  slow reader that keeps reading.
 - [x] **`H.13` · Connection cap and graceful shutdown.** (done 2026-10-08)
   Past `:max-connections` (default 1024) open at once, a new connection gets
   `503` and is closed; a client that already sent its request may see a reset
@@ -275,8 +277,9 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   matches the Ring keys and percent-decodes `:path-params` (a bad escape is
   `400`). `ring_compat_test` runs `wrap-params` and `wrap-keyword-params` from
   ring-core 1.15.3 against a real server; ring-core is a test-only dep.
-  Caveats: Jolt has no `java.util.Locale`, so `ring.middleware.cookies` and
-  `ring.util.response/file-response` fail to load or run; the body is still
+  Caveats: Jolt core has no `java.util.Locale`, so `ring.middleware.cookies` and
+  `ring.util.response/file-response` fail to load or run without
+  `jolt-lang/time` (see `F.16`); the body is still
   read whole before the handler runs (`:max-body` is unchanged); a `File` is
   read with `FileInputStream` on the connection fiber, a short blocking
   local-disk read. Design: kept outside this repo.
@@ -340,12 +343,16 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
 - [ ] **`F.14` · gzip.** Middleware that compresses a response when the client
   accepts it. Jolt's `java.util.zip.GZIPOutputStream` works (checked on 0.8.21).
 - [ ] **`F.15` · Static files.** `ETag`/`Last-Modified` with `304`, and
-  `Range`/`206` for media and resumed downloads. Ring's `file-response` doesn't
-  run on Jolt (no `java.util.Locale`), so plumeria needs its own.
-- [ ] **`F.16` · Cookies.** `ring.middleware.cookies` fails to load because
-  Jolt has no `java.util.Locale` (still true on 0.8.21). A minimal `Locale` in
-  Jolt fixes it for every Ring library; try that upstream before writing a
-  plumeria cookie parser.
+  `Range`/`206` for media and resumed downloads. Ring's `file-response` runs
+  once `jolt-lang/time` provides `java.util.Locale` (see `F.16`), but it has no
+  `ETag` or ranges, so plumeria still needs its own for those.
+- [ ] **`F.16` · Cookies.** `ring.middleware.cookies` fails to load on Jolt
+  core because it has no `java.util.Locale`. `jolt-lang/time` provides one
+  (RFC 0014 `:jolt/provides`), and with it as a dep the middleware loads, parses
+  `Cookie` and renders `Set-Cookie` with a `ZonedDateTime` `:expires` and a
+  `Duration` `:max-age` (checked 2026-11-04 on jolt 0.8.23; ring 1.15 itself
+  takes no `java.util.Date`). So this is a documented dependency plus a `ring_compat_test`
+  case, not a parser.
 - [ ] **`F.17` · Multipart form uploads.** Ring's multipart middleware needs a
   library that doesn't run on Jolt. Write a parser over `F.12`'s streamed body
   (`:stream-body`, done);
@@ -356,10 +363,19 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
 ## Performance
 
 - [ ] **`P.1` · Benchmark.** Match ring-chez-adapter's `ab` setup (plus `wrk`)
-  so a claim about speed has numbers behind it. Run it after
-  `jolt-lang/jolt#1318` (one-step socket writes) is released, then re-measure
-  large GET/POST bodies and drop the "byte by byte" note above `deadline-writer`
-  in `core.clj`.
+  so a claim about speed has numbers behind it. `jolt-lang/jolt#1318` (one-step
+  socket writes) shipped in jolt 0.8.22; re-measured 2026-11-04 on 0.8.23 over
+  loopback: 32 MB GET 8.73 s → 0.03 s, 4 MB POST 1.22 s → 0.14 s, 32 MB POST
+  12.0 s → 2.7 s. The POST gap is `P.2`.
+- [ ] **`P.2` · Buffered body reads copy quadratically.** `conn/fill!`
+  allocates a fresh buffer and copies every unread byte on each fill (64 KB
+  reads), so a 32 MB Content-Length body does about 8 GB of memcpy before the
+  handler runs: the same 512-fill pattern alone takes 1.5 s in isolation,
+  against 0.03 s for the same bytes going out (0.8.23, 2026-11-04). `read-body!` knows
+  `n`, so it can size the body once and fill straight into it; the head and
+  chunked paths can grow geometrically. `Arrays/copyOf` is still 1.2 ms per
+  64 KB on 0.8.23 against 13 µs for `byte-array` + `System/arraycopy`, so keep
+  the latter (and report the former upstream).
 
 ## Bigger track — the actor kernel (Layer B)
 

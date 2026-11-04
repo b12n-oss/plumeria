@@ -159,9 +159,8 @@ park a write forever once the kernel buffers fill. Every write goes out in
 connection's registry entry. One reaper fiber per server closes any socket
 whose slice has run past it, and closing a socket wakes the write parked on
 it, which then answers `false`. The deadline is per slice rather than per
-response because `jolt.socket` copies each array into native memory one byte
-at a time, roughly 4 MB/s, so a deadline on the whole response would cut off
-a healthy client fetching a large body.
+response so that a healthy but slow client fetching a large body isn't cut
+off by a clock on the whole response: `:write-ms` bounds progress, not length.
 
 ### Stopping
 

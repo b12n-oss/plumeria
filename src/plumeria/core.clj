@@ -211,9 +211,11 @@
 ;; stamping a deadline in the connection's registry entry, and one reaper fiber
 ;; per server closes a socket whose slice has run past it; closing wakes the
 ;; parked write, which then answers false. So :write-ms bounds a write that
-;; makes no progress, not a long download: jolt.socket copies each array into
-;; native memory byte by byte (about 4 MB/s on an M1 Pro, 2026-10-08), so a
-;; whole-body deadline would cut off a healthy client fetching a large body.
+;; makes no progress, not a long download: a whole-body deadline would cut off
+;; a healthy but slow client fetching a large body. (Until jolt 0.8.22 the copy
+;; into native memory was itself the bottleneck, one byte at a time at about
+;; 4 MB/s; jolt#1318 made it one step, and a 32 MB GET over loopback takes
+;; 0.03 s on 0.8.23, measured 2026-11-04.)
 
 (defn- deadline-writer
   "A (fn [bytes]) that writes like socket/write! (true/false), WRITE-SLICE
