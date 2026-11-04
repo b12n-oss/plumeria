@@ -127,6 +127,27 @@
       (is (str/ends-with? resp "\r\n\r\nrouted body"))
       (is (= 4 (count (re-seq #"HTTP/1\.1 " resp)))))))
 
+;; :max-requests caps the requests one connection serves; the response that
+;; reaches it closes. The default is 1000 (nginx's keepalive_requests): 100
+;; closed one connection in a hundred under a keep-alive load.
+(defn- pipelined-responses [opts n]
+  (let [srv (http/run-server (fn [_] {:status 200 :body "ok"}) (merge {:port 0} opts))
+        fd  (client/connect "127.0.0.1" (:port srv))]
+    (try
+      (client/set-recv-timeout! fd 5000)
+      (client/send! fd (apply str (repeat n "GET / HTTP/1.1\r\nHost: x\r\n\r\n")))
+      (count (re-seq #"HTTP/1\.1 200" (client/recv-all fd)))
+      (finally (client/close fd) (http/stop-server srv)))))
+
+(deftest max-requests-closes-at-the-cap
+  (is (= 3 (pipelined-responses {:max-requests 3} 10))))
+
+(deftest default-max-requests-is-1000
+  (is (= 1000 http/MAX-REQUESTS))
+  (is (= 150 (pipelined-responses {} 150)))
+  ;; the 1000th response closes; the one after it never gets a reply
+  (is (= 1000 (pipelined-responses {} 1001))))
+
 ;; ALWAYS exit (the server future never returns) — 0 on success, 1 on failure.
 (let [{:keys [fail error]} (run-tests 'plumeria.keepalive-test)]
   (System/exit (if (pos? (+ fail error)) 1 0)))

@@ -107,61 +107,69 @@ expire, is in ring-chez-adapter's `benchmark/README.md`.
 One run per cell, after the TIME_WAIT entries from the cell before had
 drained (no settle ran out). `N=10000` rather than ring-chez's 20000 because
 stock macOS's port table can't hold a 20000-request `plain` cell (above).
-ring-chez-adapter at its `36ac49d` checkout.
+ring-chez-adapter at its `fa0674e` checkout (v0.8.0). plumeria at P.3 plus
+the `:max-requests` default of 1000. The host's load average was 4 to 5
+through the run, so read the rows against each other.
 
 **Host caveat.** This machine measures every server's `plain` cells at about
-3k req/s, undertow included (3.2k, twice), where ring-chez's README reports
-22 to 26k for undertow, 19 to 26k for jetty and 16k for its own adapter on an
-M-series Mac with the same `ab` setup; its keep-alive JVM cells are 65 to
-110k against 49 to 63k here. Something on this host caps connects at about
-3k/s and runs the rest slower too. So rows in this table compare with each
-other, not with ring-chez's table, and the `plain` column says nothing about
-the servers.
+3k req/s, undertow included, where ring-chez's README reports 22 to 26k for
+undertow, 19 to 26k for jetty and 16k for its own adapter on an M-series Mac
+with the same `ab` setup. Something on this host caps connects at about 3k/s.
+So rows in this table compare with each other, not with ring-chez's table,
+and the `plain` column says nothing about the servers. The JVM keep-alive
+cells moved from 55-63k in the first run of this table to 68-71k here with
+no change to them, which is how much the host itself varies.
 
 | server | plain c=10 | ka c=10 | plain c=100 | ka c=100 |
 |---|---:|---:|---:|---:|
-| undertow | 3.2k | 57.4k | 3.3k | 58.6k |
-| jetty | 3.0k | 55.3k | 3.1k | 62.9k |
-| plumeria | 3.0k | 22.7k | 3.0k | 18.2k |
-| ring-chez `:threads` | 3.0k | 43.6k | 2.5k | 1.1k |
-| ring-chez `:fibers` | 2.9k | 17.7k | 3.0k | 17.2k |
+| undertow | 3.3k | 69.3k | 3.4k | 69.5k |
+| jetty | 3.3k | 68.3k | 3.3k | 71.3k |
+| plumeria | 3.1k | 28.3k | 3.1k | 29.2k |
+| ring-chez `:threads` | 3.0k | 38.0k | 3.4k | 1.2k |
+| ring-chez `:fibers` | 3.1k | 17.4k | 2.8k | 17.6k |
 
-`/json`, plain: undertow 3.2k / 3.4k, jetty 3.3k / 3.2k, plumeria 3.0k /
-3.0k, ring-chez `:threads` 3.0k / 3.0k (c=10 / c=100; the `:fibers` pass ran
+plumeria alone, re-run at the end: 29.4k and 29.5k (`ka` c=10 / c=100).
+`/json`, plain: undertow 3.4k / 3.1k, jetty 3.1k / 3.3k, plumeria 3.2k /
+3.2k, ring-chez `:threads` 3.3k / 3.3k (c=10 / c=100; the `:fibers` pass ran
 the plaintext cells only). The body is 27 bytes instead of 13 and nothing
 else differs.
 
 What the table says:
 
 - **`plain` is this host's connect ceiling, not the servers.** Every server
-  lands between 2.5k and 3.3k; see the caveat above.
-- **`ka` is where the servers differ, and plumeria is the slow one.** Read as
-  1/throughput at c=10 (ten connections across several carriers, so a budget
-  of server time per request rather than a latency): about 44 us for
-  plumeria (22.7k req/s), 23 us for ring-chez `:threads` (its handler runs on
-  a worker thread), 17 to 18 us for the JVM servers, and 57 us for ring-chez
-  `:fibers`, whose handler runs on the connection fiber as plumeria's does;
-  at c=100 plumeria and ring-chez `:fibers` measure the same 18k. So the
-  per-request path on a fiber (read, head parse, render, write, the deadline
-  bookkeeping) is the cost to look at next: `P.3` in the ROADMAP, with the
-  parser and renderer micro-measured there.
-- **The `ka=` column shows plumeria's `:max-requests` default of 100.** Every
-  hundredth response closes the connection and ab reconnects: 96 and 47 of
-  10000 requests at c=10 and c=100. About 1%, invisible in the req/s, but a
-  cap the JVM references don't have.
-- **ring-chez `:threads` at `ka c=100` is unexplained.** 1.1k req/s with a
-  7.3 s max and 41% of requests reconnecting in the matrix, and 948 req/s,
-  8.8 s max, 39% when re-run alone after a settle. Its README reports 40.8 to
-  43.5k for this cell at the same checkout (its keep-alive retirement fix,
-  `c1cc881`, is in `36ac49d`), and the multi-second maxima look like SYN
-  retransmit backoff on reconnects. Reported as measured, twice, with the
-  cause not established; it is not a plumeria result.
+  lands between 2.8k and 3.4k; see the caveat above.
+- **`ka` is where the servers differ.** Read as 1/throughput at c=10 (ten
+  connections across several carriers, so a budget of server time per
+  request rather than a latency): about 35 us for plumeria (28.3k req/s),
+  26 us for ring-chez `:threads` (its handler runs on a worker thread),
+  14 to 15 us for the JVM servers, and 57 us for ring-chez `:fibers`, whose
+  handler runs on the connection fiber as plumeria's does. In the first run
+  of this table plumeria was 22.7k and 18.2k and level with ring-chez
+  `:fibers` at c=100. The `P.3` pass (parser, renderer, a read buffer per
+  connection; ROADMAP) is that difference.
+- **The `ka=` column now shows the `:max-requests` default of 1000.** 6 of
+  10000 requests reconnected at c=10 and none at c=100; with the old
+  default of 100 it was 96 and 47.
+- **ring-chez `:threads` at `ka c=100` is still unexplained.** 1.2k req/s
+  with a 7.1 s max and 40% of requests reconnecting, as in the first run
+  (1.1k, then 948 req/s re-run alone). Its README reports 40.8 to 43.5k for
+  this cell, and the multi-second maxima look like SYN retransmit backoff on
+  reconnects. Reported as measured, cause not established; it is not a
+  plumeria result.
 
 32 MB over loopback, plumeria only (`BIG=1`), three curls each: `GET /big`
-0.024 to 0.028 s; `POST /upload`, the streamed F.12 path, 0.886 to 0.893 s;
+0.024 to 0.028 s; `POST /upload`, the streamed F.12 path, 0.908 to 0.939 s;
 `POST /upload-buffered`, read whole through `read-body!` (the P.2 path),
-0.901 to 0.913 s. Both POSTs are bounded by curl's send and the 64 KB socket
-reads; the buffered one was 2.3 to 2.5 s before `P.2`.
+0.907 to 0.923 s. Both POSTs are bound by jolt's socket read, which copied
+each 64 KB chunk out one element at a time. The buffered one was 2.3 to 2.5 s
+before `P.2`.
+
+**On a jolt build with the read fix** (jolt-lang/jolt#1503, not yet merged;
+same host and run, plumeria alone): `ka` 29.9k and 28.5k (c=10 / c=100),
+within noise of the stock build, since plumeria already sizes its reads by
+what has arrived. The 32 MB POSTs drop to 0.024-0.027 s streamed and
+0.032-0.037 s read whole, about 30 times faster, and `GET /big` is
+unchanged at 0.018-0.031 s.
 
 **After P.3** (2026-11-04, same host, load under 4, plumeria alone, two
 back-to-back rounds against `main` at `1472160`): `ka c=10` 17.8-20.1k on

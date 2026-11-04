@@ -401,9 +401,13 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   host: `main` 17.8-20.1k (c=10) and 20.2-20.8k (c=100), this pass
   24.8-27.6k and 25.5-26.3k, p99 at c=100 29-36 ms -> 18-21 ms. Short of the
   35k estimate. Next, in measured order: jolt's per-call recv overhead
-  (~6 KB and several us per read, reported upstream), the remaining
-  `str/split`s in `analyze`, and the `:max-requests` default of 100 (1%
-  reconnects; a policy call).
+  (jolt-lang/jolt#1500, fix in #1503: 72 -> 8 KB per small read, and a
+  32 MB POST 0.91 s -> 0.025 s, since each 64 KB read was copied out one
+  element at a time; keep-alive unchanged) and the remaining `str/split`s
+  in `analyze`. The `:max-requests` default went 100 -> 1000 (nginx's
+  `keepalive_requests`): 6 reconnects in 10000 requests instead of 96. The
+  re-run matrix (`benchmark/README.md`) has plumeria at 28.3k / 29.2k on
+  keep-alive against 68-71k for the JVM references on that run.
 
 ## Bigger track — the actor kernel (Layer B)
 
