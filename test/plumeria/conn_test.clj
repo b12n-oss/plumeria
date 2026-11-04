@@ -57,6 +57,24 @@
       (is (= (unchecked-byte 99) (aget rest 35499))))
     (is (= :eof (conn/read-body! r 1 100000)))))
 
+(deftest body-buffer-grows-with-the-bytes-received
+  ;; a Content-Length is a claim: the buffer starts at 64 KB and doubles as
+  ;; bytes arrive, so an idle client that only sent a header reserves 64 KB,
+  ;; not :max-body
+  (let [grow #'conn/grown-capacity]
+    (is (= 131072 (grow 65536 65537 10000000)) "doubles")
+    (is (= 500000 (grow 65536 500000 10000000)) "or jumps to what a big chunk needs")
+    (is (= 70000 (grow 65536 65537 70000)) "never past n")))
+
+(deftest body-grows-to-exactly-n
+  (let [r    (conn/reader (fake (byte-array (repeat 50000 (unchecked-byte 1)))
+                                (byte-array (repeat 50000 (unchecked-byte 2)))))
+        body (conn/read-body! r 100000 200000)]
+    (is (= 100000 (alength body)))
+    (is (= (unchecked-byte 1) (aget body 49999)))
+    (is (= (unchecked-byte 2) (aget body 50000)))
+    (is (= :eof (conn/read-body! r 1 200000)))))
+
 (deftest body-exactly-buffered-takes-the-fast-path
   (let [r (conn/reader (fake (b "G / H\r\n\r\nabc") (b "NEXT")))]
     (conn/read-head! r 8192)
