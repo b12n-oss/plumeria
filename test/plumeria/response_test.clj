@@ -242,5 +242,15 @@
     (is (str/includes? out "s: p\r\ns: q\r\n"))
     (is (not (str/includes? out "s: 1")))))
 
+;; P.3 pin: today's exact output for safe, unsafe, keyword and multi-line
+;; headers and an unknown status, kept by the StringBuilder renderer
+(deftest safe-header-loop-edges
+  (is (= "HTTP/1.1 200 OK\r\nx-a: v\tw\r\nx-c: 7\r\nx-d: 1\r\nx-d: 3\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+         (response/render {:status 200 :headers {"X-A" "v\tw" "X-B" "bad\u007F" "Bad Name" "v" :x-c 7 "X-D" ["1" "2\nx" "3"]}} "close")))
+  (is (= "HTTP/1.1 799 \r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n"
+         (response/render {:status 799 :headers {}} "keep-alive")))
+  (is (= ["x-b" "bad name" "x-d"]
+         (response/dropped-headers {"X-A" "v\tw" "X-B" "bad\u007F" "Bad Name" "v" "X-D" ["1" "2\nx"]}))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.response-test)]
   (when (pos? (+ fail error)) (System/exit 1)))

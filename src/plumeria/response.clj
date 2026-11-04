@@ -23,7 +23,8 @@
   Content-Type: application/json; the sse helper wraps :stream to frame
   Server-Sent Events (Content-Type: text/event-stream)."
   (:require [clojure.string :as str]
-            [plumeria.json :as json]))
+            [plumeria.json :as json]
+            [plumeria.parse :as parse]))
 
 (def ^:private reasons
   {100 "Continue" 101 "Switching Protocols"
@@ -43,29 +44,39 @@
   [status]
   (str "HTTP/1.1 " status " " (get reasons status "") "\r\n"))
 
-(def ^:private field-name-re #"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+;; the status line of every status with a reason phrase, built once (P.3)
+(def ^:private status-lines
+  (into {} (map (fn [s] [s (status-line s)])) (keys reasons)))
+
 
 (defn- safe-header?
   "Whether a response header can go on the wire as given: the name a token
   (RFC 9110 §5.1) and the value free of control characters other than HTAB
   (§5.5). CR and LF could split the response (H.11), so render drops such a
   header, as Igropyr's header-safe? does."
-  [[k v]]
-  (and (re-matches field-name-re k)
-       (not (some (fn [ch] (let [c (int ch)] (or (and (< c 32) (not= c 9)) (= c 127)))) v))))
+  [[^String k ^String v]]
+  (let [nk (.length k) nv (.length v)]
+    (and (pos? nk)
+         (loop [i 0] (or (= i nk) (and (parse/tchar? (.charAt k i)) (recur (inc i)))))
+         (loop [i 0]
+           (or (= i nv)
+               (let [c (int (.charAt v i))]
+                 (and (or (>= c 32) (= c 9)) (not= c 127) (recur (inc i)))))))))
 
 (defn dropped-headers
   "Lower-cased names of the headers in a handler's `headers` that render drops
   at least one line of, because safe-header? refuses it (H.11). Names only: a
   refused value may hold anything, CR and LF included."
   [headers]
-  (->> (or headers {})
-       (keep (fn [[k v]]
-               (let [lc (str/lower-case (if (keyword? k) (name k) (str k)))]
-                 (when-not (every? safe-header? (map (fn [x] [lc (str x)]) (if (sequential? v) v [v])))
-                   lc))))
-       distinct
-       vec))
+  (let [unsafe (fn [[k v]]
+                 (let [lc (str/lower-case (if (keyword? k) (name k) (str k)))]
+                   (when-not (every? (fn [x] (safe-header? [lc (str x)])) (if (sequential? v) v [v]))
+                     lc)))]
+    ;; every response runs this (respond! reports each drop), and almost every
+    ;; response drops nothing: answer [] without building the list (P.3)
+    (if (every? (fn [kv] (nil? (unsafe kv))) headers)
+      []
+      (vec (distinct (keep unsafe headers))))))
 
 (def ^:private framing-names #{"content-length" "transfer-encoding" "connection"})
 
@@ -78,20 +89,35 @@
   entry with the same lower-cased name replaces an earlier one, as long as it
   kept at least one safe line."
   [headers]
-  (->> (or headers {})
-       (keep (fn [[k v]]
-               (let [lc    (str/lower-case (if (keyword? k) (name k) (str k)))
-                     lines (filterv safe-header? (map (fn [x] [lc (str x)]) (if (sequential? v) v [v])))]
-                 (when (seq lines) [lc lines]))))
-       (into {})
-       vals
-       (into [] cat)))
+  ;; reduce into a transient map is what (into {} pairs) did: the same
+  ;; iteration order, and a later lower-cased duplicate replaces the earlier one
+  ;; in place (P.3: the lazy keep/map/vals/cat chain cost 2 us for one header)
+  (let [lines-of (fn [k v]
+                   (let [lc (str/lower-case (if (keyword? k) (name k) (str k)))]
+                     [lc (if (sequential? v)
+                           (into [] (comp (map (fn [x] [lc (str x)])) (filter safe-header?)) v)
+                           (let [pair [lc (str v)]] (if (safe-header? pair) [pair] [])))]))]
+    (cond
+      (empty? headers) []
+      (= 1 (count headers))
+      (let [[k v] (first headers)] (second (lines-of k v)))
+      :else
+      (let [m (persistent!
+               (reduce (fn [m [k v]]
+                            (let [[lc lines] (lines-of k v)]
+                              (if (seq lines) (assoc! m lc lines) m)))
+                          (transient {})
+                          headers))]
+        (into [] cat (vals m))))))
 
 (defn- user-headers
   "header-pairs without the framework's framing names (content-length,
   transfer-encoding, connection): the renderer supplies those itself."
   [headers]
-  (into [] (remove (fn [[k _]] (contains? framing-names k))) (header-pairs headers)))
+  (let [ps (header-pairs headers)]
+    (if (some (fn [[k _]] (contains? framing-names k)) ps)
+      (into [] (remove (fn [[k _]] (contains? framing-names k))) ps)
+      ps)))
 
 (defn bodyless-status?
   "True for a status whose response never has a body (RFC 9110 §15): any 1xx,
@@ -104,10 +130,14 @@
   "Status line, the user's header pairs, the framework's `framing-pairs`, the
   Connection header, and the blank line."
   [status headers framing-pairs connection]
-  (str (status-line status)
-       (apply str (map (fn [[k v]] (str k ": " v "\r\n"))
-                       (concat (user-headers headers) [["connection" connection]] framing-pairs)))
-       "\r\n"))
+  (let [sb   (StringBuilder. 160)
+        line (fn [k v] (-> sb (.append ^String k) (.append ": ") (.append ^String v) (.append "\r\n")))]
+    (.append sb ^String (or (get status-lines status) (status-line status)))
+    (doseq [[k v] (user-headers headers)] (line k v))
+    (line "connection" connection)
+    (doseq [[k v] framing-pairs] (line k v))
+    (.append sb "\r\n")
+    (.toString sb)))
 
 (defn render-head
   "Status line + header block ending in the blank line, no body, for a
