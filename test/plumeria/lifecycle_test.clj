@@ -219,6 +219,32 @@
     (client/close c)
     (stop)))
 
+(deftest run-server-on-port-0-reports-its-port
+  (let [h (http/run-server (fn [_] {:status 200 :body "hi"}) {:port 0})]
+    (is (pos? (:port h)))
+    (is (= "127.0.0.1" (:host h)))
+    (is (fn? (:stop h)))
+    (is (str/includes? (fresh-get (:port h)) "hi"))
+    (is (true? (http/stop-server h)))))
+
+(deftest run-server-defaults-and-stop-server-twice-is-true-both-times
+  ;; default port 3000 is not bound here (it may be taken on a dev box);
+  ;; the option map alone is checked through :port 0 plus a drain-ms arg
+  (let [h (http/run-server (fn [_] {:status 204}) {:port 0})]
+    (is (true? (http/stop-server h 500)))
+    (is (true? (http/stop-server h 500)) "a second stop is a no-op that answers true")))
+
+(deftest run-server-on-a-taken-port-throws
+  (let [h (http/run-server (fn [_] {:status 204}) {:port 0})]
+    (try
+      (is (thrown? Exception (http/run-server (fn [_] {:status 204}) {:port (:port h)})))
+      (finally (http/stop-server h)))))
+
+(deftest http-listen-still-answers-a-stop-fn
+  (let [stop! (http/http-listen 0 (fn [_] {:status 204}))]
+    (is (fn? stop!))
+    (is (true? (stop!)))))
+
 ;; ALWAYS exit: the servers' accept-loop fibers would otherwise keep the
 ;; process alive. 0 on success, 1 on failure.
 (let [{:keys [fail error]} (run-tests 'plumeria.lifecycle-test)]
