@@ -5,6 +5,9 @@
             [plumeria.test-client :as client]
             [ring.middleware.params :refer [wrap-params]]
             [ring.middleware.keyword-params :refer [wrap-keyword-params]]
+            [ring.middleware.cookies :refer [wrap-cookies]]
+            [ring.middleware.session :refer [wrap-session]]
+            [ring.util.codec :as codec]
             [ring.util.response :as response]
             [clojure.edn :as edn]
             [clojure.string :as str])
@@ -38,15 +41,17 @@
              (java.util.Arrays/copyOfRange bs (+ i 4) n)]
             :else (recur (inc i))))))
 
-(defn- exchange
-  "Send raw HTTP request, return response bytes."
-  [req-str]
-  (let [fd (client/connect "127.0.0.1" PORT)]
+(defn- exchange-on
+  "Send raw HTTP request to port, return response bytes."
+  [port req-str]
+  (let [fd (client/connect "127.0.0.1" port)]
     (client/set-recv-timeout! fd 3000)
     (client/send! fd req-str)
     (let [bs (recv-bytes fd)]
       (client/close fd)
       bs)))
+
+(defn- exchange [req-str] (exchange-on PORT req-str))
 
 (defn- handler [req]
   (case (:uri req)
@@ -90,6 +95,62 @@
     (is (str/includes? head "HTTP/1.1 200"))
     (is (str/includes? head (str "content-length: " expected-len)))
     (is (= (alength body) expected-len))))
+
+;; ---- F.16: cookies and sessions, via jolt-lang/time's java.util.Locale ----
+
+(def ^:private cookie-routes
+  {"/cookies" (wrap-cookies
+               (fn [req]
+                 {:status 200
+                  :cookies {"n" {:value "a=b c" :max-age 60 :path "/" :http-only true
+                                 :expires (java.time.ZonedDateTime/of 2030 1 1 0 0 0 0
+                                                                      java.time.ZoneOffset/UTC)}
+                            "m" "x"}
+                  :body (pr-str (:cookies req))}))
+   "/session" (wrap-session
+               (fn [req]
+                 {:status 200
+                  :session {:count (inc (get-in req [:session :count] 0))}
+                  :body (pr-str (:session req))}))})
+
+(def ^:private cookie-server
+  (http/run-server (fn [req] ((cookie-routes (:uri req)) req)) {:port 0}))
+
+(defn- cookie-get [path & header-lines]
+  (let [[head body] (split-response
+                     (exchange-on (:port cookie-server)
+                                  (str "GET " path " HTTP/1.1\r\nHost: localhost\r\n"
+                                       (apply str (map #(str % "\r\n") header-lines))
+                                       "Connection: close\r\n\r\n")))]
+    [head (String. body "UTF-8")]))
+
+(defn- set-cookie-lines [head]
+  (re-seq #"(?m)^set-cookie: [^\r]*" head))
+
+(deftest cookies-parse-and-two-set-cookie-lines
+  (let [[head body] (cookie-get "/cookies" "Cookie: a=1; b=2")
+        lines (set-cookie-lines head)
+        n     (first (filter #(str/starts-with? % "set-cookie: n=") lines))]
+    (is (str/includes? head "HTTP/1.1 200"))
+    (is (= {"a" {:value "1"} "b" {:value "2"}} (edn/read-string body)))
+    (is (= 2 (count lines)) (str "set-cookie lines: " (pr-str lines)))
+    (is (some #{"set-cookie: m=x"} lines))
+    (doseq [part ["Max-Age=60" "Path=/" "HttpOnly" "Expires=Tue, 01 Jan 2030 00:00:00 GMT"]]
+      (is (and n (str/includes? n part)) (str part " in " n)))
+    (is (= "a=b c" (some->> n (re-find #"set-cookie: n=([^;]+);") second codec/form-decode-str)))))
+
+(deftest two-cookie-lines-give-two-cookies
+  ;; plumeria joins repeated header lines with ","; ring's parser splits on it
+  (let [[_ body] (cookie-get "/cookies" "Cookie: a=1" "Cookie: b=2")]
+    (is (= {"a" {:value "1"} "b" {:value "2"}} (edn/read-string body)))))
+
+(deftest session-round-trip-over-two-connections
+  (let [[head1 body1] (cookie-get "/session")
+        sid           (second (re-find #"(?m)^set-cookie: ring-session=([^;\r]+)" head1))
+        [_ body2]     (cookie-get "/session" (str "Cookie: ring-session=" sid))]
+    (is (= "{}" body1))
+    (is (some? sid) head1)
+    (is (= "{:count 1}" body2))))
 
 ;; ALWAYS exit (the server futures never return) - 0 on success, 1 on failure.
 (let [{:keys [fail error]} (run-tests 'plumeria.ring-compat-test)]
