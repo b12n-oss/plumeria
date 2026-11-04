@@ -37,7 +37,8 @@
          ;; System/arraycopy, not Arrays/copyOf: on jolt 0.8.20, warmed up,
          ;; copyOf costs about 1.2 ms per 64 KB and byte-array + arraycopy
          ;; about 4 us (2026-10-09; cold, the first calls run far slower).
-         ;; Still so on 0.8.23: 1.2 ms against 13 us (2026-11-04).
+         ;; Still so on 0.8.23: 1.2 ms against 13 us (2026-11-04; jolt#1495,
+         ;; fixed there by the same block copy arraycopy uses).
          (if (pos? n)
            (let [out (byte-array n)] (System/arraycopy buf 0 out 0 n) out)
            :eof))

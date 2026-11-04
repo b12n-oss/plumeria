@@ -375,7 +375,7 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   `n`, so it can size the body once and fill straight into it; the head and
   chunked paths can grow geometrically. `Arrays/copyOf` is still 1.2 ms per
   64 KB on 0.8.23 against 13 µs for `byte-array` + `System/arraycopy`, so keep
-  the latter (and report the former upstream).
+  the latter until jolt-lang/jolt#1495 (filed 2026-11-04, fix in review) ships.
 
 ## Bigger track — the actor kernel (Layer B)
 
