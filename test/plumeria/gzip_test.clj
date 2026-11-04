@@ -237,6 +237,38 @@
     (is (= {:x 1} (ex-data thrown)))
     (is (= 0 (gzip/open-compressors)))))
 
+;; ---- review fixes ----
+
+(deftest collection-header-values
+  (let [out ((gzip/wrap-gzip (h {:status 200
+                                 :headers {"Content-Type" ["text/plain"] "Vary" ["Origin" "Cookie"]}
+                                 :body text-2000}))
+             gz-req)]
+    (is (= "gzip" (get-in out [:headers "Content-Encoding"])))
+    (is (= ["Origin" "Cookie" "Accept-Encoding"] (get-in out [:headers "Vary"]))))
+  (let [out ((gzip/wrap-gzip (h {:status 200 :headers {"Content-Type" "text/plain" "Vary" ["Origin"]}
+                                 :body text-2000}))
+             plain-req)]
+    (is (= ["Origin" "Accept-Encoding"] (get-in out [:headers "Vary"])))))
+
+(deftest zero-returning-source-ends
+  (let [zero (proxy [java.io.InputStream] []
+               (read ([] -1) ([b] 0) ([b off len] 0))
+               (close [] nil))
+        s (:body ((gzip/wrap-gzip (h (text-resp zero))) gz-req))
+        result (deref (future (try (gunzip (read-all-bytes s)) (catch Exception e e))) 3000 :spun)]
+    (is (= "" result))
+    (.close s)))
+
+(deftest not-modified-plain-tag-untouched
+  (let [mw (gzip/wrap-gzip (h {:status 304 :headers {"ETag" "\"p1\""}}))]
+    (is (= {:status 304 :headers {"ETag" "\"p1\""}}
+           (mw (assoc-in gz-req [:headers "if-none-match"] "\"p1\""))))
+    (is (= {:status 304 :headers {"ETag" "\"p1\""}}
+           (mw (assoc-in gz-req [:headers "if-none-match"] "\"p0\",\"p1\""))))
+    (is (= {:status 304 :headers {"ETag" "\"p1-gz\"" "Vary" "Accept-Encoding"}}
+           (mw (assoc-in gz-req [:headers "if-none-match"] "\"p1-gz\""))))))
+
 ;; ---- over a real server ----
 
 (defn- read-line-bytes

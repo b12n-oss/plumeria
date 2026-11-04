@@ -96,11 +96,14 @@
   "A Vary value (or nil) with Accept-Encoding added: no duplicate token
   (compared case-insensitively), and * left alone."
   [vary]
-  (let [tokens (when vary (map (fn [t] (str/lower-case (str/trim t))) (str/split vary #",")))]
+  (let [joined (if (sequential? vary) (str/join "," (map str vary)) (some-> vary str))
+        tokens (when joined (map (fn [t] (str/lower-case (str/trim t))) (str/split joined #",")))]
     (cond
-      (str/blank? vary)                     "Accept-Encoding"
+      (and (sequential? vary) (empty? vary)) ["Accept-Encoding"]
+      (str/blank? joined)                    "Accept-Encoding"
       (some #{"*" "accept-encoding"} tokens) vary
-      :else                                 (str vary ", Accept-Encoding"))))
+      (sequential? vary)                     (conj (vec vary) "Accept-Encoding")
+      :else                                  (str vary ", Accept-Encoding"))))
 
 ;; ---- response headers (Ring header names may be in any case) ----
 
@@ -109,7 +112,13 @@
   [headers lc]
   (some (fn [k] (when (= lc (str/lower-case (str k))) k)) (keys headers)))
 
-(defn- hget [headers lc] (when-let [k (hkey headers lc)] (get headers k)))
+(defn- hget
+  "Header `lc`'s value as one string: a collection value (one line per element
+  on the wire) is joined with \", \"; nil when absent."
+  [headers lc]
+  (when-let [k (hkey headers lc)]
+    (let [v (get headers k)]
+      (if (sequential? v) (str/join ", " (map str v)) (some-> v str)))))
 
 (defn- hdissoc [headers lc] (if-let [k (hkey headers lc)] (dissoc headers k) headers))
 
@@ -222,9 +231,11 @@
                                        (swap! state assoc :gz g)
                                        g))
                               n (.read src inbuf 0 SLICE)]
-                          (if (neg? n)
+                          ;; 0 ends the body too, as response/body-writer does:
+                          ;; looping on it would spin the carrier forever
+                          (if (not (pos? n))
                             (do (.finish gz) (drain!) (end!) (swap! state assoc :done true))
-                            (when (pos? n) (.write gz inbuf 0 n) (.flush gz) (drain!)))
+                            (do (.write gz inbuf 0 n) (.flush gz) (drain!)))
                           (recur))))))
         rd      (fn [^bytes out off len]
                   (cond
@@ -298,11 +309,14 @@
 
 (defn- with-gz-etag [resp]
   (if (hkey (:headers resp) "etag")
-    (update resp :headers hupdate "etag" "ETag" (fn [v] (gz-etag (str v))))
+    (update resp :headers hupdate "etag" "ETag"
+            (fn [v] (if (sequential? v) (mapv (fn [x] (gz-etag (str x))) v) (gz-etag (str v)))))
     resp))
 
 (defn- gzip-response
-  [req resp accepted? {:keys [min-size compressible? compress?]}]
+  "`revalidated-gz?` is whether the 304 the handler may answer is for a
+  compressed copy: the client sent no If-None-Match, or one with a -gz tag."
+  [req resp accepted? revalidated-gz? {:keys [min-size compressible? compress?]}]
   (let [hs        (:headers resp)
         status    (or (:status resp) 200)
         encoded?  (some? (hkey hs "content-encoding"))
@@ -310,9 +324,11 @@
     (cond
       (not (compress? req resp)) resp
       (= 304 status)
-      (if (and accepted? (not encoded?) (not no-xform?)) (-> resp with-gz-etag with-vary) resp)
+      (if (and accepted? revalidated-gz? (not encoded?) (not no-xform?))
+        (-> resp with-gz-etag with-vary)
+        resp)
       (or (bodyless-or-partial? status) encoded? no-xform?
-          (not (compressible? (some-> (hget hs "content-type") str))))
+          (not (compressible? (hget hs "content-type"))))
       resp
       :else
       (if-let [compress (compressor-for resp min-size)]
@@ -342,5 +358,11 @@
    (let [opts (merge {:min-size 1024 :compressible? compressible? :compress? (constantly true)} opts)]
      (fn [req]
        (let [accepted? (accepts-gzip? (get-in req [:headers "accept-encoding"]))
+             inm       (get-in req [:headers "if-none-match"])
+             ;; a 304 answering plain tags revalidates an uncompressed copy:
+             ;; it keeps its ETag, so the cache's validator still matches
+             gz-copy?  (or (nil? inm)
+                           (boolean (some (fn [t] (re-matches #"(W/)?\".*-gz\"" (str/trim t)))
+                                          (str/split inm #","))))
              resp      (handler (if accepted? (strip-request-etags req) req))]
-         (if (map? resp) (gzip-response req resp accepted? opts) resp))))))
+         (if (map? resp) (gzip-response req resp accepted? gz-copy? opts) resp))))))
