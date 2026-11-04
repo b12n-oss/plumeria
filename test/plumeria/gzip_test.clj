@@ -144,5 +144,93 @@
   (is (nil? ((gzip/wrap-gzip (h nil)) gz-req)))
   (is (= "hi" ((gzip/wrap-gzip (h "hi")) gz-req))))
 
+;; ---- streamed bodies ----
+
+(defn- text-resp [body] {:status 200 :headers {"Content-Type" "text/plain"} :body body})
+
+(defn- read-all-bytes ^bytes [^java.io.InputStream in]
+  (let [out (java.io.ByteArrayOutputStream.) buf (byte-array 65536)]
+    (loop [] (let [n (.read in buf)] (when (pos? n) (.write out buf 0 n) (recur))))
+    (.toByteArray out)))
+
+(defn- tracked-source
+  "An InputStream over `b` whose close sets `closed`."
+  [^bytes b closed]
+  (let [in (java.io.ByteArrayInputStream. b)]
+    (proxy [java.io.InputStream] []
+      (read ([] (.read in)) ([buf] (.read in buf 0 (alength buf))) ([buf off len] (.read in buf off len)))
+      (close [] (reset! closed true)))))
+
+(deftest inputstream-body-gunzips
+  (let [text (apply str (repeat 30000 "0123456789"))
+        out ((gzip/wrap-gzip (h (text-resp (java.io.ByteArrayInputStream. (.getBytes text "UTF-8"))))) gz-req)
+        s (:body out)]
+    (is (instance? java.io.InputStream s))
+    (is (= "gzip" (get-in out [:headers "Content-Encoding"])))
+    (is (= text (gunzip (read-all-bytes s))))
+    (.close s)
+    (is (= 0 (gzip/open-compressors)))))
+
+(deftest small-reads-gunzip-to-original
+  (let [text (apply str (map (fn [i] (char (+ 97 (mod (* i 7) 26)))) (range 5000)))
+        s (:body ((gzip/wrap-gzip (h (text-resp (java.io.ByteArrayInputStream. (.getBytes text "UTF-8"))))) gz-req))
+        out (java.io.ByteArrayOutputStream.)
+        buf (byte-array 3)]
+    (loop [] (let [n (.read s buf 0 3)] (when (pos? n) (.write out buf 0 n) (recur))))
+    (.close s)
+    (is (= text (gunzip (.toByteArray out))))))
+
+(deftest seq-body-flushes-per-element
+  (let [mk (fn [] (:body ((gzip/wrap-gzip (h (text-resp ["data: one\n\n" "" (.getBytes "two" "UTF-8")]))) gz-req)))
+        s (mk) buf (byte-array 65536) n (.read s buf)
+        first-part (java.util.Arrays/copyOfRange buf 0 n)
+        gi (java.util.zip.GZIPInputStream. (java.io.ByteArrayInputStream. first-part))
+        dbuf (byte-array 100) dn (.read gi dbuf)]
+    (is (instance? java.io.InputStream s))
+    (is (= "data: one\n\n" (String. dbuf 0 dn "UTF-8")))
+    (.close s)
+    (let [s2 (mk)] (is (= "data: one\n\ntwo" (gunzip (read-all-bytes s2)))) (.close s2))))
+
+(deftest inputstream-closed-early-or-never-read
+  (let [start (gzip/open-compressors)
+        closed (atom false)
+        s (:body ((gzip/wrap-gzip (h (text-resp (tracked-source (.getBytes text-2000 "UTF-8") closed)))) gz-req))]
+    (.read s (byte-array 10) 0 10)
+    (is (= (inc start) (gzip/open-compressors)))
+    (.close s)
+    (is @closed)
+    (is (= start (gzip/open-compressors)))
+    (.close s)
+    (is (= start (gzip/open-compressors)) "a second close ends nothing twice"))
+  (let [start (gzip/open-compressors)
+        closed (atom false)
+        s (:body ((gzip/wrap-gzip (h (text-resp (tracked-source (.getBytes text-2000 "UTF-8") closed)))) gz-req))]
+    (is (= start (gzip/open-compressors)) "no compressor before the first read")
+    (.close s)
+    (is @closed)
+    (is (= start (gzip/open-compressors)))))
+
+(defn- stream-resp [f] {:status 200 :headers {"Content-Type" "text/plain"} :stream f})
+
+(deftest stream-fn-gunzips-and-flushes
+  (let [out ((gzip/wrap-gzip (h (stream-resp (fn [write!] (write! "a") (write! "") (write! "b"))))) gz-req)
+        calls (atom [])]
+    (is (= "gzip" (get-in out [:headers "Content-Encoding"])))
+    ((:stream out) (fn [b] (swap! calls conj b)))
+    (is (= 3 (count @calls)))
+    (let [gi (java.util.zip.GZIPInputStream. (java.io.ByteArrayInputStream. (first @calls)))
+          buf (byte-array 10)]
+      (is (= "a" (String. buf 0 (.read gi buf) "UTF-8"))))
+    (let [all (java.io.ByteArrayOutputStream.)]
+      (doseq [^bytes b @calls] (.write all b 0 (alength b)))
+      (is (= "ab" (gunzip (.toByteArray all)))))
+    (is (= 0 (gzip/open-compressors)))))
+
+(deftest stream-fn-throw-ends-compressor
+  (let [out ((gzip/wrap-gzip (h (stream-resp (fn [write!] (write! "a") (throw (ex-info "boom" {:x 1})))))) gz-req)
+        thrown (try ((:stream out) (fn [_] nil)) nil (catch clojure.lang.ExceptionInfo e e))]
+    (is (= {:x 1} (ex-data thrown)))
+    (is (= 0 (gzip/open-compressors)))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.gzip-test)]
   (when (pos? (+ fail error)) (System/exit 1)))

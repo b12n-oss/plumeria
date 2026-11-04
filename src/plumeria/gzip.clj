@@ -12,7 +12,8 @@
   BREACH: a response that holds a secret and text the visitor controls must
   not be compressed. Answer false from :compress? for it, or don't wrap that
   route."
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [plumeria.response :as response]))
 
 ;; ---- negotiation ----
 
@@ -157,6 +158,115 @@
       (finally (end-compressor! gz)))
     (.toByteArray bo)))
 
+;; ---- streamed bodies ----
+
+(defn- seq-stream
+  "An InputStream over the elements of `xs` (response/data->bytes each), one
+  element per read at most, so a reader pulling from it sees each element as
+  soon as it is realised. Empty elements are skipped; close is a no-op."
+  [xs]
+  (let [state (atom {:xs (seq xs) :buf nil :pos 0})
+        fill! (fn []
+                ;; answers true when bytes are pending, false at the end
+                (loop []
+                  (let [{:keys [xs ^bytes buf pos]} @state]
+                    (cond
+                      (and buf (< pos (alength buf))) true
+                      (nil? xs) false
+                      :else (let [b (response/data->bytes (first xs))]
+                              (reset! state {:xs (next xs) :buf b :pos 0})
+                              (recur))))))
+        rd    (fn [^bytes out off len]
+                (cond
+                  (zero? len) 0
+                  (not (fill!)) -1
+                  :else (let [{:keys [^bytes buf pos]} @state
+                              n (min len (- (alength buf) pos))]
+                          (System/arraycopy buf pos out off n)
+                          (swap! state assoc :pos (+ pos n))
+                          n)))]
+    (proxy [java.io.InputStream] []
+      (read
+        ([] (let [b (byte-array 1)] (if (= 1 (rd b 0 1)) (bit-and (aget b 0) 0xff) -1)))
+        ([out] (rd out 0 (alength ^bytes out)))
+        ([out off len] (rd out off len)))
+      (close [] nil))))
+
+(defn- compressing-stream
+  "An InputStream of `src` gzipped. Each pull reads up to 64 KB from `src`,
+  writes it through a sync-flushing compressor and hands out what that
+  produced, so nothing waits for the end of the source. The compressor is
+  created on the first read and ended at the source's end or on close,
+  whichever comes first; close also closes `src`."
+  [^java.io.InputStream src]
+  (let [bo      (java.io.ByteArrayOutputStream.)
+        inbuf   (byte-array SLICE)
+        ;; :gz nil before the first read; :done once the trailer is out
+        state   (atom {:gz nil :done false :pending nil :pos 0})
+        end!    (fn [] (let [{:keys [gz]} @state]
+                         (when gz
+                           (swap! state assoc :gz nil)
+                           (end-compressor! gz))))
+        drain!  (fn [] (let [b (.toByteArray bo)] (.reset bo) (swap! state assoc :pending b :pos 0)))
+        fill!   (fn []
+                  ;; answers true when compressed bytes are pending, false at the end
+                  (loop []
+                    (let [{:keys [gz done ^bytes pending pos]} @state]
+                      (cond
+                        (and pending (< pos (alength pending))) true
+                        done false
+                        :else
+                        (let [^java.util.zip.GZIPOutputStream gz
+                              (or gz (let [g (java.util.zip.GZIPOutputStream. bo true)]
+                                       (swap! live inc)
+                                       (swap! state assoc :gz g)
+                                       g))
+                              n (.read src inbuf 0 SLICE)]
+                          (if (neg? n)
+                            (do (.finish gz) (drain!) (end!) (swap! state assoc :done true))
+                            (when (pos? n) (.write gz inbuf 0 n) (.flush gz) (drain!)))
+                          (recur))))))
+        rd      (fn [^bytes out off len]
+                  (cond
+                    (zero? len) 0
+                    (not (fill!)) -1
+                    :else (let [{:keys [^bytes pending pos]} @state
+                                n (min len (- (alength pending) pos))]
+                            (System/arraycopy pending pos out off n)
+                            (swap! state assoc :pos (+ pos n))
+                            n)))]
+    (proxy [java.io.InputStream] []
+      (read
+        ([] (let [b (byte-array 1)] (if (= 1 (rd b 0 1)) (bit-and (aget b 0) 0xff) -1)))
+        ([out] (rd out 0 (alength ^bytes out)))
+        ([out off len] (rd out off len)))
+      (available [] (let [{:keys [^bytes pending pos]} @state]
+                      (if pending (- (alength pending) pos) 0)))
+      (close [] (end!) (.close src)))))
+
+(defn- gzip-stream-fn
+  "A :stream fn that runs `f` with a write! that compresses each write and
+  passes the flushed bytes on to the real write! at once, then the trailer.
+  The compressor is ended in a finally, so a throw from `f` (or from the real
+  write!, a client that hung up) leaks nothing; the throw propagates."
+  [f]
+  (fn [write!]
+    (let [bo (java.io.ByteArrayOutputStream.)
+          gz (java.util.zip.GZIPOutputStream. bo true)
+          emit! (fn [] (when (pos? (.size bo))
+                         (let [b (.toByteArray bo)] (.reset bo) (write! b))))]
+      (swap! live inc)
+      (try
+        (f (fn [data]
+             (let [^bytes b (response/data->bytes data)]
+               (when (pos? (alength b))
+                 (.write gz b 0 (alength b))
+                 (.flush gz)
+                 (emit!)))))
+        (.finish gz)
+        (emit!)
+        (finally (end-compressor! gz))))))
+
 ;; ---- the middleware ----
 
 (defn- compressor-for
@@ -165,6 +275,12 @@
   [resp min-size]
   (let [body (:body resp)]
     (cond
+      (:stream resp)
+      (fn [] (update resp :stream gzip-stream-fn))
+      (instance? java.io.InputStream body)
+      (fn [] (assoc resp :body (compressing-stream body)))
+      (sequential? body)
+      (fn [] (assoc resp :body (compressing-stream (seq-stream body))))
       (or (string? body) (bytes? body))
       (let [b (if (string? body) (.getBytes ^String body "UTF-8") body)]
         (when (>= (alength ^bytes b) min-size)
