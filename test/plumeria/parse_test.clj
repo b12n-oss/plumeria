@@ -225,5 +225,15 @@
   (is (contains? (:connection (parse/analyze "GET / HTTP/1.1\r\nConnection: keep-alive\r\nConnection: close"))
                  "close")))
 
+;; final review: connection-tokens never needed a request line, so a head with
+;; none answers #{} as before analyze; and SP before a Unicode line terminator
+;; is inner whitespace now (the old regex's $ stripped it), pinned on purpose
+(deftest connection-tokens-without-a-request-line
+  (is (= #{} (parse/connection-tokens "\r\n"))))
+
+(deftest ows-before-a-unicode-line-terminator-is-kept
+  (is (= "a \u0085" (get-in (parse/parse-head "GET / HTTP/1.1\r\nX: a \u0085") [:headers "x"])))
+  (is (= "a  " (get-in (parse/parse-head "GET / HTTP/1.1\r\nX: a  ") [:headers "x"]))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.parse-test)]
   (when (pos? (+ fail error)) (System/exit 1)))

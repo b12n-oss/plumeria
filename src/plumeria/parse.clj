@@ -8,7 +8,7 @@
 
 (def ^:private tchar-specials (set "!#$%&'*+-.^_`|~"))
 
-(declare analyze)   ; parse-head, frame-body and connection-tokens are views of it
+(declare head-parts head-of framing-of connection-of)   ; the one-pass parts (P.3), below
 
 (defn tchar?
   "RFC-7230 §3.2.6 token char: ALPHA / DIGIT / one of !#$%&'*+-.^_`|~."
@@ -131,7 +131,7 @@
   (a non-tchar char in the field-name, an empty name, or no colon) are dropped
   from the map — frame-body is the layer that rejects them with 400."
   [head]
-  (:request (analyze head)))
+  (let [[rl hs] (head-parts head)] (head-of rl hs)))
 
 (defn expects-continue?
   "True when parse-head's map `req` asks for an interim 100 before its body:
@@ -151,7 +151,7 @@
   §7.6.1) and repeated lines combine (§5.3), so \"close, TE\" holds \"close\".
   Empty list elements are skipped."
   [head]
-  (:connection (analyze head)))
+  (connection-of (mapv parse-header-line (rest (str/split head #"\r\n")))))
 
 (defn- bare-eol?
   "True if head string `s` contains a bare CR (a CR not immediately followed by
@@ -211,13 +211,21 @@
   Content-Length -> {:length 0}. Scans the RAW head lines (not the deduped headers
   map) so it can see duplicates."
   [head]
-  (:framing (analyze head)))
+  (let [[rl hs] (head-parts head)] (framing-of head rl hs)))
 
 
 ;; ---- one pass over the head (P.3) -----------------------------------------
 ;; parse-head, frame-body and connection-tokens used to split the head and parse
 ;; every header line again each; core called all three per request. They are
 ;; views of analyze now, which splits once and parses each header line once.
+
+(defn- head-parts
+  "[request-line parsed-header-lines] for a head: one split, one
+  parse-header-line per line. connection-tokens skips this, since it never
+  needed the request line (a head without one answers #{} there)."
+  [head]
+  (let [lines (str/split head #"\r\n")]
+    [(request-line (first lines)) (mapv parse-header-line (rest lines))]))
 
 (defn- head-of
   "parse-head's answer from the request line `rl` (or nil) and the parsed
@@ -283,9 +291,7 @@
   head is split into lines once and each header line parsed once; the three
   public fns are views of this."
   [head]
-  (let [lines (str/split head #"\r\n")
-        rl    (request-line (first lines))
-        hs    (mapv parse-header-line (rest lines))]
+  (let [[rl hs] (head-parts head)]
     {:request    (head-of rl hs)
      :framing    (framing-of head rl hs)
      :connection (connection-of hs)}))

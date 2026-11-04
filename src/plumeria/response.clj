@@ -131,7 +131,7 @@
   Connection header, and the blank line."
   [status headers framing-pairs connection]
   (let [sb   (StringBuilder. 160)
-        line (fn [k v] (-> sb (.append ^String k) (.append ": ") (.append ^String v) (.append "\r\n")))]
+        line (fn [k v] (-> sb (.append (str k)) (.append ": ") (.append (str v)) (.append "\r\n")))]
     (.append sb ^String (or (get status-lines status) (status-line status)))
     (doseq [[k v] (user-headers headers)] (line k v))
     (line "connection" connection)

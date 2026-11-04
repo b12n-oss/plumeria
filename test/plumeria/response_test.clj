@@ -252,5 +252,10 @@
   (is (= ["x-b" "bad name" "x-d"]
          (response/dropped-headers {"X-A" "v\tw" "X-B" "bad\u007F" "Bad Name" "v" "X-D" ["1" "2\nx"]}))))
 
+;; final review: a non-string connection value renders through str, as before
+(deftest render-with-a-nil-connection-renders-empty
+  (is (= "HTTP/1.1 200 OK\r\nconnection: \r\ncontent-length: 0\r\n\r\n"
+         (response/render {:status 200} nil))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.response-test)]
   (when (pos? (+ fail error)) (System/exit 1)))
