@@ -41,6 +41,40 @@
     (is (= (vec body) (vec (conn/read-body! r 256 8192))))
     (is (= "NEXT" (s (conn/read-body! r 4 8192))))))
 
+(deftest large-body-across-many-fills-keeps-the-overrun
+  ;; 100 chunks of 1000 bytes; the body is 64 500 bytes, so the 65th chunk
+  ;; overruns by 500 and those 500 plus the rest must be readable next
+  (let [chunk  (fn [i] (byte-array (repeat 1000 (unchecked-byte i))))
+        chunks (map chunk (range 100))
+        r      (conn/reader (apply fake chunks))
+        body   (conn/read-body! r 64500 100000)]
+    (is (= 64500 (alength body)))
+    (is (= (unchecked-byte 0) (aget body 0)))
+    (is (= (unchecked-byte 64) (aget body 64499)))
+    (let [rest (conn/read-body! r 35500 100000)]
+      (is (= 35500 (alength rest)))
+      (is (= (unchecked-byte 64) (aget rest 0)) "the overrun's first byte")
+      (is (= (unchecked-byte 99) (aget rest 35499))))
+    (is (= :eof (conn/read-body! r 1 100000)))))
+
+(deftest body-exactly-buffered-takes-the-fast-path
+  (let [r (conn/reader (fake (b "G / H\r\n\r\nabc") (b "NEXT")))]
+    (conn/read-head! r 8192)
+    (is (= "abc" (s (conn/read-body! r 3 8192))))
+    (is (= "NEXT" (s (conn/read-body! r 4 8192))))))
+
+(deftest zero-length-body-does-not-fill
+  (let [calls (atom 0)
+        r     (conn/reader (fn [] (swap! calls inc) :eof))]
+    (is (= 0 (alength (conn/read-body! r 0 8192))))
+    (is (= 0 @calls))))
+
+(deftest timeout-mid-body-is-timeout
+  (let [fills (atom [(b "G / H\r\n\r\nab") :timeout])
+        r     (conn/reader (fn [] (let [f (first @fills)] (swap! fills subvec 1) (or f :eof))))]
+    (conn/read-head! r 8192)
+    (is (= :timeout (conn/read-body! r 5 8192)))))
+
 (deftest eof-before-full-head
   (let [r (conn/reader (fake (b "GET / HTTP/1.1\r\nno-terminator")))]
     (is (= :eof (conn/read-head! r 8192)))))

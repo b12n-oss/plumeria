@@ -168,15 +168,30 @@
 (defn read-body!
   "Next `n` body bytes, remainder left buffered. Returns the body byte-array, or
   :eof (peer closed with < n bytes) / :timeout (the fill's deadline passed
-  first) / :too-large (n > max-body)."
-  [rdr n max-body]
-  (if (> n max-body)
-    :too-large
-    (loop []
-      (if (>= (avail rdr) n)
-        (take! rdr n)
-        (let [r (fill! rdr)]
-          (if (keyword? r) r (recur)))))))            ; :eof or :timeout
+  first) / :too-large (n > max-body). A body larger than the buffer is
+  allocated once and filled in place, one copy per byte."
+  [{:keys [fill buf pos] :as rdr} n max-body]
+  (cond
+    (> n max-body)      :too-large
+    (>= (avail rdr) n)  (take! rdr n)
+    :else
+    (let [out  (byte-array n)
+          have (avail rdr)]
+      (System/arraycopy @buf @pos out 0 have)
+      (advance! rdr have)                          ; drops the fully read buffer
+      (loop [off have]
+        (if (= off n)
+          out
+          (let [chunk (fill)]
+            (if (keyword? chunk)
+              chunk                                ; :eof or :timeout
+              (let [nb   (alength chunk)
+                    want (min nb (- n off))]
+                (System/arraycopy chunk 0 out off want)
+                (when (< want nb)                  ; the overrun is the next request's
+                  (reset! buf chunk)
+                  (reset! pos want))
+                (recur (+ off want))))))))))
 
 ;; ---- chunked request bodies (F.1) -----------------------------------------
 ;; The limits ring-chez-adapter uses. A body may spend more wire bytes on
