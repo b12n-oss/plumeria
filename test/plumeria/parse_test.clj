@@ -203,5 +203,27 @@
   (is (= ["/p" "q"] (parse/split-target "HtTpS://h/p?q")))
   (is (= ["/" nil] (parse/split-target "HTTP://h"))))
 
+;; P.3: analyze is one pass over the head answering what the three views do
+(deftest analyze-agrees-with-the-views
+  (doseq [h ["GET / HTTP/1.1\r\nHost: x"
+             "POST /a?b HTTP/1.1\r\nContent-Length: 5\r\nConnection: close"
+             "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked"
+             "POST / HTTP/1.0\r\nTransfer-Encoding: chunked"
+             "GET / HTTP/2.0\r\nHost: x"
+             "GET  / HTTP/1.1"
+             ""
+             "GET / HTTP/1.1\r\nBad Name: x"
+             "GET / HTTP/1.1\r\nX: a\nY: b"
+             "GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1"
+             "GET / HTTP/1.0\r\nConnection: Keep-Alive, Foo\r\nConnection: ,TE"]]
+    (let [a (parse/analyze h)]
+      (is (= (parse/parse-head h) (:request a)) h)
+      (is (= (parse/frame-body h) (:framing a)) h)
+      (is (= (parse/connection-tokens h) (:connection a)) h))))
+
+(deftest analyze-repeated-connection-lines-close
+  (is (contains? (:connection (parse/analyze "GET / HTTP/1.1\r\nConnection: keep-alive\r\nConnection: close"))
+                 "close")))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.parse-test)]
   (when (pos? (+ fail error)) (System/exit 1)))

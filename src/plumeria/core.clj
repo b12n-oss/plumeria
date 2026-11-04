@@ -184,14 +184,13 @@
 (defn- keep-alive?
   "Whether the connection may persist: HTTP/1.1 defaults keep unless Connection
   has a close token; HTTP/1.0 requires a keep-alive token. Connection is read as
-  a token list (parse/connection-tokens), so \"close, TE\" closes. Capped by
-  :max-requests."
-  [parsed head-str opts served]
+  a token list (`tokens`, parse/analyze's :connection), so \"close, TE\"
+  closes. Capped by :max-requests."
+  [parsed tokens opts served]
   (and (< served (:max-requests opts))
-       (let [tokens (parse/connection-tokens head-str)]
-         (cond (tokens "close") false
-               (tokens "keep-alive") true
-               :else (= (:protocol parsed) "HTTP/1.1")))))
+       (cond (tokens "close") false
+             (tokens "keep-alive") true
+             :else (= (:protocol parsed) "HTTP/1.1"))))
 
 ;; ---- per-connection read window -------------------------------------------
 ;; Two clocks, enforced by conn/from-client's fill: until a request's first
@@ -284,7 +283,7 @@
   "Write the handler's response `resp` to `req`, and answer whether the
   connection stays open for another request. `body-keep?` false (a streamed
   body left unread or failed) forces Connection: close."
-  [send! req resp {:keys [parsed head-str opts served stopping head? body-keep?]
+  [send! req resp {:keys [parsed connection opts served stopping head? body-keep?]
                    :or {body-keep? true}}]
   (let [report  (fn [type m] (report! opts (assoc m :type type :request req)))
         _       (doseq [h (try (when (map? resp) (response/dropped-headers (:headers resp)))
@@ -300,7 +299,7 @@
         keep    (and body-keep?
                      (not @stopping)            ; a draining server closes after this response
                      (or chunked (not streaming?))
-                     (keep-alive? parsed head-str opts (inc served)))
+                     (keep-alive? parsed connection opts (inc served)))
         conn-v  (if keep "keep-alive" "close")
         sent-ok (try
                   (cond
@@ -401,11 +400,11 @@
                  (= head :too-large)
                  (write-resp! send! {:status 431 :body "request header fields too large"} "close")
                  :else
-                 (let [head-str (String. head "UTF-8")
-                       parsed   (parse/parse-head head-str)]
+                 (let [{parsed :request framing :framing connection :connection}
+                       (parse/analyze (String. head "UTF-8"))]   ; one pass over the head (P.3)
                    (if (nil? parsed)
                      (write-resp! send! {:status 400 :body "bad request"} "close")
-                     (let [framing (parse/frame-body head-str)]
+                     (do
                        (if-let [s (:reject framing)]
                          (write-resp! send!
                                       {:status s :body (reject-text s "bad request")}
@@ -421,7 +420,7 @@
                              stream?
                              (when (serve-streamed! send! handler req0 framing
                                                     {:window window, :rdr rdr, :parsed parsed,
-                                                     :head-str head-str, :opts opts, :served served,
+                                                     :connection connection, :opts opts, :served served,
                                                      :stopping stopping, :head? head?})
                                (recur (inc served)))
                              :else
@@ -454,7 +453,7 @@
                                                      (report! opts {:type :handler-threw :throwable e :request req})
                                                      {:status 500 :body "error"}))]
                                    (when (respond! send! req resp
-                                                   {:parsed parsed, :head-str head-str, :opts opts,
+                                                   {:parsed parsed, :connection connection, :opts opts,
                                                     :served served, :stopping stopping, :head? head?})
                                      (recur (inc served))))))))))))))))
          (catch Exception e
