@@ -9,6 +9,7 @@
 #   N=2000 C_LIST="10" benchmark/run.sh     # quick smoke run
 #   JSON=1 benchmark/run.sh                 # add a /json pass
 #   BIG=1 benchmark/run.sh                  # add the 32 MB GET and POST cells (plumeria)
+#   GZIP=1 benchmark/run.sh                 # add the wrap-gzip ka cells (plumeria)
 #   SETTLE=0 benchmark/run.sh               # don't wait for TIME_WAIT between cells
 #
 # Every server runs the SAME bare handler with no middleware (GET /plaintext,
@@ -196,10 +197,11 @@ settle() {
     "" "$tw" "$SETTLE_MAX"
 }
 
-run_ab() { # label port mode c [path]   (mode: plain|ka)
-  local label="$1" port="$2" mode="$3" c="$4" path="${5:-/plaintext}" out rc rps p50 p99 max ka note=""
+run_ab() { # label port mode c [path] [header]   (mode: plain|ka)
+  local label="$1" port="$2" mode="$3" c="$4" path="${5:-/plaintext}" hdr="${6:-}" out rc rps p50 p99 max ka note=""
   local flags=(-n "$N" -c "$c")
   if [ "$mode" = "ka" ]; then flags+=(-k); fi
+  if [ -n "$hdr" ]; then flags+=(-H "$hdr"); fi
   settle
   out=$(timeout "$AB_TIMEOUT" ab "${flags[@]}" "http://127.0.0.1:$port$path" 2>&1) && rc=0 || rc=$?
   if [ "$rc" -eq 0 ]; then
@@ -334,6 +336,29 @@ if [ -n "${JSON:-}" ]; then
     if wants jetty; then run_ab jetty "$JETTY_PORT" plain "$c" /json; fi
     if wants plumeria; then run_ab plumeria "$PLUMERIA_PORT" plain "$c" /json; fi
     if wants rca; then run_ab "$RCA_LABEL" "$RCA_PORT" plain "$c" /json; fi
+  done
+fi
+
+# The gzip cells (plumeria only): the same 12.6 KB JSON page served bare
+# (/page), through wrap-gzip to a client that sends no Accept-Encoding (the
+# middleware's cost when it declines) and through wrap-gzip to a gzip client
+# (compression per request). ka only, since plain is the connect ceiling.
+GZ_AE="Accept-Encoding: gzip"
+gzip_size() { # port path [header]: status, bytes on the wire, Content-Encoding
+  curl -s -o /dev/null ${3:+-H "$3"} -w '%{http_code} %{size_download}B %header{content-encoding}' \
+    "http://127.0.0.1:$1$2" 2>&1 || echo "curl failed"
+}
+if [ -n "${GZIP:-}" ] && wants plumeria; then
+  echo
+  echo "--- wrap-gzip: GET /page (bare), /page-gz without and with Accept-Encoding: gzip (plumeria, ka) ---"
+  printf '%-18s %s\n' "page" "$(gzip_size "$PLUMERIA_PORT" /page)"
+  printf '%-18s %s\n' "page-gz no-ae" "$(gzip_size "$PLUMERIA_PORT" /page-gz)"
+  printf '%-18s %s\n' "page-gz gzip" "$(gzip_size "$PLUMERIA_PORT" /page-gz "$GZ_AE")"
+  ab -n 2000 -c 10 -k -H "$GZ_AE" "http://127.0.0.1:$PLUMERIA_PORT/page-gz" >/dev/null 2>&1 || true
+  for c in $C_LIST; do
+    run_ab "page" "$PLUMERIA_PORT" ka "$c" /page
+    run_ab "page-gz no-ae" "$PLUMERIA_PORT" ka "$c" /page-gz
+    run_ab "page-gz gzip" "$PLUMERIA_PORT" ka "$c" /page-gz "$GZ_AE"
   done
 fi
 

@@ -358,6 +358,12 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   :compress?}`, the last being the BREACH opt-out. Every compressor is ended
   on every path, since an unclosed one leaks about 70 KB of native memory on
   Jolt (5000 left open: RSS +350 MB). `File` bodies wait for `F.15`.
+  Benchmarked 2026-11-05 (`GZIP=1 bb bench`, a 12.8 KB JSON page over
+  loopback, keep-alive c=10): 27.3k req/s bare, 22.7k through `wrap-gzip`
+  for a client that doesn't accept gzip, 19.2k compressed to 1.3 KB. Of the
+  decline path's 24.5 us per call, 21 us is encoding a String body to UTF-8
+  only to compare its length with `:min-size`. Measuring the length without
+  encoding would recover most of it.
 - [ ] **`F.15` · Static files.** `ETag`/`Last-Modified` with `304`, and
   `Range`/`206` for media and resumed downloads. Ring's `file-response` runs
   once `jolt-lang/time` provides `java.util.Locale` (see `F.16`), but it has no
@@ -421,7 +427,8 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   in `analyze`. The `:max-requests` default went 100 -> 1000 (nginx's
   `keepalive_requests`): 6 reconnects in 10000 requests instead of 96. The
   re-run matrix (`benchmark/README.md`) has plumeria at 28.3k / 29.2k on
-  keep-alive against 68-71k for the JVM references on that run.
+  keep-alive against 68-71k for the JVM references on that run, and
+  31.8k / 29.1k against 58-70k on 2026-11-05.
 
 ## Bigger track — the actor kernel (Layer B)
 
