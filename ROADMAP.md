@@ -364,7 +364,8 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   decline path's 24.5 us per call, 21 us is encoding a String body to UTF-8
   only to compare its length with `:min-size`. Fixed the same day: the
   length is now measured without encoding (`utf8-at-least?`), and the decline
-  path takes 2.6 us.
+  path takes 2.6 us. A quiet re-run put declined at 0.87 to 1.13 of bare
+  throughput, against 0.81 to 0.83 before.
 - [ ] **`F.15` · Static files.** `ETag`/`Last-Modified` with `304`, and
   `Range`/`206` for media and resumed downloads. Ring's `file-response` runs
   once `jolt-lang/time` provides `java.util.Locale` (see `F.16`), but it has no
