@@ -242,9 +242,11 @@ exception is round 2 with 2 threads, which gave up waiting and started at
 
 With the default pool, a cached stylesheet runs at 22-27k requests per second
 and its 304 at 25-28k, against 26-33k for the bare `/plaintext` in the same
-runs, so `wrap-static` with
-its cache costs about as much as one handler doing a map lookup. The pool
-size doesn't matter for them, since a cache hit reads no file.
+runs: a cached file ran at 0.68 to 1.03 of the bare handler's rate in the
+same run and cell. A cache hit reads no file, so the pool size shouldn't
+move these; the lower cells at 2 and 20 threads sit inside the spread one
+setting shows between its own two rounds (16.4k to 25.0k for the 304 at
+c=100 with 2 threads).
 
 **Large downloads do slow everything else, and the pool size decides by how
 much.** With 20 clients pulling the 64 MiB file, `/plaintext` keeps about a
