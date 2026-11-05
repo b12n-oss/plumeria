@@ -203,8 +203,17 @@ us, 21 us is `.getBytes` turning the 12.8 KB String into UTF-8: the decline
 path encodes the body only to compare its length with `:min-size` before
 adding `Vary`. That is the F.14 deferred minor ("a String body is encoded
 for a non-gzip client just to decide Vary"), and the probe shows it is most
-of the cost. Measuring the String's length without encoding it would remove
-most of that 17%.
+of the cost.
+
+**Fixed the same day** (PR #22): the decline path now sizes a String
+without encoding it (`utf8-at-least?`), and the same probe gives 2.6 us in
+place of 24.5 us; the gzip-client path is unchanged at about 100 us. The
+table above predates the fix. An end-to-end A/B, `main` and the fix
+alternating for two rounds each, ran with the host's load at 8 to 17 from
+other work and came out noisy. The declined/bare throughput ratio was
+0.85 and 0.87 on `main` and 0.71 and 0.92 with the fix at c=10, and 0.69
+and 0.76 against 0.91 and 1.07 at c=100. So the probe is the number to go
+by until a quiet re-run.
 
 32 MB over loopback, measured on 2026-11-04 and not re-run on 2026-11-05,
 plumeria only (`BIG=1`), three curls each: `GET /big`
