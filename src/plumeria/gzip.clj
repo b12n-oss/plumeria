@@ -53,7 +53,7 @@
 
 ;; ---- entity tags ----
 
-(defn- gz-etag
+(defn gz-etag
   "An ETag value with -gz added inside its closing quote: \"abc\" -> \"abc-gz\",
   W/\"abc\" -> W/\"abc-gz\". A value that doesn't end in a quote is left as is."
   [^String etag]

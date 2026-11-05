@@ -7,7 +7,10 @@
   file) goes to the wrapped handler, so a traversal attempt looks exactly like
   a miss."
   (:require [clojure.string :as str]
+            [jolt.fibers :as fib]
+            [plumeria.conn :as conn]
             [plumeria.files :as files]
+            [plumeria.gzip :as gzip]
             [plumeria.response :as response]))
 
 ;; Adapted from jolt-lang/ring-chez-adapter (EPL-2.0),
@@ -130,7 +133,10 @@
 
 (def ^:private default-opts
   {:prefix nil :index-files ["index.html"] :allow-symlinks? false
-   :cache-control nil :spa-fallback nil :mime-types {}})
+   :cache-control nil :spa-fallback nil :mime-types {}
+   :cache? true :cache nil :stat-window-ms 1000
+   :max-cache-file-bytes 1048576 :max-cache-bytes 67108864 :max-cache-entries 4096
+   :gzip? true :gzip-min-size 1024})
 
 (defn- root-real-of
   "The real Path of the mount root, or throw: a missing root is a startup
@@ -191,6 +197,158 @@
        (str/includes? (str/lower-case (str (get-in req [:headers "accept"]))) "text/html")
        (not (str/includes? (or (last (str/split (:uri req) #"/")) "") "."))))
 
+;; ---- the in-memory cache -----------------------------------------------------
+;; Adapted from jolt-lang/ring-chez-adapter (EPL-2.0),
+;; ring_chez/middleware/static.clj (new-cache, build-entry, evict-to-fit,
+;; store!, current?, lookup). Changes: the clock is conn/now-ms (monotonic,
+;; invariant 3); a file is read on the server's disk pool; a read that fails or
+;; comes up short is a miss and stores nothing.
+;;
+;; Keyed by the request path under the mount, so a hit inside the stat window
+;; makes no filesystem call at all. Eviction is oldest-stored first, so a hit
+;; is a read of the atom and never a write.
+
+(defn new-cache
+  "A cache wrap-static mounts can share (:cache); each mount makes its own by
+  default."
+  []
+  (atom {:entries {} :bytes 0}))
+
+(defn cache-stats
+  "{:entries n :bytes n}: how many paths `cache` holds, and the bytes of file
+  content (gzip copies not counted) it keeps in memory."
+  [cache]
+  (let [c @cache] {:entries (count (:entries c)) :bytes (:bytes c)}))
+
+(defn- read-file-bytes
+  "All `size` bytes of `f`, or nil when it holds fewer (it changed under us)."
+  ^bytes [^java.io.File f size]
+  (let [buf (byte-array size)]
+    (with-open [in (java.io.FileInputStream. f)]
+      (loop [off 0]
+        (if (>= off size)
+          buf
+          (let [n (.read in buf off (- size off))]
+            (when (pos? n) (recur (+ off n)))))))))
+
+(defn- on-pool
+  "(f) on the disk pool when there is one (a fiber there, the caller parked on
+  a promise), else on the calling fiber. A throw answers nil."
+  [pool f]
+  (if pool
+    (let [p (promise)]
+      (try (fib/spawn (fn [] (deliver p (try (f) (catch Exception _ nil)))) {:pool pool})
+           (catch Exception _ (deliver p nil)))
+      @p)
+    (try (f) (catch Exception _ nil))))
+
+(defn- entry-bytes ^long [e] (if-let [^bytes b (:bytes e)] (alength b) 0))
+
+(defn- build-entry
+  "A cache entry for `f`, its bytes read when it is small enough; nil when
+  that read fails."
+  [^java.io.File f rel now pool {:keys [mime-types max-cache-file-bytes]}]
+  (let [size  (.length f)
+        mtime (.lastModified f)
+        small? (<= size max-cache-file-bytes)
+        bytes (when small? (on-pool pool #(read-file-bytes f size)))]
+    (when (or (not small?) bytes)
+      {:file f :rel rel :size size :mtime mtime
+       :etag (files/file-etag size mtime) :last-modified (files/http-date mtime)
+       :content-type (content-type (.getName f) mime-types)
+       :bytes bytes :gzip (atom nil) :checked-at now :stored-at now})))
+
+(defn- without [c key]
+  (if-let [old (get-in c [:entries key])]
+    (-> c (update :entries dissoc key) (update :bytes - (entry-bytes old)))
+    c))
+
+(defn- evict-to-fit
+  "Drop oldest-stored entries until `incoming` bytes and one more entry fit."
+  [c incoming {:keys [max-cache-bytes max-cache-entries]}]
+  (loop [c c]
+    (if (and (<= (+ (:bytes c) incoming) max-cache-bytes)
+             (< (count (:entries c)) max-cache-entries))
+      c
+      (if-let [[k _] (first (sort-by (comp :stored-at val) (:entries c)))]
+        (recur (without c k))
+        c))))
+
+(defn- store! [cache key e opts]
+  (when (<= (entry-bytes e) (:max-cache-bytes opts))
+    (swap! cache (fn [c] (let [c (evict-to-fit (without c key) (entry-bytes e) opts)]
+                           (-> c (assoc-in [:entries key] e) (update :bytes + (entry-bytes e)))))))
+  e)
+
+(defn- current?
+  "The file behind entry `e` is still the one it was built from: one stat."
+  [e]
+  (let [^java.io.File f (:file e)]
+    (and (= (:mtime e) (.lastModified f)) (= (:size e) (.length f)))))
+
+(defn- cached-locate
+  "locate through `cache`: {:entry e}, {:redirect location}, or nil (a miss:
+  misses are never cached, so a file that appears later is served)."
+  [cache key req root-real opts]
+  (let [now (conn/now-ms)
+        e   (get-in @cache [:entries key])]
+    (cond
+      (and e (< (- now (:checked-at e)) (:stat-window-ms opts))) {:entry e}
+      (and e (current? e))
+      (do (swap! cache (fn [c] (if (get-in c [:entries key]) (assoc-in c [:entries key :checked-at] now) c)))
+          {:entry (assoc e :checked-at now)})
+      :else
+      (let [hit (locate req root-real opts)]
+        (cond
+          (:file hit)
+          (if-let [e (build-entry (:file hit) (:rel hit) now (:plumeria/file-pool req) opts)]
+            {:entry (store! cache key e opts)}
+            (do (swap! cache without key) nil))
+          :else (do (swap! cache without key) hit))))))
+
+(defn- gzip-copy
+  "Entry `e`'s bytes gzipped, built once and kept in the entry. The stream is
+  closed on every path (an unclosed jolt GZIPOutputStream keeps native memory)."
+  ^bytes [e pool]
+  (or @(:gzip e)
+      (when-let [b (on-pool pool
+                            #(let [out (java.io.ByteArrayOutputStream.)
+                                   gz  (java.util.zip.GZIPOutputStream. out)]
+                               (try (.write gz ^bytes (:bytes e) 0 (alength ^bytes (:bytes e)))
+                                    (finally (.close gz)))
+                               (.toByteArray out)))]
+        (reset! (:gzip e) b)
+        b)))
+
+(defn- byte-slice [^bytes b] #(java.util.Arrays/copyOfRange b (int %1) (int (+ %1 %2))))
+
+(defn- entry-response
+  "The response for cache entry `e`: its bytes (or a gzipped copy, for a
+  compressible entry and a client that takes gzip without a Range), or the
+  File for one too large to hold; conditional (304/206/416) either way."
+  [req e cc opts]
+  (let [gz?   (and (:gzip? opts) (:bytes e) (gzip/compressible? (:content-type e))
+                   (>= (:size e) (:gzip-min-size opts)))
+        hs    (cond-> {"Content-Type" (:content-type e)}
+                cc  (assoc "Cache-Control" cc)
+                gz? (assoc "Vary" "Accept-Encoding"))
+        rh    (:headers req)
+        gzb   (when (and gz? (nil? (get rh "range")) (gzip/accepts-gzip? (get rh "accept-encoding")))
+                (gzip-copy e (:plumeria/file-pool req)))
+        base  {:mtime (:mtime e) :last-modified (:last-modified e)}]
+    (cond
+      gzb
+      (files/conditional req {:status 200 :headers (assoc hs "Content-Encoding" "gzip") :body gzb}
+                         (assoc base :size (alength gzb) :etag (gzip/gz-etag (:etag e)) :slice (byte-slice gzb)))
+      (:bytes e)
+      (files/conditional req {:status 200 :headers hs :body (:bytes e)}
+                         (assoc base :size (:size e) :etag (:etag e) :slice (byte-slice (:bytes e))))
+      :else
+      (let [f (:file e)]
+        (files/conditional req {:status 200 :headers hs :body f}
+                           (assoc base :size (:size e) :etag (:etag e)
+                                  :slice #(response/file-range f %1 %2)))))))
+
 (defn wrap-static
   "Ring middleware serving the directory `root` (a path or java.io.File; it
   must exist, or this throws). A GET or HEAD for a file under it answers 200
@@ -213,6 +371,19 @@
                       last segment has no dot, gets that file (Cache-Control:
                       no-cache, unless a :cache-control fn answers for it)
     :mime-types       extension -> Content-Type, merged over default-mime-types
+    :cache?           keep files in memory (default true); false stats and
+                      reads every request
+    :cache            a (new-cache) to share between mounts (default: one per
+                      mount)
+    :stat-window-ms   how long a cached file is trusted without a stat (1000)
+    :max-cache-file-bytes  largest file held in memory (1 MiB); larger ones
+                      are sent from disk, their metadata still cached
+    :max-cache-bytes  memory cap for all held files (64 MiB)
+    :max-cache-entries     entry cap (4096)
+    :gzip?            keep a gzipped copy of held compressible files (text,
+                      JSON, JS, SVG, XML) and send it to clients that take
+                      gzip and ask no Range (default true)
+    :gzip-min-size    smallest file worth gzipping (1024 bytes)
 
   A file counts as changed only when its size or modification time changes (as
   nginx's validators). A deploy that keeps both, such as a build that sets
@@ -228,11 +399,19 @@
                       (when-not (and f (.isFile f))
                         (throw (IllegalArgumentException. (str "wrap-static: :spa-fallback is not a file under root: " p))))
                       {:file f :rel (str/join "/" ss)}))
-        cc        (:cache-control opts)]
+        cc        (:cache-control opts)
+        cache     (when (:cache? opts) (or (:cache opts) (new-cache)))]
     (fn [req]
-      (let [hit (locate req root-real opts)]
+      (let [hit (if cache
+                  (let [r (when (#{:get :head} (:request-method req))
+                            (request-segments (:uri req) (:prefix opts)))]
+                    (when (map? r)
+                      (cached-locate cache (str (str/join "/" (:segments r)) (when (:dir? r) "/"))
+                                     req root-real opts)))
+                  (locate req root-real opts))]
         (cond
           (:redirect hit) {:status 301 :headers {"Location" (:redirect hit)} :body ""}
+          (:entry hit) (entry-response req (:entry hit) (cache-control-for cc (:rel (:entry hit))) opts)
           hit (file-response req (:file hit) (cache-control-for cc (:rel hit)) opts)
           :else
           (let [resp (handler req)]

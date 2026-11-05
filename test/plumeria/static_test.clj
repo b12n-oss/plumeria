@@ -3,6 +3,7 @@
   server (index files, redirects, Cache-Control, SPA fallback, the cache)."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests]]
+            [jolt.fibers :as fibers]
             [plumeria.core :as http]
             [plumeria.static :as static]
             [plumeria.test-client :as client]))
@@ -187,7 +188,134 @@
   (is (thrown? IllegalArgumentException (static/wrap-static inner (java.io.File. root "a.txt") {})))
   (is (thrown? IllegalArgumentException (static/wrap-static inner root {:spa-fallback "no-such.html"}))))
 
-;; MORE-TESTS
+;; ---- the in-memory cache and gzip copies (Task 7) ----
+
+(def ^:private croot (mkdir! (java.io.File. base "cached")))
+
+(defn- cserve [c opts]
+  (http/run-server (static/wrap-static inner croot (merge {:cache c} opts)) {:port 0 :idle-ms 5000}))
+
+(defn- text-of [n ch] (apply str (repeat n ch)))
+
+(deftest cache-hit-skips-disk
+  (let [c (static/new-cache) srv (cserve c {:stat-window-ms 60000})
+        f (write! croot "hit.txt" "AAAA")
+        t (.lastModified f)]
+    (is (= "AAAA" (:text (fetch srv "/hit.txt"))))
+    (spit f "BBBB")
+    (.setLastModified f t)
+    (is (= "AAAA" (:text (fetch srv "/hit.txt"))))
+    (is (= {:entries 1 :bytes 4} (static/cache-stats c)))
+    (http/stop-server srv)))
+
+(deftest stat-window-renews
+  (let [c (static/new-cache) srv (cserve c {:stat-window-ms 0})
+        f (write! croot "renew.txt" "old")]
+    (is (= "old" (:text (fetch srv "/renew.txt"))))
+    (spit f "newer")
+    (.setLastModified f (+ (.lastModified f) 5000))
+    (is (= "newer" (:text (fetch srv "/renew.txt"))))
+    (http/stop-server srv)))
+
+(deftest vanished-file-dropped
+  (let [c (static/new-cache) srv (cserve c {:stat-window-ms 0})
+        f (write! croot "gone.txt" "here")]
+    (is (= "here" (:text (fetch srv "/gone.txt"))))
+    (.delete f)
+    (is (= "nf" (:text (fetch srv "/gone.txt"))))
+    (is (= 0 (:entries (static/cache-stats c))))
+    (http/stop-server srv)))
+
+(deftest caps-evict
+  (let [c (static/new-cache) srv (cserve c {:max-cache-bytes 3000})]
+    (doseq [n ["e1.txt" "e2.txt" "e3.txt"]]
+      (write! croot n (text-of 1200 "e"))
+      (is (= 1200 (count (:text (fetch srv (str "/" n)))))))
+    (is (= {:entries 2 :bytes 2400} (static/cache-stats c)))
+    (http/stop-server srv)))
+
+(deftest big-file-not-held
+  (let [c (static/new-cache) srv (cserve c {:max-cache-file-bytes 100})]
+    (write! croot "big.txt" (text-of 256 "b"))
+    (is (= 256 (count (:text (fetch srv "/big.txt")))))
+    (is (= 0 (:bytes (static/cache-stats c))))
+    (let [r (fetch srv "/big.txt" "Range: bytes=0-9\r\n")]
+      (is (= 206 (:status r)))
+      (is (= "bbbbbbbbbb" (:text r))))
+    (http/stop-server srv)))
+
+(deftest fill-on-pool
+  (write! croot "pool.txt" "pooled")
+  (let [orig @#'plumeria.static/read-file-bytes
+        seen (atom [])]
+    (with-redefs [plumeria.static/read-file-bytes
+                  (fn [f size]
+                    (swap! seen conj (some-> (fibers/current-fiber) fibers/pool-of fibers/pool-name))
+                    (orig f size))]
+      (let [srv (cserve (static/new-cache) {})]
+        (is (= "pooled" (:text (fetch srv "/pool.txt"))))
+        (http/stop-server srv))
+      (is (= [:plumeria-file] @seen))
+      (reset! seen [])
+      (let [h (static/wrap-static inner croot {:cache (static/new-cache)})
+            r (h {:request-method :get :uri "/pool.txt" :headers {}})]
+        (is (= 200 (:status r)))
+        (is (= [nil] @seen))))))
+
+(defn- gunzip ^String [^bytes b]
+  (with-open [in (java.util.zip.GZIPInputStream. (java.io.ByteArrayInputStream. b))]
+    (slurp in)))
+
+(deftest gzip-copy
+  (let [c (static/new-cache) srv (cserve c {})
+        css (str/join (map #(str ".c" % "{color:red}\n") (range 300)))
+        _ (write! croot "site.css" css)
+        _ (write! croot "small.css" (text-of 500 "s"))
+        _ (write! croot "pic.png" (text-of 4000 "p"))
+        ae "Accept-Encoding: gzip\r\n"
+        g (fetch srv "/site.css" ae)
+        tag (hv g "etag")]
+    (is (> (count css) 4000))
+    (is (= "gzip" (hv g "content-encoding")))
+    (is (= css (gunzip (:body g))))
+    (is (str/ends-with? tag "-gz\""))
+    (is (= "accept-encoding" (str/lower-case (hv g "vary"))))
+    (is (= 304 (:status (fetch srv "/site.css" (str ae "If-None-Match: " tag "\r\n")))))
+    (let [plain (fetch srv "/site.css")]
+      (is (nil? (hv plain "content-encoding")))
+      (is (= css (:text plain)))
+      (is (= "accept-encoding" (str/lower-case (hv plain "vary")))))
+    (let [r (fetch srv "/site.css" (str ae "Range: bytes=0-9\r\n"))]
+      (is (= 206 (:status r)))
+      (is (nil? (hv r "content-encoding")))
+      (is (= (subs css 0 10) (:text r))))
+    (is (nil? (hv (fetch srv "/small.css" ae) "content-encoding")))
+    (is (nil? (hv (fetch srv "/pic.png" ae) "content-encoding")))
+    (http/stop-server srv)))
+
+(deftest concurrent-first-fill
+  (let [c (static/new-cache) srv (cserve c {})
+        body (text-of 50000 "z")
+        _ (write! croot "race.txt" body)
+        ps (vec (for [_ (range 8)]
+                  (let [p (promise)]
+                    (fibers/spawn (fn [] (deliver p (try (:text (fetch srv "/race.txt")) (catch Exception e e)))))
+                    p)))
+        got (mapv #(deref % 5000 :timeout) ps)]
+    (is (every? #(= body %) got))
+    (is (= {:entries 1 :bytes 50000} (static/cache-stats c)))
+    (http/stop-server srv)))
+
+(deftest cache-off
+  (let [srv (cserve nil {:cache? false})
+        f (write! croot "off.txt" "1111")
+        t (.lastModified f)]
+    (is (= "1111" (:text (fetch srv "/off.txt"))))
+    (spit f "2222")
+    (.setLastModified f t)
+    (is (= "2222" (:text (fetch srv "/off.txt"))))
+    (http/stop-server srv)))
+
 
 (let [{:keys [fail error]} (run-tests 'plumeria.static-test)]
   (when (pos? (+ fail error)) (System/exit 1)))
