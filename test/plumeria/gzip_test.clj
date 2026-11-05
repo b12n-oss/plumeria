@@ -113,6 +113,33 @@
     (is (= "gzip" (get-in (mw "image/png") [:headers "Content-Encoding"])))
     (is (nil? (get-in (mw "text/plain") [:headers "Content-Encoding"])))))
 
+(deftest utf8-at-least?-agrees-with-encoding
+  ;; the decline path sizes a String body without encoding it; the answer
+  ;; must match what .getBytes would have said, for every width of char
+  (let [at-least? (ns-resolve 'plumeria.gzip 'utf8-at-least?)
+        emoji     (String. (Character/toChars 0x1F600))
+        lone      (str (char 0xD800))
+        strs      ["" "abc" (apply str (repeat 300 "\u00e9")) (apply str (repeat 300 "\u20ac"))
+                   (apply str (repeat 260 emoji)) (apply str (repeat 200 (str "a\u00e9\u20ac" emoji)))
+                   (apply str (repeat 400 lone))]]
+    (is (some? at-least?))
+    (when at-least?
+      (doseq [s strs, n [0 1 599 600 601 900 901 1000 1040 1041 2000]]
+        (is (= (>= (alength (.getBytes ^String s "UTF-8")) n) (boolean (at-least? s n)))
+            (str "length " (count s) " n " n))))))
+
+(deftest min-size-counts-utf8-bytes
+  ;; 300 euro signs: 300 chars, 900 bytes; :min-size is in bytes
+  (let [body (apply str (repeat 300 "\u20ac"))
+        run  (fn [req min-size]
+               ((gzip/wrap-gzip (h {:status 200 :headers {"Content-Type" "text/plain"} :body body}) {:min-size min-size}) req))]
+    (is (= "gzip" (get-in (run gz-req 900) [:headers "Content-Encoding"])))
+    (is (= body (gunzip (:body (run gz-req 900)))))
+    (is (nil? (get-in (run gz-req 901) [:headers "Content-Encoding"])))
+    (is (= "Accept-Encoding" (get-in (run plain-req 900) [:headers "Vary"])))
+    (is (= body (:body (run plain-req 900))))
+    (is (nil? (get-in (run plain-req 901) [:headers "Vary"])))))
+
 (deftest header-case-insensitive
   (let [out ((gzip/wrap-gzip (h {:status 200
                                  :headers {"content-type" "text/html" "content-length" "2000" "VARY" "Cookie"}
