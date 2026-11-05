@@ -2,6 +2,7 @@
   "F.15: File and file-range response bodies in core, over a real server."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests]]
+            [jolt.fibers :as fibers]
             [plumeria.core :as http]
             [plumeria.gzip :as gzip]
             [plumeria.response :as response]
@@ -86,6 +87,112 @@
       (is (nil? (client/head-value head "content-encoding")))
       (is (= (.length text-f) (alength ^bytes body))))
     (client/close s)))
+
+;; ---- the disk pool (Task 2) ----
+
+(def ^:private big-f (temp-file (byte-array (* 8 1024 1024) (unchecked-byte 7))))
+(def ^:private seen-pool (atom nil))
+
+(defn- pool-handler [req]
+  (reset! seen-pool (:plumeria/file-pool req))
+  (case (:uri req)
+    "/big"     {:status 200 :body big-f}
+    "/missing" {:status 200 :body (java.io.File. "/nonexistent/plumeria-f15")}
+    {:status 200 :body f256}))
+
+(def ^:private pool-server (http/run-server pool-handler {:port 0 :idle-ms 5000 :file-threads 2 :on-error (fn [_] nil)}))
+
+(defn- wait-until [pred ms]
+  (loop [left ms]
+    (cond (pred) true
+          (neg? left) false
+          :else (do (Thread/sleep 20) (recur (- left 20))))))
+
+(deftest reads-run-on-the-disk-pool
+  (let [seen (atom [])]
+    (with-redefs [plumeria.core/read-slice
+                  (fn [^java.io.InputStream in ^bytes buf n]
+                    (swap! seen conj (fibers/pool-name (fibers/pool-of (fibers/current-fiber))))
+                    (.read in buf 0 (int n)))]
+      (let [[s in] (client/open (:port pool-server))]
+        (client/send! s (req "GET" "/whole"))
+        (is (= (seq bytes-256) (seq (:body (client/read-response in)))))
+        (client/close s)))
+    (is (seq @seen))
+    (is (every? #{:plumeria-file} @seen))))
+
+(deftest request-carries-the-pool
+  (let [[s in] (client/open (:port pool-server))]
+    (client/send! s (req "GET" "/whole"))
+    (client/read-response in)
+    (client/close s))
+  (is (fibers/pool? @seen-pool))
+  (is (= 2 (fibers/pool-size @seen-pool))))
+
+(deftest default-file-threads
+  (let [seen (atom nil)
+        srv  (http/run-server (fn [r] (reset! seen (:plumeria/file-pool r)) {:status 200 :body "x"}) {:port 0})
+        [s in] (client/open (:port srv))]
+    (client/send! s (req "GET" "/"))
+    (client/read-response in)
+    (client/close s)
+    (http/stop-server srv)
+    (is (= (fibers/carrier-count) (fibers/pool-size @seen)))))
+
+(deftest client-gone-mid-transfer-frees-the-file
+  (let [before (http/open-file-transfers)
+        [s in] (client/open (:port pool-server))]
+    (client/send! s (req "GET" "/big"))
+    (client/read-head in)
+    (client/read-n in 65536)
+    (client/close s)
+    (is (wait-until #(= before (http/open-file-transfers)) 2000))))
+
+(deftest open-failure-is-500
+  (let [before (http/open-file-transfers)
+        [s in] (client/open (:port pool-server))]
+    (client/send! s (req "GET" "/missing"))
+    (let [{:keys [status]} (client/read-response in)]
+      (is (= 500 status)))
+    (is (= -1 (try (.read ^java.io.InputStream in) (catch Exception _ -1))))
+    (client/close s)
+    (is (wait-until #(= before (http/open-file-transfers)) 2000))))
+
+(deftest stop-during-transfer
+  (let [srv    (http/run-server (fn [_] {:status 200 :body big-f}) {:port 0 :idle-ms 5000})
+        before (http/open-file-transfers)
+        [s in] (client/open (:port srv))]
+    (client/send! s (req "GET" "/"))
+    (client/read-head in)
+    (client/read-n in 8192)
+    (Thread/sleep 100)
+    (let [t0 (System/nanoTime)]
+      (http/stop-server srv 200)
+      (is (< (/ (- (System/nanoTime) t0) 1e6) 2000)))
+    (is (wait-until #(= before (http/open-file-transfers)) 2000))
+    (client/close s)))
+
+(deftest read-error-mid-transfer-closes
+  (let [calls  (atom 0)
+        events (atom [])
+        srv    (http/run-server (fn [_] {:status 200 :body big-f})
+                                {:port 0 :idle-ms 5000 :on-error #(swap! events conj (:type %))})
+        before (http/open-file-transfers)]
+    (with-redefs [plumeria.core/read-slice
+                  (fn [^java.io.InputStream in ^bytes buf n]
+                    (if (= 2 (swap! calls inc))
+                      (throw (java.io.IOException. "EIO"))
+                      (.read in buf 0 (int n))))]
+      (let [[s in] (client/open (:port srv))]
+        (client/send! s (req "GET" "/"))
+        (let [head (client/read-head in)
+              body (client/read-n in (* 8 1024 1024))]
+          (is (= (str (* 8 1024 1024)) (client/head-value head "content-length")))
+          (is (= 65536 (alength ^bytes body))))
+        (client/close s)))
+    (is (wait-until #(= before (http/open-file-transfers)) 2000))
+    (is (some #{:file-failed} @events))
+    (http/stop-server srv)))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.file-test)]
   (when (pos? (+ fail error)) (System/exit 1)))

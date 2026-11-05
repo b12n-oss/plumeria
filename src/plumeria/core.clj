@@ -13,6 +13,7 @@
             [plumeria.proxy :as proxy]
             [plumeria.response :as response]
             [clojure.string :as str]
+            [clojure.core.async :as a]
             [jolt.fibers :as fib]))
 
 ;; Loopback unless :host says otherwise, so a server is only reachable from the
@@ -32,6 +33,9 @@
 ;; under its own size cap and a per-read timeout; at most this much of what the
 ;; handler left unread is drained before the connection can be reused.
 (def ^:const MAX-STREAM-BODY 1073741824)
+;; :file-threads default: the disk pool gets one carrier per CPU (an estimate:
+;; disk reads are short and parallel; benchmark/README.md measures it)
+(defn- default-file-threads [] (fib/carrier-count))
 (def ^:const BODY-READ-MS 30000)
 (def ^:private ^:const STREAM-DRAIN-LIMIT 65536)
 ;; H.14: the accept loop's backoff after a failed accept, doubling from the
@@ -154,27 +158,87 @@
                (and (send! out) (recur (+ sent r))))
              false)))))))
 
+;; ---- File bodies on the disk pool (F.15) ----------------------------------
+;; A File or file-range body is read on the server's disk pool, never on the
+;; connection fiber: one producer fiber per transfer opens the file, seeks and
+;; reads WRITE-SLICE slices into a channel of 2; the connection fiber writes
+;; them. Measured 2026-11-06 (jolt v0.8.23-429): 32 MB through this handoff in
+;; 13 ms, a promise per slice 20 ms. The producer never touches the socket, so
+;; every byte still goes out through the connection's own writer.
+
+(def ^:private open-files (atom 0))
+
+(defn open-file-transfers
+  "How many files the disk pool's producers hold open right now (for tests and
+  leak checks; it returns to its start when every transfer has ended)."
+  []
+  @open-files)
+
+(defn- read-slice
+  "The one place a response file is read: up to `n` bytes of `in` into `buf`."
+  [^java.io.InputStream in ^bytes buf n]
+  (.read in buf 0 (int n)))
+
+(defn- open-slices!
+  "Start reading `n` bytes of `f` from `offset` on `pool`; answers a channel.
+  Its first value is ::opened or {::failed throwable}; then byte arrays (each
+  its own, at most WRITE-SLICE) until `n` bytes went, then it closes. A short
+  file puts ::short, a read error {::failed e}. A put the consumer refuses
+  (it closed the channel) stops the producer. The file is closed on every path."
+  [pool ^java.io.File f offset n]
+  (let [ch (a/chan 2)]
+    (fib/spawn
+     (fn []
+       (let [in (try (java.io.FileInputStream. f) (catch Exception e e))]
+         (if (instance? Throwable in)
+           (do (a/>!! ch {::failed in}) (a/close! ch))
+           (do
+             (swap! open-files inc)
+             (try
+               (when (pos? offset) (.skip ^java.io.InputStream in (long offset)))
+               (when (a/>!! ch ::opened)
+                 (let [buf (byte-array WRITE-SLICE)]
+                   (loop [left n]
+                     (when (pos? left)
+                       (let [r (try (read-slice in buf (min WRITE-SLICE left))
+                                    (catch java.io.IOException e e))]
+                         (cond
+                           (instance? Throwable r) (a/>!! ch {::failed r})
+                           (pos? r) (let [out (byte-array r)]
+                                      (System/arraycopy buf 0 out 0 r)
+                                      (when (a/>!! ch out) (recur (- left r))))
+                           :else (a/>!! ch ::short)))))))
+               (catch Exception e (a/>!! ch {::failed e}))
+               (finally
+                 (try (.close ^java.io.InputStream in) (catch Exception _ nil))
+                 (swap! open-files dec)
+                 (a/close! ch)))))))
+     {:pool pool})
+    ch))
+
 (defn- write-file!
   "Write a response whose :body is a java.io.File or a response/file-range:
   the header block with the byte count as Content-Length (a File's length, or
-  the range's :length), then those bytes (from the range's :offset) in
-  WRITE-SLICE slices through `send!`. A file that can't be opened gets the 500/close fallback and answers
-  false. Answers true only if every send succeeded and the file held as many
-  bytes as its length said and could read them (a short or failed read
-  leaves the response short, so the caller must close; see pump!). A HEAD request or a bodyless status sends the head alone."
-  [send! resp connection head? report]
+  the range's :length), then those bytes (from the range's :offset), read on
+  `pool` (see open-slices!) and written through `send!`. A file that can't be
+  opened gets the 500/close fallback and answers false. Answers true only if
+  every send succeeded and the file held and could read every byte promised (a
+  short or failed read leaves the response short, so the caller must close). A
+  HEAD request or a bodyless status sends the head alone."
+  [send! resp connection head? report pool]
   (let [body (:body resp)
         ^java.io.File f (if (response/file-range? body) (:file body) body)
-        in (try (java.io.FileInputStream. f)
-                (catch Exception e (report :file-failed {:throwable e :file f}) nil))]
-    (if (nil? in)
-      (do (write-resp! send! {:status 500 :body "error"} "close") false)
+        [offset n] (if (response/file-range? body) [(:offset body) (:length body)] [0 (.length f)])
+        ch    (try (open-slices! pool f offset n)
+                   (catch Exception e (report :file-failed {:throwable e :file f}) nil))
+        first (when ch (a/<!! ch))]
+    (if (not= ::opened first)
+      (do (when (map? first) (report :file-failed {:throwable (::failed first) :file f}))
+          (when ch (a/close! ch))
+          (write-resp! send! {:status 500 :body "error"} "close")
+          false)
       (try
-        (let [[offset n] (if (response/file-range? body) [(:offset body) (:length body)] [0 (.length f)])
-              ;; skip seeks (FileInputStream.skip is an lseek); a range past the
-              ;; end then reads short, which closes like a shrunk file
-              _    (when (pos? offset) (.skip ^java.io.InputStream in (long offset)))
-              head (try (response/render-head resp connection n)
+        (let [head (try (response/render-head resp connection n)
                         (catch Exception e (report :render-failed {:throwable e}) ::render-failed))]
           (cond
             (= head ::render-failed)
@@ -183,8 +247,17 @@
             (send! (.getBytes ^String head "UTF-8"))
             (not (send! (.getBytes ^String head "UTF-8")))
             false
-            :else (pump! send! in n #(report :file-failed {:throwable % :file f}))))
-        (finally (try (.close in) (catch Exception _ nil)))))))
+            :else
+            (loop [sent 0]
+              (if (>= sent n)
+                true
+                (let [v (a/<!! ch)]
+                  (cond
+                    (bytes? v) (and (send! v) (recur (+ sent (alength ^bytes v))))
+                    (map? v)   (do (report :file-failed {:throwable (::failed v) :file f}) false)
+                    :else      false))))))
+        ;; a closed channel refuses the producer's next put, which stops it
+        (finally (a/close! ch))))))
 
 (defn- keep-alive?
   "Whether the connection may persist: HTTP/1.1 defaults keep unless Connection
@@ -281,7 +354,8 @@
           :scheme      :http
           :server-port (socket/local-port client)
           :server-name (parse/server-name (get-in parsed [:headers "host"]))
-          :remote-addr (socket/remote-addr client))
+          :remote-addr (socket/remote-addr client)
+          :plumeria/file-pool (::file-pool opts))
    {:ranges (::proxy-ranges opts)}))
 
 (defn- respond!
@@ -311,7 +385,7 @@
                     (:stream resp) (write-stream! send! resp conn-v head? chunked report)
                     (= :stream kind) (write-stream! send! (assoc resp :stream (response/body-writer body))
                                                     conn-v head? chunked report)
-                    (= :file kind) (write-file! send! resp conn-v head? report)
+                    (= :file kind) (write-file! send! resp conn-v head? report (::file-pool opts))
                     :else (write-resp! send! resp conn-v head? report))
                   ;; an InputStream is closed on every path (HEAD, 204, failure)
                   (finally (response/close-body! body)))]
@@ -540,10 +614,15 @@
                        :write-ms WRITE-MS :max-connections MAX-CONNECTIONS
                        :drain-ms DRAIN-MS :on-error default-on-error
                        :stream-body nil :max-stream-body MAX-STREAM-BODY
-                       :body-read-ms BODY-READ-MS :trusted-proxies nil} opts)
+                       :body-read-ms BODY-READ-MS :trusted-proxies nil
+                       :file-threads nil} opts)
+        opts   (update opts :file-threads #(or % (default-file-threads)))
         ;; parsed before binding, so a bad entry throws with no port taken
         opts   (assoc opts ::proxy-ranges (proxy/trusted-ranges (:trusted-proxies opts)))
         ss     (socket/listen! (:host opts) port)
+        ;; made once the port is bound, so a failed bind leaves no threads
+        pool   (fib/pool {:name :plumeria-file :size (:file-threads opts)})
+        opts   (assoc opts ::file-pool pool)
         server {:conns (atom {}) :stopping (atom false)}
         ids    (atom 0)]
     (start-reaper! server opts)
@@ -567,7 +646,11 @@
      :host (:host opts)
      :stop (fn stop!
              ([] (stop! (:drain-ms opts)))
-             ([drain-ms] (drain! ss server drain-ms)))}))
+             ([drain-ms] (let [drained (drain! ss server drain-ms)]
+                           ;; returns at once; a producer stuck in a read ends
+                           ;; when the read returns and its put is refused
+                           (fib/shutdown! pool)
+                           drained)))}))
 
 (defn http-listen
   "Listen on `port` and serve each connection with (handler req) on its own
@@ -585,7 +668,10 @@
   may wait for bytes; expiry answers 408), :trusted-proxies (nil, or addresses
   and CIDR ranges such as [\"127.0.0.1\" \"10.0.0.0/8\"]; a request from one of
   them takes :remote-addr, :scheme, :server-name and :server-port from its
-  Forwarded or X-Forwarded-* headers, F.11; a bad entry throws before binding)
+  Forwarded or X-Forwarded-* headers, F.11; a bad entry throws before binding),
+  :file-threads (carriers in the server's disk pool, default one per CPU: File
+  and response/file-range bodies are opened and read there, never on a
+  connection fiber; every request carries the pool as :plumeria/file-pool, F.15)
   and :on-error, a fn of one event map
   called when something
   fails that the client didn't cause (default: default-on-error, one line on
