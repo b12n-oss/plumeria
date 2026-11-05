@@ -7,6 +7,8 @@
             [ring.middleware.keyword-params :refer [wrap-keyword-params]]
             [ring.middleware.cookies :refer [wrap-cookies]]
             [ring.middleware.session :refer [wrap-session]]
+            [ring.middleware.not-modified :refer [wrap-not-modified]]
+            [plumeria.gzip :refer [wrap-gzip]]
             [ring.util.codec :as codec]
             [ring.util.response :as response]
             [clojure.edn :as edn]
@@ -154,5 +156,28 @@
     (is (= "{:count 1}" body2))))
 
 ;; ALWAYS exit (the server futures never return) - 0 on success, 1 on failure.
+;; ---- F.14: gzip with ring's wrap-not-modified inside it ----
+
+(def ^:private gzip-server
+  (http/run-server (wrap-gzip (wrap-not-modified
+                               (fn [_] {:status 200
+                                        :headers {"ETag" "\"v1\"" "Content-Type" "text/plain"}
+                                        :body (apply str (repeat 2000 "z"))})))
+                   {:port 0}))
+
+(deftest gzip-not-modified-round-trip
+  (let [get-head (fn [extra]
+                   (first (split-response
+                           (exchange-on (:port gzip-server)
+                                        (str "GET /g HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n"
+                                             extra "Connection: close\r\n\r\n")))))
+        first-head (get-head "")
+        second-head (get-head "If-None-Match: \"v1-gz\"\r\n")]
+    (is (str/includes? first-head "HTTP/1.1 200"))
+    (is (str/includes? first-head "etag: \"v1-gz\"\r\n"))
+    (is (str/includes? second-head "HTTP/1.1 304"))
+    (is (str/includes? second-head "etag: \"v1-gz\"\r\n"))
+    (is (str/includes? second-head "vary: Accept-Encoding\r\n"))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.ring-compat-test)]
   (System/exit (if (pos? (+ fail error)) 1 0)))

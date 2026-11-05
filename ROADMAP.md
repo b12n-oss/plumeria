@@ -19,7 +19,7 @@ failure hook). Details are in each entry below.
    `F.11` (done), `P.1` a benchmark (done).
 2. What other servers ship and plumeria doesn't: `F.12` streamed request bodies
    (done), `F.6` WebSocket, `F.13` a Ring adapter entry point
-   (sync half done), `F.13b` async handlers, `F.14` gzip, `F.15` static files with caching and
+   (sync half done), `F.13b` async handlers, `F.14` gzip (done), `F.15` static files with caching and
    ranges, `F.16` cookies (done), `F.17` multipart.
 3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS,
    `F.18` request logging and metrics.
@@ -346,8 +346,18 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   one private `start-server!`. The async form is `F.13b`.
 - [ ] **`F.13b` · Async handlers.** Ring's three-argument
   `(handler req respond raise)` form, which Jetty and http-kit both accept.
-- [ ] **`F.14` · gzip.** Middleware that compresses a response when the client
-  accepts it. Jolt's `java.util.zip.GZIPOutputStream` works (checked on 0.8.21).
+- [x] **`F.14` · gzip.** (done 2026-11-04) `plumeria.gzip/wrap-gzip`, Ring
+  middleware over Jolt's `java.util.zip.GZIPOutputStream`. It compresses every
+  body kind but `File` and keeps each one's kind: bytes stay length-framed
+  (compressed in 64 KB slices, so one zlib call never holds the carrier long),
+  an `InputStream` or a seq becomes a compressing `InputStream`, and a
+  `:stream` fn is wrapped with a sync flush per write, so SSE events aren't
+  held back. `Vary: Accept-Encoding`, an `ETag` with `-gz`, the `-gz`
+  stripped from `If-None-Match`/`If-Match` before the handler, and a `304`
+  for a `-gz` tag given the `-gz` back. Options `{:min-size :compressible?
+  :compress?}`, the last being the BREACH opt-out. Every compressor is ended
+  on every path, since an unclosed one leaks about 70 KB of native memory on
+  Jolt (5000 left open: RSS +350 MB). `File` bodies wait for `F.15`.
 - [ ] **`F.15` · Static files.** `ETag`/`Last-Modified` with `304`, and
   `Range`/`206` for media and resumed downloads. Ring's `file-response` runs
   once `jolt-lang/time` provides `java.util.Locale` (see `F.16`), but it has no
