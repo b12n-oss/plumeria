@@ -4,9 +4,11 @@
   request (via plumeria.conn), handles it, writes the response, and either
   reads the next request (keep-alive) or closes. An idle window bounds the wait
   for each request (and its body) as a read deadline; size limits bound the
-  request itself. Deferred: chunked (request-side); streaming responses are
-  shipped via a handler's :stream key (see plumeria.response); routing
-  lives in plumeria.router."
+  request itself. Streaming responses go through a handler's :stream key (see
+  plumeria.response). A java.io.File or response/file-range body is opened and
+  read on the server's disk pool (:file-threads), never on a connection fiber
+  (F.15); plumeria.static and plumeria.files serve directories and answer
+  304/206/416. Routing lives in plumeria.router."
   (:require [plumeria.socket :as socket]
             [plumeria.conn :as conn]
             [plumeria.parse :as parse]
@@ -33,8 +35,9 @@
 ;; under its own size cap and a per-read timeout; at most this much of what the
 ;; handler left unread is drained before the connection can be reused.
 (def ^:const MAX-STREAM-BODY 1073741824)
-;; :file-threads default: the disk pool gets one carrier per CPU (an estimate:
-;; disk reads are short and parallel; benchmark/README.md measures it)
+;; :file-threads default: the disk pool gets one carrier per CPU. Measured
+;; 2026-11-06 against 2 and 2x (benchmark/README.md, Static files): fastest for
+;; a large download; 2 keeps other requests faster while 20 downloads run.
 (defn- default-file-threads [] (fib/carrier-count))
 (def ^:const BODY-READ-MS 30000)
 (def ^:private ^:const STREAM-DRAIN-LIMIT 65536)

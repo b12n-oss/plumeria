@@ -240,8 +240,9 @@ exception is round 2 with 2 threads, which gave up waiting and started at
 | 10 (default, one per core) | 23.5-26.9k / 22.2-25.7k | 25.5-26.3k / 25.1-28.1k | 3,267-3,318 MB/s | 33.1k, 34.5k | 3.5k, 3.8k | 0.11, 0.11 |
 | 20 | 24.6-25.4k / 20.4-23.1k | 19.8-25.0k / 17.0-25.1k | 2,263-2,936 MB/s | 28.3k, 33.7k | 3.1k, 2.8k | 0.11, 0.08 |
 
-A cached stylesheet and its 304 run at 20-28k requests per second, against
-26-33k for the bare `/plaintext` in the same runs, so `wrap-static` with
+With the default pool, a cached stylesheet runs at 22-27k requests per second
+and its 304 at 25-28k, against 26-33k for the bare `/plaintext` in the same
+runs, so `wrap-static` with
 its cache costs about as much as one handler doing a map lookup. The pool
 size doesn't matter for them, since a cache hit reads no file.
 
