@@ -174,46 +174,48 @@ What the table says:
   reconnects. Reported as measured, cause not established; it is not a
   plumeria result.
 
-### gzip (`GZIP=1`, plumeria only, same run)
+### gzip (`GZIP=1`, plumeria only)
 
-The same 12,863-byte JSON page three ways (see Run), `ka` only:
+The same 12,863-byte JSON page three ways (see Run), `ka` only. The
+"before" column is the main run above, on `main` at `f82467b`, before the
+decline-path fix. The "after" column is two rounds on `main` at `776a2c8`
+(PR #22), run once the host had quietened (load 4.1 to 7.0 throughout),
+given as the range of the two.
 
-| variant | bytes per response | ka c=10 | ka c=100 | p99 c=100 |
-|---|---:|---:|---:|---:|
-| `/plaintext` (main table, for scale) | 13 | 31.8k | 29.1k | 25 ms |
-| `page`: bare handler | 12,863 | 27.3k | 27.7k | 35 ms |
-| `page-gz no-ae`: `wrap-gzip`, client sends no `Accept-Encoding` | 12,863 | 22.7k | 22.5k | 40 ms |
-| `page-gz gzip`: `wrap-gzip`, gzip client | 1,317 | 19.2k | 17.7k | 97 ms |
+| variant | bytes | ka c=10 before | ka c=10 after | ka c=100 before | ka c=100 after |
+|---|---:|---:|---:|---:|---:|
+| `/plaintext` (for scale) | 13 | 31.8k | 29.9-33.2k | 29.1k | 25.8-30.2k |
+| `page`: bare handler | 12,863 | 27.3k | 26.0-29.0k | 27.7k | 27.7-28.8k |
+| `page-gz no-ae`: `wrap-gzip`, no `Accept-Encoding` | 12,863 | 22.7k | 27.8-29.4k | 22.5k | 25.2-25.9k |
+| `page-gz gzip`: `wrap-gzip`, gzip client | 1,317 | 19.2k | 20.0-23.2k | 17.7k | 17.8-20.5k |
 
 **Read the gzip rows as CPU cost, not as a verdict on gzip.** ab and the
 server share one machine and talk over loopback, where moving 12.8 KB costs
 almost nothing. So the 10x smaller response saves no time here, and what
-the table shows is the price of compressing on every request: about 30%
-fewer requests per second than the bare page at c=10, 36% at c=100, with
-the p99 roughly tripled. Over a real network, and above all a slow or
-metered one, sending 1.3 KB in place of 12.8 KB is usually the bigger
-effect. The page is also compressed fresh on every request, since nothing
-caches it.
+the table shows is the price of compressing on every request: 11 to 36%
+fewer requests per second than the bare page in the same round, with the
+p99 at c=100 about double (56-62 ms against 23-26 ms after the fix). Over
+a real network, and above all a slow or metered one, sending 1.3 KB in
+place of 12.8 KB is usually the bigger effect. The page is also compressed
+fresh on every request, since nothing caches it.
 
-**The middleware costs about 17% even when it declines.** A single-core
-probe of the handler alone (`(w req)` called in a loop, after a warmup)
-gives 0.03 us for the bare handler, 24.5 us through `wrap-gzip` for a
-client with no `Accept-Encoding`, and 98 us for a gzip client. Of the 24.5
-us, 21 us is `.getBytes` turning the 12.8 KB String into UTF-8: the decline
-path encodes the body only to compare its length with `:min-size` before
-adding `Vary`. That is the F.14 deferred minor ("a String body is encoded
-for a non-gzip client just to decide Vary"), and the probe shows it is most
-of the cost.
+**Declining used to cost about 17%; it is now within the noise.** Before
+the fix, a single-core probe of the handler alone (`(w req)` called in a
+loop, after a warmup) gave 0.03 us for the bare handler, 24.5 us through
+`wrap-gzip` for a client with no `Accept-Encoding`, and 98 us for a gzip
+client. Of the 24.5 us, 21 us was `.getBytes` turning the 12.8 KB String
+into UTF-8, only to compare its length with `:min-size` before adding
+`Vary` (the F.14 deferred minor). PR #22 sizes a String without encoding
+it (`utf8-at-least?`), and the same probe now gives 2.6 us for the decline
+path, with the gzip client unchanged at about 100 us.
 
-**Fixed the same day** (PR #22): the decline path now sizes a String
-without encoding it (`utf8-at-least?`), and the same probe gives 2.6 us in
-place of 24.5 us; the gzip-client path is unchanged at about 100 us. The
-table above predates the fix. An end-to-end A/B, `main` and the fix
-alternating for two rounds each, ran with the host's load at 8 to 17 from
-other work and came out noisy. The declined/bare throughput ratio was
-0.85 and 0.87 on `main` and 0.71 and 0.92 with the fix at c=10, and 0.69
-and 0.76 against 0.91 and 1.07 at c=100. So the probe is the number to go
-by until a quiet re-run.
+End to end, declined/bare throughput in the same round went from 0.83
+(c=10) and 0.81 (c=100) before the fix to 0.96 and 1.13 at c=10 and 0.94
+and 0.87 at c=100 after it. The bare page itself moved 10% between the two
+quiet rounds (29.0k, then 26.0k at c=10), so read the "after" ratios as "no
+cost this host can resolve" rather than as exact figures. An earlier A/B,
+taken while another session's work held the load at 8 to 17, was too noisy
+to use and isn't quoted here.
 
 32 MB over loopback, measured on 2026-11-04 and not re-run on 2026-11-05,
 plumeria only (`BIG=1`), three curls each: `GET /big`
