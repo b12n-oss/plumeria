@@ -280,6 +280,26 @@
 
 ;; ---- the middleware ----
 
+(defn- utf8-at-least?
+  "Whether `s` encodes to at least `n` bytes of UTF-8, without encoding it.
+  A Jolt String counts code points, each 1 to 4 bytes (a lone surrogate is
+  3), so `n` chars or more always suffice and fewer than `n`/4 never do;
+  only between the two are the chars counted, and only until `n` is reached."
+  [^String s n]
+  (let [len (.length s)]
+    (cond
+      (>= len n) true
+      (< (* 4 len) n) false
+      :else (loop [i 0 total 0]
+              (cond
+                (>= total n) true
+                (= i len) false
+                :else (let [c (int (.charAt s i))]
+                        (recur (inc i) (+ total (cond (< c 0x80) 1
+                                                      (< c 0x800) 2
+                                                      (< c 0x10000) 3
+                                                      :else 4)))))))))
+
 (defn- compressor-for
   "A fn that turns `resp` into its compressed form (body or :stream replaced),
   or nil when the body isn't one this middleware handles."
@@ -292,10 +312,14 @@
       (fn [] (assoc resp :body (compressing-stream body)))
       (sequential? body)
       (fn [] (assoc resp :body (compressing-stream (seq-stream body))))
-      (or (string? body) (bytes? body))
-      (let [b (if (string? body) (.getBytes ^String body "UTF-8") body)]
-        (when (>= (alength ^bytes b) min-size)
-          (fn [] (assoc resp :body (gzip-bytes b)))))
+      ;; a String is encoded only when it is compressed: the decline path
+      ;; (a client without gzip) needs its size and nothing else
+      (string? body)
+      (when (utf8-at-least? body min-size)
+        (fn [] (assoc resp :body (gzip-bytes (.getBytes ^String body "UTF-8")))))
+      (bytes? body)
+      (when (>= (alength ^bytes body) min-size)
+        (fn [] (assoc resp :body (gzip-bytes body))))
       :else nil)))
 
 (defn- bodyless-or-partial? [status]

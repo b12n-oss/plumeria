@@ -362,8 +362,9 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   loopback, keep-alive c=10): 27.3k req/s bare, 22.7k through `wrap-gzip`
   for a client that doesn't accept gzip, 19.2k compressed to 1.3 KB. Of the
   decline path's 24.5 us per call, 21 us is encoding a String body to UTF-8
-  only to compare its length with `:min-size`. Measuring the length without
-  encoding would recover most of it.
+  only to compare its length with `:min-size`. Fixed the same day: the
+  length is now measured without encoding (`utf8-at-least?`), and the decline
+  path takes 2.6 us.
 - [ ] **`F.15` · Static files.** `ETag`/`Last-Modified` with `304`, and
   `Range`/`206` for media and resumed downloads. Ring's `file-response` runs
   once `jolt-lang/time` provides `java.util.Locale` (see `F.16`), but it has no
