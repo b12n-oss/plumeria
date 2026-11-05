@@ -207,13 +207,30 @@
   ([resp connection head?]
    (String. (render-bytes resp connection head?) "UTF-8")))
 
+(defrecord FileRange [file offset length])
+
+(defn file-range
+  "A response body of `length` bytes of `file` from byte `offset` (F.15): core
+  sends exactly those bytes with that Content-Length, read on the server's disk
+  pool like a whole File. Throws IllegalArgumentException unless `file` is a
+  java.io.File and `offset` and `length` are non-negative integers."
+  [file offset length]
+  (when-not (instance? java.io.File file)
+    (throw (IllegalArgumentException. "file-range: file must be a java.io.File")))
+  (when-not (and (integer? offset) (integer? length) (>= offset 0) (>= length 0))
+    (throw (IllegalArgumentException. "file-range: offset and length must be non-negative integers")))
+  (->FileRange file (long offset) (long length)))
+
+(defn file-range? "True for a body made by file-range." [x] (instance? FileRange x))
+
 (defn body-kind
-  "How a response body is written: :file for a java.io.File, :stream for an
-  InputStream or a sequential (chunks), :buffered for anything else (nil,
-  String, byte[], numbers, maps)."
+  "How a response body is written: :file for a java.io.File or a file-range,
+  :stream for an InputStream or a sequential (chunks), :buffered for anything
+  else (nil, String, byte[], numbers, maps)."
   [body]
   (cond
     (instance? java.io.File body)        :file
+    (instance? FileRange body)           :file
     (instance? java.io.InputStream body) :stream
     (sequential? body)                   :stream
     :else                                :buffered))

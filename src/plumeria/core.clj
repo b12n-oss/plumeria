@@ -155,20 +155,25 @@
              false)))))))
 
 (defn- write-file!
-  "Write a response whose :body is a java.io.File: the header block with the
-  file's length as Content-Length, then the file in WRITE-SLICE slices through
-  `send!`. A file that can't be opened gets the 500/close fallback and answers
+  "Write a response whose :body is a java.io.File or a response/file-range:
+  the header block with the byte count as Content-Length (a File's length, or
+  the range's :length), then those bytes (from the range's :offset) in
+  WRITE-SLICE slices through `send!`. A file that can't be opened gets the 500/close fallback and answers
   false. Answers true only if every send succeeded and the file held as many
   bytes as its length said and could read them (a short or failed read
   leaves the response short, so the caller must close; see pump!). A HEAD request or a bodyless status sends the head alone."
   [send! resp connection head? report]
-  (let [^java.io.File f (:body resp)
+  (let [body (:body resp)
+        ^java.io.File f (if (response/file-range? body) (:file body) body)
         in (try (java.io.FileInputStream. f)
                 (catch Exception e (report :file-failed {:throwable e :file f}) nil))]
     (if (nil? in)
       (do (write-resp! send! {:status 500 :body "error"} "close") false)
       (try
-        (let [n    (.length f)
+        (let [[offset n] (if (response/file-range? body) [(:offset body) (:length body)] [0 (.length f)])
+              ;; skip seeks (FileInputStream.skip is an lseek); a range past the
+              ;; end then reads short, which closes like a shrunk file
+              _    (when (pos? offset) (.skip ^java.io.InputStream in (long offset)))
               head (try (response/render-head resp connection n)
                         (catch Exception e (report :render-failed {:throwable e}) ::render-failed))]
           (cond
