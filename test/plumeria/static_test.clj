@@ -3,7 +3,9 @@
   server (index files, redirects, Cache-Control, SPA fallback, the cache)."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests]]
-            [plumeria.static :as static]))
+            [plumeria.core :as http]
+            [plumeria.static :as static]
+            [plumeria.test-client :as client]))
 
 (def ^:private no-attrs (into-array java.nio.file.attribute.FileAttribute []))
 
@@ -78,6 +80,112 @@
     (is (= "audio/mpeg" (static/content-type "s.mp3" mt)))
     (is (= "application/octet-stream" (static/content-type "noext" mt)))
     (is (= "x/y" (static/content-type "a.foo" (merge mt {"foo" "x/y"}))))))
+
+;; ---- wrap-static over a real server (Task 6) ----
+
+(defn- inner [req]
+  (if (= "/api/ping" (:uri req)) {:status 200 :body "pong"} {:status 404 :body "nf"}))
+
+(defn- serve [opts] (http/run-server (static/wrap-static inner root (merge {:cache? false} opts)) {:port 0 :idle-ms 5000}))
+(def ^:private plain (serve {}))
+
+(defn- fetch
+  ([srv path] (fetch srv path ""))
+  ([srv path extra] (fetch srv "GET" path extra))
+  ([srv method path extra]
+   (let [[s in] (client/open (:port srv))]
+     (client/send! s (str method " " path " HTTP/1.1\r\nHost: x\r\n" extra "\r\n"))
+     (let [r (client/read-response in (= "HEAD" method))]
+       (client/close s)
+       (assoc r :text (String. ^bytes (:body r) "UTF-8"))))))
+
+(defn- hv [r name] (client/head-value (:head r) name))
+
+(deftest serves-a-file
+  (let [r (fetch plain "/a.txt")]
+    (is (= 200 (:status r)))
+    (is (= "alpha" (:text r)))
+    (is (= "text/plain; charset=utf-8" (hv r "content-type")))
+    (is (some? (hv r "etag")))
+    (is (some? (hv r "last-modified")))
+    (is (= "bytes" (hv r "accept-ranges")))))
+
+(deftest encoded-names-serve
+  (is (= "cafe" (:text (fetch plain "/caf%C3%A9.txt"))))
+  (is (= "body{}" (:text (fetch plain "/a%20b.css"))))
+  (is (= "nf" (:text (fetch plain "/%zz")))))
+
+(deftest query-string-ignored
+  (is (= "alpha" (:text (fetch plain "/a.txt?v=3")))))
+
+(deftest range-through-static
+  (let [r (fetch plain "/a.txt" "Range: bytes=0-1\r\n")]
+    (is (= 206 (:status r)))
+    (is (= "al" (:text r)))))
+
+(deftest revalidation-through-static
+  (let [tag (hv (fetch plain "/a.txt") "etag")]
+    (is (= 304 (:status (fetch plain "/a.txt" (str "If-None-Match: " tag "\r\n")))))))
+
+(deftest index-and-redirect
+  (is (= "<h1>home</h1>" (:text (fetch plain "/"))))
+  (is (= "<h1>docs</h1>" (:text (fetch plain "/docs/"))))
+  (let [r (fetch plain "/docs")]
+    (is (= 301 (:status r)))
+    (is (= "/docs/" (hv r "location"))))
+  (is (= "/docs/?x=1" (hv (fetch plain "/docs?x=1") "location"))))
+
+(deftest falls-through
+  (is (= [404 "nf"] ((juxt :status :text) (fetch plain "/missing"))))
+  (is (= [404 "nf"] ((juxt :status :text) (fetch plain "/.env"))))
+  (is (= [404 "nf"] ((juxt :status :text) (fetch plain "/../a.txt"))))
+  (is (= [404 "nf"] ((juxt :status :text) (fetch plain "/outside-link"))))
+  (is (= "nf" (:text (fetch plain "POST" "/a.txt" "Content-Length: 0\r\n"))))
+  (is (= "pong" (:text (fetch plain "/api/ping")))))
+
+(deftest head-gets-headers
+  (let [r (fetch plain "HEAD" "/a.txt" "")]
+    (is (= 200 (:status r)))
+    (is (= "5" (hv r "content-length")))))
+
+(deftest prefix-mount
+  (let [srv (serve {:prefix "/assets"})]
+    (is (= "alpha" (:text (fetch srv "/assets/a.txt"))))
+    (is (= "nf" (:text (fetch srv "/a.txt"))))
+    (is (= "/assets/" (hv (fetch srv "/assets") "location")))
+    (http/stop-server srv)))
+
+(deftest cache-control-forms
+  (let [a (serve {:cache-control "public, max-age=60"})
+        b (serve {:cache-control (fn [p] (when (str/ends-with? p ".css") "immutable"))})]
+    (is (= "public, max-age=60" (hv (fetch a "/a.txt") "cache-control")))
+    (is (= "immutable" (hv (fetch b "/a%20b.css") "cache-control")))
+    (is (nil? (hv (fetch b "/a.txt") "cache-control")))
+    (http/stop-server a) (http/stop-server b)))
+
+(deftest spa-fallback
+  (let [srv (serve {:spa-fallback "index.html" :cache-control "public, max-age=31536000, immutable"})
+        html "Accept: text/html,*/*\r\n"]
+    (let [r (fetch srv "/settings/profile" html)]
+      (is (= 200 (:status r)))
+      (is (= "<h1>home</h1>" (:text r)))
+      (is (= "no-cache" (hv r "cache-control"))))
+    (is (= "nf" (:text (fetch srv "/settings/profile" "Accept: application/json\r\n"))))
+    (is (= "nf" (:text (fetch srv "/missing.js" html))))
+    (is (= "pong" (:text (fetch srv "/api/ping" html))))
+    (is (= "public, max-age=31536000, immutable" (hv (fetch srv "/a.txt") "cache-control")))
+    (is (= "nf" (:text (fetch plain "/settings/profile" html))))
+    (http/stop-server srv)))
+
+(deftest spa-fallback-fn-cache-control
+  (let [srv (serve {:spa-fallback "index.html" :cache-control (fn [p] (when (= p "index.html") "max-age=5"))})]
+    (is (= "max-age=5" (hv (fetch srv "/deep/link" "Accept: text/html\r\n") "cache-control")))
+    (http/stop-server srv)))
+
+(deftest bad-root-throws
+  (is (thrown? IllegalArgumentException (static/wrap-static inner (java.io.File. base "nope") {})))
+  (is (thrown? IllegalArgumentException (static/wrap-static inner (java.io.File. root "a.txt") {})))
+  (is (thrown? IllegalArgumentException (static/wrap-static inner root {:spa-fallback "no-such.html"}))))
 
 ;; MORE-TESTS
 

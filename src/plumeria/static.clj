@@ -6,7 +6,9 @@
   serve (another method, a path outside the mount, an unsafe path, a missing
   file) goes to the wrapped handler, so a traversal attempt looks exactly like
   a miss."
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [plumeria.files :as files]
+            [plumeria.response :as response]))
 
 ;; Adapted from jolt-lang/ring-chez-adapter (EPL-2.0),
 ;; ring_chez/middleware/static.clj: the mime table, the dotfile rule and the
@@ -123,3 +125,119 @@
                          (java.nio.file.Files/isDirectory real no-link-opts)))
             (.toFile real)))))
     (catch Exception _ nil)))
+
+;; ---- wrap-static -----------------------------------------------------------
+
+(def ^:private default-opts
+  {:prefix nil :index-files ["index.html"] :allow-symlinks? false
+   :cache-control nil :spa-fallback nil :mime-types {}})
+
+(defn- root-real-of
+  "The real Path of the mount root, or throw: a missing root is a startup
+  mistake, not a run of 404s."
+  [root]
+  (let [^java.io.File f (if (instance? java.io.File root) root (java.io.File. (str root)))]
+    (when-not (.isDirectory f)
+      (throw (IllegalArgumentException. (str "wrap-static: root is not a directory: " f))))
+    (.toRealPath (.toPath f) no-link-opts)))
+
+(defn- cache-control-for [cc rel]
+  (cond (string? cc) cc
+        (ifn? cc)    (cc rel)
+        :else        nil))
+
+(defn- file-response
+  "A 200 for `f` with its content type and `cc` (a Cache-Control value or nil),
+  made conditional (304/206/416) for `req`."
+  [req ^java.io.File f cc opts]
+  (let [size  (.length f)
+        mtime (.lastModified f)
+        hs    (cond-> {"Content-Type" (content-type (.getName f) (:mime-types opts))}
+                cc (assoc "Cache-Control" cc))]
+    (files/conditional req {:status 200 :headers hs :body f}
+                       {:size size :mtime mtime
+                        :etag (files/file-etag size mtime)
+                        :last-modified (files/http-date mtime)
+                        :slice #(response/file-range f %1 %2)})))
+
+(defn- locate
+  "What a request names under the mount: nil (not ours: hand it on),
+  {:redirect location} for a directory asked for without its slash, or
+  {:file f :rel \"a/b.css\"}."
+  [req root-real opts]
+  (when (#{:get :head} (:request-method req))
+    (let [r (request-segments (:uri req) (:prefix opts))]
+      (when (map? r)
+        (let [{:keys [segments dir?]} r
+              ^java.io.File f (resolve-file root-real segments opts)]
+          (cond
+            (nil? f) nil
+            (.isDirectory f)
+            (if dir?
+              (some (fn [ix]
+                      (let [ss (conj segments ix)
+                            ^java.io.File g (resolve-file root-real ss opts)]
+                        (when (and g (.isFile g)) {:file g :rel (str/join "/" ss)})))
+                    (:index-files opts))
+              {:redirect (str (:uri req) "/" (when-let [q (:query-string req)] (str "?" q)))})
+            dir? nil
+            :else {:file f :rel (str/join "/" segments)}))))))
+
+(defn- spa-request?
+  "A navigation the SPA fallback answers: GET or HEAD, Accept includes
+  text/html, and the path's last segment has no dot (so /app.js stays 404)."
+  [req]
+  (and (#{:get :head} (:request-method req))
+       (str/includes? (str/lower-case (str (get-in req [:headers "accept"]))) "text/html")
+       (not (str/includes? (or (last (str/split (:uri req) #"/")) "") "."))))
+
+(defn wrap-static
+  "Ring middleware serving the directory `root` (a path or java.io.File; it
+  must exist, or this throws). A GET or HEAD for a file under it answers 200
+  with Content-Type, ETag, Last-Modified and Accept-Ranges, or 304/206/416 as
+  the request asks (plumeria.files/conditional). Anything else goes to
+  `handler`: another method, a path outside :prefix, an unsafe path (`..`, an
+  encoded / or backslash, a NUL, a dotfile other than /.well-known/, a symlink), or a
+  missing file.
+
+  opts:
+    :prefix           mount point, e.g. \"/assets\" (default nil: /)
+    :index-files      tried in order for a directory (default [\"index.html\"]);
+                      a directory asked for without its slash gets a 301 to it
+    :allow-symlinks?  follow symlinks that stay inside root (default false)
+    :cache-control    nil (none), a String for every file, or a fn of the
+                      path under root (\"css/app.3f9a.css\") answering a value
+                      or nil
+    :spa-fallback     a path under root, e.g. \"index.html\": a GET/HEAD the
+                      handler answers 404, whose Accept has text/html and whose
+                      last segment has no dot, gets that file (Cache-Control:
+                      no-cache, unless a :cache-control fn answers for it)
+    :mime-types       extension -> Content-Type, merged over default-mime-types
+
+  A file counts as changed only when its size or modification time changes (as
+  nginx's validators). A deploy that keeps both, such as a build that sets
+  every mtime to one date (SOURCE_DATE_EPOCH), must touch changed files or use
+  content-hashed names, or clients keep the old copy."
+  [handler root opts]
+  (let [opts      (-> (merge default-opts opts)
+                      (update :mime-types #(merge default-mime-types %)))
+        root-real (root-real-of root)
+        fb        (when-let [p (:spa-fallback opts)]
+                    (let [ss (vec (remove str/blank? (str/split p #"/")))
+                          ^java.io.File f (resolve-file root-real ss opts)]
+                      (when-not (and f (.isFile f))
+                        (throw (IllegalArgumentException. (str "wrap-static: :spa-fallback is not a file under root: " p))))
+                      {:file f :rel (str/join "/" ss)}))
+        cc        (:cache-control opts)]
+    (fn [req]
+      (let [hit (locate req root-real opts)]
+        (cond
+          (:redirect hit) {:status 301 :headers {"Location" (:redirect hit)} :body ""}
+          hit (file-response req (:file hit) (cache-control-for cc (:rel hit)) opts)
+          :else
+          (let [resp (handler req)]
+            (if (and fb (map? resp) (= 404 (:status resp)) (spa-request? req))
+              (file-response req (:file fb)
+                             (or (when (and (not (string? cc)) (ifn? cc)) (cc (:rel fb))) "no-cache")
+                             opts)
+              resp)))))))
