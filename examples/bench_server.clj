@@ -8,8 +8,15 @@
   GET /plaintext and GET /json are the ab endpoints. For the large-transfer
   cells (BIG=1 benchmark/run.sh): GET /big answers a fixed 32 MB body, POST
   /upload counts a streamed body (F.12, nothing held in memory) and POST
-  /upload-buffered counts a body read whole before the handler (the P.2 path)."
-  (:require [plumeria.core :as http]))
+  /upload-buffered counts a body read whole before the handler (the P.2 path).
+
+  For the gzip cells (GZIP=1 benchmark/run.sh), plumeria only: GET /page
+  answers a fixed 12.6 KB JSON body as is, and GET /page-gz answers the same body
+  through plumeria.gzip/wrap-gzip. Only /page-gz has middleware, so the bare
+  routes above still measure the server alone."
+  (:require [clojure.string :as str]
+            [plumeria.core :as http]
+            [plumeria.gzip :as gzip]))
 
 (def ^:const plaintext-body "Hello, World!")
 (def ^:const json-body "{\"message\":\"Hello, World!\"}")
@@ -17,6 +24,22 @@
 ;; built on first use, so the ab cells don't run with 32 MB live that the
 ;; reference servers don't hold
 (def big-body (delay (byte-array big-size (byte 97))))
+;; 160 records of about 100 bytes: a JSON API page, compressible as such pages
+;; usually are
+(def page-body
+  (str "["
+       (str/join ","
+                 (for [i (range 160)]
+                   (str "{\"id\":" i ",\"name\":\"item-" i "\",\"price\":" (* i 3)
+                        ".99,\"tags\":[\"alpha\",\"beta\"],\"active\":true}")))
+       "]"))
+
+(defn- page [_request]
+  {:status 200
+   :headers {"Content-Type" "application/json"}
+   :body page-body})
+
+(def ^:private page-gz (gzip/wrap-gzip page))
 
 (defn- count-bytes
   "Read a streamed body to its end through a 64 KB buffer; the bytes read."
@@ -34,6 +57,8 @@
     [:get "/json"] {:status 200
                     :headers {"Content-Type" "application/json"}
                     :body json-body}
+    [:get "/page"] (page request)
+    [:get "/page-gz"] (page-gz request)
     [:get "/big"] {:status 200
                    :headers {"Content-Type" "application/octet-stream"}
                    :body @big-body}

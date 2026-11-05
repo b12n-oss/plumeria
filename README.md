@@ -242,7 +242,7 @@ jolt -m routed-server      # routing + JSON demo; curl http://127.0.0.1:18090/js
 # test suite (absolute paths + JOLT_PWD, so a source-mode bin/jolt, which
 # cd's into its checkout, still finds this project; `bb test` does all of
 # this, including the -A:test flag ring_compat needs)
-for t in socket parse request response conn json router proxy keepalive framing chunked stream-body stream body sse lifecycle error; do
+for t in socket parse request response conn json router proxy keepalive framing chunked stream-body stream body sse lifecycle error gzip; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
 # ring_compat pulls ring-core, a test-only git dep, so it runs with -A:test
@@ -254,13 +254,13 @@ JOLT_PWD="$PWD" JOLT_QUIET=1 jolt -A:test run "$PWD/test/plumeria/ring_compat_te
 
 `bb bench` runs `ab` against plumeria and minimal Undertow and Jetty servers,
 all on the same bare handler (`benchmark/README.md` has the method and the
-caveats). On one M-series Mac, keep-alive, one run (2026-11-04):
+caveats). On one M-series Mac, keep-alive, one run (2026-11-05):
 
 | | c=10 | c=100 |
 |---|---:|---:|
-| undertow | 69.3k req/s | 69.5k req/s |
-| jetty | 68.3k req/s | 71.3k req/s |
-| plumeria | 28.3k req/s | 29.2k req/s |
+| undertow | 57.8k req/s | 65.1k req/s |
+| jetty | 63.1k req/s | 69.5k req/s |
+| plumeria | 31.8k req/s | 29.1k req/s |
 
 That machine caps new connections at about 3k/s for every server, so the
 non-keep-alive cells there measure the host, not the servers. A 32 MB GET
@@ -268,6 +268,12 @@ takes about 0.025 s over loopback. A 32 MB POST takes 0.9 s, bound by jolt's
 socket read; on a jolt build with the fix in jolt-lang/jolt#1503 it takes
 0.025 to 0.037 s. `bb bench-micro` times the request parser and renderer on
 their own.
+
+`GZIP=1 bb bench` adds a 12.8 KB JSON page served bare and through
+`wrap-gzip`. At c=10 it ran at 27.3k req/s bare and 19.2k compressed, with
+the response down from 12,863 to 1,317 bytes. Over loopback the bytes cost
+almost nothing, so that gap is compression's CPU price. On a real network
+the smaller response usually matters more.
 
 ## Not yet (deferred to follow-on work)
 

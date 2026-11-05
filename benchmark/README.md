@@ -28,6 +28,7 @@ RCA=... RCA_STRATEGY=fibers bb bench            # + ring-chez (:fibers)
 SERVERS="plumeria" bb bench                     # subset of undertow/jetty/plumeria/rca
 JSON=1 bb bench                                 # add a /json pass
 BIG=1 bb bench                                  # add the 32 MB GET and POST cells
+GZIP=1 bb bench                                 # add the wrap-gzip ka cells
 N=2000 C_LIST="10" bb bench                     # quick smoke run
 SETTLE=0 bb bench                               # don't wait for TIME_WAIT between cells
 ```
@@ -61,6 +62,21 @@ table). `DIAGNOSE=0` skips it.
 `POST /upload-buffered` (read whole before the handler, the P.2 path). A
 non-200, a short body or a failed curl prints `FAILED` in place of a timing.
 The references don't serve those routes.
+
+`GZIP=1` adds plumeria-only `ka` cells for `plumeria.gzip/wrap-gzip` (F.14),
+all on the same 12,863-byte JSON page (160 records):
+
+- `page` serves `GET /page` with the bare handler.
+- `page-gz no-ae` sends `GET /page-gz`, the same handler inside `wrap-gzip`,
+  with no `Accept-Encoding` header. That is the middleware's cost when it
+  declines to compress.
+- `page-gz gzip` sends the same request with `Accept-Encoding: gzip`, so the
+  page is compressed on every request, down to 1,317 bytes.
+
+Before the cells the runner prints each variant's status, size on the wire
+and `Content-Encoding`, so a variant that stops compressing shows up there.
+Only `/page-gz` goes through middleware, which leaves the main table
+measuring bare handlers.
 
 ## Micro
 
@@ -102,14 +118,17 @@ read the `ka` cells, which reuse their connections. The full trace, including
 why a cell run straight after a `plain` one measures low until the entries
 expire, is in ring-chez-adapter's `benchmark/README.md`.
 
-## Findings (M-series Mac, jolt v0.8.23-320 nightly, JDK 25, colocated, `ab -n 10000`, 2026-11-04)
+## Findings (M-series Mac, jolt v0.8.23-320 nightly, JDK 25, colocated, `ab -n 10000`, 2026-11-05)
 
 One run per cell, after the TIME_WAIT entries from the cell before had
 drained (no settle ran out). `N=10000` rather than ring-chez's 20000 because
 stock macOS's port table can't hold a 20000-request `plain` cell (above).
-ring-chez-adapter at its `fa0674e` checkout (v0.8.0). plumeria at P.3 plus
-the `:max-requests` default of 1000. The host's load average was 4 to 5
-through the run, so read the rows against each other.
+ring-chez-adapter at its `fa0674e` checkout (v0.8.0). plumeria at `main`
+after F.14 (`f82467b`), with the `:max-requests` default of 1000. The host's
+load average was 5 to 7 through the main run. ring-chez `:fibers` ran
+separately straight after, and by its end the load had risen to 28 from
+other work on the host, so treat that row as approximate. Its numbers do
+match the previous run of this table (17.4k and 17.6k).
 
 **Host caveat.** This machine measures every server's `plain` cells at about
 3k req/s, undertow included, where ring-chez's README reports 22 to 26k for
@@ -117,47 +136,78 @@ undertow, 19 to 26k for jetty and 16k for its own adapter on an M-series Mac
 with the same `ab` setup. Something on this host caps connects at about 3k/s.
 So rows in this table compare with each other, not with ring-chez's table,
 and the `plain` column says nothing about the servers. The JVM keep-alive
-cells moved from 55-63k in the first run of this table to 68-71k here with
-no change to them, which is how much the host itself varies.
+cells read 55-63k, then 68-71k, then 58-70k over three runs with no change
+to them, which is how much the host itself varies.
 
 | server | plain c=10 | ka c=10 | plain c=100 | ka c=100 |
 |---|---:|---:|---:|---:|
-| undertow | 3.3k | 69.3k | 3.4k | 69.5k |
-| jetty | 3.3k | 68.3k | 3.3k | 71.3k |
-| plumeria | 3.1k | 28.3k | 3.1k | 29.2k |
-| ring-chez `:threads` | 3.0k | 38.0k | 3.4k | 1.2k |
-| ring-chez `:fibers` | 3.1k | 17.4k | 2.8k | 17.6k |
+| undertow | 3.0k | 57.8k | 3.2k | 65.1k |
+| jetty | 3.3k | 63.1k | 3.2k | 69.5k |
+| plumeria | 3.1k | 31.8k | 3.3k | 29.1k |
+| ring-chez `:threads` | 3.1k | 45.3k | 3.1k | 0.9k |
+| ring-chez `:fibers` | 2.6k | 17.5k | 3.1k | 18.9k |
 
-plumeria alone, re-run at the end: 29.4k and 29.5k (`ka` c=10 / c=100).
-`/json`, plain: undertow 3.4k / 3.1k, jetty 3.1k / 3.3k, plumeria 3.2k /
-3.2k, ring-chez `:threads` 3.3k / 3.3k (c=10 / c=100; the `:fibers` pass ran
+`/json`, plain: undertow 2.9k / 3.2k, jetty 3.1k / 3.0k, plumeria 2.9k /
+3.1k, ring-chez `:threads` 3.2k / 3.0k (c=10 / c=100; the `:fibers` pass ran
 the plaintext cells only). The body is 27 bytes instead of 13 and nothing
 else differs.
 
 What the table says:
 
 - **`plain` is this host's connect ceiling, not the servers.** Every server
-  lands between 2.8k and 3.4k; see the caveat above.
+  lands between 2.6k and 3.3k; see the caveat above.
 - **`ka` is where the servers differ.** Read as 1/throughput at c=10 (ten
   connections across several carriers, so a budget of server time per
-  request rather than a latency): about 35 us for plumeria (28.3k req/s),
-  26 us for ring-chez `:threads` (its handler runs on a worker thread),
-  14 to 15 us for the JVM servers, and 57 us for ring-chez `:fibers`, whose
-  handler runs on the connection fiber as plumeria's does. In the first run
-  of this table plumeria was 22.7k and 18.2k and level with ring-chez
-  `:fibers` at c=100. The `P.3` pass (parser, renderer, a read buffer per
-  connection; ROADMAP) is that difference.
-- **The `ka=` column now shows the `:max-requests` default of 1000.** 6 of
-  10000 requests reconnected at c=10 and none at c=100; with the old
-  default of 100 it was 96 and 47.
-- **ring-chez `:threads` at `ka c=100` is still unexplained.** 1.2k req/s
-  with a 7.1 s max and 40% of requests reconnecting, as in the first run
-  (1.1k, then 948 req/s re-run alone). Its README reports 40.8 to 43.5k for
-  this cell, and the multi-second maxima look like SYN retransmit backoff on
+  request rather than a latency): about 31 us for plumeria (31.8k req/s),
+  22 us for ring-chez `:threads` (its handler runs on a worker thread),
+  16 to 17 us for the JVM servers, and 57 us for ring-chez `:fibers`, whose
+  handler runs on the connection fiber as plumeria's does. The previous run
+  of this table had plumeria at 28.3k and 29.2k, and the first run at 22.7k
+  and 18.2k, before the `P.3` pass (parser, renderer, a read buffer per
+  connection; ROADMAP).
+- **The `ka=` column shows the `:max-requests` default of 1000.** 3 of
+  10000 requests reconnected at c=10 and none at c=100.
+- **ring-chez `:threads` at `ka c=100` is still unexplained.** 894 req/s
+  with a 9.8 s max and 40% of requests reconnecting, as in both earlier runs
+  (1.1k, 948 and 1.2k req/s). Its README reports 40.8 to 43.5k for this
+  cell, and the multi-second maxima look like SYN retransmit backoff on
   reconnects. Reported as measured, cause not established; it is not a
   plumeria result.
 
-32 MB over loopback, plumeria only (`BIG=1`), three curls each: `GET /big`
+### gzip (`GZIP=1`, plumeria only, same run)
+
+The same 12,863-byte JSON page three ways (see Run), `ka` only:
+
+| variant | bytes per response | ka c=10 | ka c=100 | p99 c=100 |
+|---|---:|---:|---:|---:|
+| `/plaintext` (main table, for scale) | 13 | 31.8k | 29.1k | 25 ms |
+| `page`: bare handler | 12,863 | 27.3k | 27.7k | 35 ms |
+| `page-gz no-ae`: `wrap-gzip`, client sends no `Accept-Encoding` | 12,863 | 22.7k | 22.5k | 40 ms |
+| `page-gz gzip`: `wrap-gzip`, gzip client | 1,317 | 19.2k | 17.7k | 97 ms |
+
+**Read the gzip rows as CPU cost, not as a verdict on gzip.** ab and the
+server share one machine and talk over loopback, where moving 12.8 KB costs
+almost nothing. So the 10x smaller response saves no time here, and what
+the table shows is the price of compressing on every request: about 30%
+fewer requests per second than the bare page at c=10, 36% at c=100, with
+the p99 roughly tripled. Over a real network, and above all a slow or
+metered one, sending 1.3 KB in place of 12.8 KB is usually the bigger
+effect. The page is also compressed fresh on every request, since nothing
+caches it.
+
+**The middleware costs about 17% even when it declines.** A single-core
+probe of the handler alone (`(w req)` called in a loop, after a warmup)
+gives 0.03 us for the bare handler, 24.5 us through `wrap-gzip` for a
+client with no `Accept-Encoding`, and 98 us for a gzip client. Of the 24.5
+us, 21 us is `.getBytes` turning the 12.8 KB String into UTF-8: the decline
+path encodes the body only to compare its length with `:min-size` before
+adding `Vary`. That is the F.14 deferred minor ("a String body is encoded
+for a non-gzip client just to decide Vary"), and the probe shows it is most
+of the cost. Measuring the String's length without encoding it would remove
+most of that 17%.
+
+32 MB over loopback, measured on 2026-11-04 and not re-run on 2026-11-05,
+plumeria only (`BIG=1`), three curls each: `GET /big`
 0.024 to 0.028 s; `POST /upload`, the streamed F.12 path, 0.908 to 0.939 s;
 `POST /upload-buffered`, read whole through `read-body!` (the P.2 path),
 0.907 to 0.923 s. Both POSTs are bound by jolt's socket read, which copied
