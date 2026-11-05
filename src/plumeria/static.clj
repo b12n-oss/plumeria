@@ -338,8 +338,15 @@
         base  {:mtime (:mtime e) :last-modified (:last-modified e)}]
     (cond
       gzb
-      (files/conditional req {:status 200 :headers (assoc hs "Content-Encoding" "gzip") :body gzb}
-                         (assoc base :size (alength gzb) :etag (gzip/gz-etag (:etag e)) :slice (byte-slice gzb)))
+      (let [gz-tag (gzip/gz-etag (:etag e))
+            inm    (get rh "if-none-match")
+            ;; wrap-gzip around this strips -gz from If-None-Match before
+            ;; calling in, so the plain tag must revalidate the copy too
+            req    (if (and inm (files/none-match? inm (:etag e)))
+                     (assoc-in req [:headers "if-none-match"] gz-tag)
+                     req)]
+        (files/conditional req {:status 200 :headers (assoc hs "Content-Encoding" "gzip") :body gzb}
+                           (assoc base :size (alength gzb) :etag gz-tag :slice (byte-slice gzb))))
       (:bytes e)
       (files/conditional req {:status 200 :headers hs :body (:bytes e)}
                          (assoc base :size (:size e) :etag (:etag e) :slice (byte-slice (:bytes e))))
@@ -406,7 +413,10 @@
                   (let [r (when (#{:get :head} (:request-method req))
                             (request-segments (:uri req) (:prefix opts)))]
                     (when (map? r)
-                      (cached-locate cache (str (str/join "/" (:segments r)) (when (:dir? r) "/"))
+                      ;; the root is in the key: a cache shared by two mounts
+                      ;; must not answer one root's file for the other's path
+                      (cached-locate cache (str root-real "\u0000" (str/join "/" (:segments r))
+                                                (when (:dir? r) "/"))
                                      req root-real opts)))
                   (locate req root-real opts))]
         (cond

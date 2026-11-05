@@ -228,7 +228,10 @@
   (fn [req]
     (let [resp (handler req)
           body (when (map? resp) (:body resp))]
+      ;; a File that isn't there is left for core's 500: a size and mtime of
+      ;; 0 would otherwise answer 304 or 416 and hide the handler's mistake
       (if (and (instance? java.io.File body)
+               (.isFile ^java.io.File body)
                (#{:get :head} (:request-method req))
                (= 200 (or (:status resp) 200)))
         (let [^java.io.File f body

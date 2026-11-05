@@ -55,9 +55,10 @@
 
 (defn gz-etag
   "An ETag value with -gz added inside its closing quote: \"abc\" -> \"abc-gz\",
-  W/\"abc\" -> W/\"abc-gz\". A value that doesn't end in a quote is left as is."
+  W/\"abc\" -> W/\"abc-gz\". A value that doesn't end in a quote, or already
+  ends in -gz (plumeria.static tags its own gzip copies), is left as is."
   [^String etag]
-  (if (and (> (count etag) 1) (str/ends-with? etag "\""))
+  (if (and (> (count etag) 1) (str/ends-with? etag "\"") (not (str/ends-with? etag "-gz\"")))
     (str (subs etag 0 (dec (count etag))) "-gz\"")
     etag))
 

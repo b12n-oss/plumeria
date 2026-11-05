@@ -5,6 +5,7 @@
             [clojure.test :refer [deftest is run-tests]]
             [jolt.fibers :as fibers]
             [plumeria.core :as http]
+            [plumeria.gzip :as gzip]
             [plumeria.static :as static]
             [plumeria.test-client :as client]))
 
@@ -316,6 +317,34 @@
     (is (= "2222" (:text (fetch srv "/off.txt"))))
     (http/stop-server srv)))
 
+
+;; ---- final-review fixes ----
+
+(deftest shared-cache-keeps-roots-apart
+  (let [r1 (mkdir! (java.io.File. base "mount1")) r2 (mkdir! (java.io.File. base "mount2"))
+        _  (write! r1 "app.js" "ONE") _ (write! r2 "app.js" "TWO")
+        c  (static/new-cache)
+        h  (static/wrap-static (static/wrap-static inner r2 {:prefix "/b" :cache c}) r1 {:prefix "/a" :cache c})
+        get-text #(slurp (:body (h {:request-method :get :uri % :headers {}})))]
+    (is (= "ONE" (get-text "/a/app.js")))
+    (is (= "TWO" (get-text "/b/app.js")))
+    (is (= 2 (:entries (static/cache-stats c))))))
+
+(deftest wrap-gzip-around-static-keeps-304
+  (let [srv (http/run-server (gzip/wrap-gzip (static/wrap-static inner croot {:cache (static/new-cache)}))
+                             {:port 0 :idle-ms 5000})
+        css (str/join (map #(str ".g" % "{color:blue}\n") (range 300)))
+        _   (write! croot "gzc.css" css)
+        ae  "Accept-Encoding: gzip\r\n"
+        g   (fetch srv "/gzc.css" ae)
+        tag (hv g "etag")]
+    (is (= "gzip" (hv g "content-encoding")))
+    (is (str/ends-with? tag "-gz\""))
+    (is (not (str/ends-with? tag "-gz-gz\"")))
+    (let [r (fetch srv "/gzc.css" (str ae "If-None-Match: " tag "\r\n"))]
+      (is (= 304 (:status r)))
+      (is (= tag (hv r "etag"))))
+    (http/stop-server srv)))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.static-test)]
   (when (pos? (+ fail error)) (System/exit 1)))

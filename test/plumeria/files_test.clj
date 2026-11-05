@@ -196,5 +196,14 @@
     (client/close s)))
 
 
+(deftest missing-file-is-not-conditioned
+  (let [missing (java.io.File. "/nonexistent/plumeria-f15-missing")
+        h (files/wrap-file-conditions (fn [_] {:status 200 :body missing}))]
+    (doseq [hs [{"if-modified-since" "Sun, 06 Nov 1994 08:49:37 GMT"} {"range" "bytes=0-1"} {}]]
+      (let [r (h (rq hs))]
+        (is (= 200 (:status r)) (pr-str hs))
+        (is (identical? missing (:body r)))
+        (is (nil? (hv r "etag")))))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.files-test)]
   (when (pos? (+ fail error)) (System/exit 1)))
