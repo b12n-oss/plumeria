@@ -148,6 +148,8 @@
     (is (= [true nil] (deref res 5000 :hung)))
     (socket/close! cl) (socket/release! cl)))
 
+;; System/exit without shutdown-agents: letting the future threads that called
+;; OpenSSL exit while System/exit runs OpenSSL's atexit cleanup faulted about
+;; once in six runs ("invalid memory reference", exit 134).
 (let [{:keys [fail error]} (run-tests 'plumeria.tls-test)]
-  (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))
