@@ -11,6 +11,7 @@
   304/206/416. Routing lives in plumeria.router."
   (:require [plumeria.socket :as socket]
             [plumeria.conn :as conn]
+            [plumeria.https :as https]
             [plumeria.parse :as parse]
             [plumeria.proxy :as proxy]
             [plumeria.response :as response]
@@ -629,7 +630,7 @@
         (try (serve-connection id entry handler opts server)
              (catch Exception _ (drop!)))))))))
 
-(defn- start-server!
+(defn- start-one!
   "Bind `port` on (:host opts) and serve each connection with `handler` on its
   own fiber (the body of http-listen). Answers the server handle
   {:port <bound port> :host <interface> :stop <stop fn>}; http-listen hands out
@@ -688,6 +689,31 @@
                            (when tls ((:stop tls)))
                            drained)))}))
 
+(defn- start-server!
+  "start-one!, plus the plain-HTTP redirect listener when :redirect-http
+  {:port p :https-port hp} is given (F.7): it binds after the TLS server and
+  answers every request with a 301 to https on `hp` (default: the TLS
+  server's bound port). The handle gains :redirect-port, and its :stop stops
+  the redirect listener, then the TLS server."
+  [port handler opts]
+  (let [rd (:redirect-http opts)]
+    (when (and rd (not (:tls opts)))
+      (throw (ex-info "plumeria: :redirect-http needs :tls" {})))
+    (if-not rd
+      (start-one! port handler opts)
+      (let [main (start-one! port handler (dissoc opts :redirect-http))
+            red  (try (start-one! (get rd :port 80)
+                                  (https/redirect-handler {:https-port (or (:https-port rd) (:port main))})
+                                  (dissoc opts :tls :redirect-http))
+                      (catch Throwable e ((:stop main)) (throw e)))]
+        (assoc main
+               :redirect-port (:port red)
+               :stop (fn stop!
+                       ([] (stop! (get opts :drain-ms DRAIN-MS)))
+                       ([drain-ms] (let [a ((:stop red) drain-ms)
+                                         b ((:stop main) drain-ms)]
+                                     (and a b)))))))))
+
 (defn http-listen
   "Listen on `port` and serve each connection with (handler req) on its own
   fiber, keep-alive by HTTP/1.1 rules. `opts` may set :host (the interface to
@@ -707,13 +733,20 @@
   Forwarded or X-Forwarded-* headers, F.11; a bad entry throws before binding),
   :file-threads (carriers in the server's disk pool, default one per CPU: File
   and response/file-range bodies are opened and read there, never on a
-  connection fiber; every request carries the pool as :plumeria/file-pool, F.15)
+  connection fiber; every request carries the pool as :plumeria/file-pool, F.15),
+  :tls (HTTPS, F.7: {:certs [{:cert pem-path :key pem-path} ...] :reload-ms
+  60000 :handshake-ms 10000}; SNI picks the first pair whose certificate covers
+  the name, the first is the default, changed files are reloaded, every pair is
+  checked before binding and a bad one throws; requests get :scheme :https),
+  :redirect-http (with :tls: {:port 80 :https-port <the TLS port>}, a plain
+  listener answering 301 to https; run-server's handle gains :redirect-port)
   and :on-error, a fn of one event map
   called when something
   fails that the client didn't cause (default: default-on-error, one line on
   stderr). An event has :type (:handler-threw :render-failed :stream-threw
   :file-failed :header-dropped :write-timeout :accept-failed
-  :connection-threw) and, as they apply, :throwable :request :file :header
+  :connection-threw :tls-handshake-failed (with :reason; not printed by the
+  default) :tls-reload-failed) and, as they apply, :throwable :request :file :header
   (a name; never the value) :remote-addr :backoff-ms. The hook runs on the
   connection's fiber, so like a handler it must not block; one that throws
   is ignored.

@@ -4,6 +4,7 @@
             [clojure.test :refer [deftest is run-tests]]
             [plumeria.core :as http]
             [plumeria.files :as files]
+            [plumeria.https :as https]
             [plumeria.socket :as socket]
             [plumeria.test-client :as client]
             [plumeria.tls :as tls])
@@ -259,6 +260,67 @@
       (is (= 200 (:status (get! c in "/"))))
       (client/tls-close c))
     (http/stop-server srv)))
+
+;; --- Task 5: the redirect listener and wrap-hsts ------------------------------------
+
+(defn- redirect [opts host uri query]
+  ((https/redirect-handler opts)
+   {:request-method :get :uri uri :query-string query :scheme :http
+    :headers (if host {"host" host} {})}))
+
+(deftest redirect-to-default-port
+  (let [r (redirect {:https-port 443} "example.com:80" "/a" "x=1")]
+    (is (= 301 (:status r)))
+    (is (= "https://example.com/a?x=1" (get-in r [:headers "Location"])))))
+
+(deftest redirect-to-other-port
+  (is (= "https://example.com:8443/a"
+         (get-in (redirect {:https-port 8443} "example.com" "/a" nil) [:headers "Location"]))))
+
+(deftest redirect-ipv6-host
+  (is (= "https://[::1]:8443/"
+         (get-in (redirect {:https-port 8443} "[::1]:8080" "/" nil) [:headers "Location"]))))
+
+(deftest redirect-without-host-400
+  (is (= 400 (:status (redirect {:https-port 443} nil "/" nil))))
+  (is (= 400 (:status (redirect {:https-port 443} "  " "/" nil)))))
+
+(deftest redirect-refuses-a-host-that-isnt-a-name
+  (doseq [h ["evil.com/x" "a@b.com" "a b" "[::1]x" "exa_mple.com" "[zz]"]]
+    (is (= 400 (:status (redirect {:https-port 443} h "/" nil))) h)))
+
+(deftest redirect-listener-wire
+  (let [srv (start {:redirect-http {:port 0}})
+        rp  (:redirect-port srv)
+        s   (client/connect "127.0.0.1" rp)
+        _   (client/set-recv-timeout! s 3000)
+        _   (client/send! s "GET /p?q=1 HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        r   (client/read-response (java.io.BufferedInputStream. (.getInputStream s)))]
+    (is (pos-int? rp))
+    (is (not= rp (:port srv)))
+    (is (= 301 (:status r)))
+    (is (= (str "https://a.test:" (:port srv) "/p?q=1") (client/head-value (:head r) "location")))
+    (client/close s)
+    (http/stop-server srv)
+    (doseq [p [rp (:port srv)]]
+      (is (thrown? Exception (client/connect "127.0.0.1" p)) (str "port " p " still open")))))
+
+(deftest redirect-without-tls-throws
+  (is (thrown? Exception (http/run-server app {:port 0 :redirect-http {:port 0}}))))
+
+(deftest hsts-on-https-only
+  (let [h (https/wrap-hsts (fn [_] {:status 200 :headers {} :body "x"}))
+        h2 (https/wrap-hsts (fn [_] {:status 200 :headers {} :body "x"})
+                            {:max-age 31536000 :include-subdomains? true :preload? true})]
+    (is (= "max-age=31536000" (get-in (h {:scheme :https}) [:headers "Strict-Transport-Security"])))
+    (is (nil? (get-in (h {:scheme :http}) [:headers "Strict-Transport-Security"])))
+    (is (= "max-age=31536000; includeSubDomains; preload"
+           (get-in (h2 {:scheme :https}) [:headers "Strict-Transport-Security"])))))
+
+(deftest hsts-keeps-handler-header
+  (let [h (https/wrap-hsts (fn [_] {:status 200 :headers {"strict-transport-security" "max-age=5"} :body "x"}))
+        r (h {:scheme :https})]
+    (is (= {"strict-transport-security" "max-age=5"} (:headers r)))))
 
 ;; Every SSL is released once its connection ends. Checked after all tests (run-tests
 ;; order isn't definition order), allowing the last connection fibers a moment.
