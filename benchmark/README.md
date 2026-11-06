@@ -287,3 +287,31 @@ back-to-back rounds against `main` at `1472160`): `ka c=10` 17.8-20.1k on
 p99 29-36 ms down to 18-21 ms. The bare `jolt.socket` + fibers floor
 measured 42-45k in the same rounds. 32 MB GET and POST cells unchanged
 (GET 0.019-0.026 s, POST 0.88-0.91 s streamed and buffered).
+
+### HTTPS (`TLS=1`, plumeria only)
+
+`TLS=1` starts bench_server's second listener (HTTPS only, the test
+certificate `a.test`, ECDSA P-256) and adds keep-alive `/plaintext` cells over
+TLS 1.2 (`ab -k -f TLS1.2`), each next to a plaintext keep-alive cell from the
+same run, plus one new-connection cell (no `-k`), which is one handshake per
+request.
+
+2026-11-06, jolt v0.8.24, OpenSSL 3 (Homebrew), 10 cores, `ab -n 20000`, one
+run. Load was 6.9 at the start and 10.9 at the end (1 min), above the usual
+bar, so read the c=100 cells with care.
+
+| cell | http | https | ratio |
+|---|---:|---:|---:|
+| ka c=10 | 29.6k | 25.3k | 0.85 |
+| ka c=100 | 24.8k | 18.9k | 0.76 |
+| new connection c=10 | 2.9k (main table's `plain`) | 299 | |
+
+Once a connection is open, TLS costs 15 to 25% of keep-alive throughput over
+loopback, where nothing but CPU separates the two. New connections are the
+expensive part. ab managed 299 handshakes per second at c=10 (p50 31 ms),
+and a single sequential `openssl s_time -new` client did better than that:
+about 490 per second over TLS 1.2 and 300 over TLS 1.3. During the s_time run
+the server used about 0.9 ms of CPU per new connection, which doesn't
+account for ab's 31 ms median. That gap isn't explained yet. Handshake cost
+is a follow-up, since a browser reuses its connection and most traffic rides
+the keep-alive rows.

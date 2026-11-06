@@ -117,6 +117,15 @@
     (is (<= 250 took 1500) (str "timed out after " took " ms"))
     (client/close c) (socket/close! srv) (socket/close! ss)))
 
+(deftest plain-socket-transport-is-unchanged
+  (let [ss  (socket/listen! "127.0.0.1" 0)
+        c   (client/connect "127.0.0.1" (.getLocalPort ss))
+        srv (socket/accept! ss)]
+    (is (nil? (socket/release! srv)))
+    (is (nil? (socket/goodbye srv)))
+    (is (= "127.0.0.1" (socket/remote-addr srv)))
+    (client/close c) (socket/close! srv) (socket/close! ss)))
+
 (deftest peer-close-reads-eof
   (let [ss  (socket/listen! "127.0.0.1" 0)
         c   (client/connect "127.0.0.1" (.getLocalPort ss))

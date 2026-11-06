@@ -21,8 +21,9 @@ failure hook). Details are in each entry below.
    (done), `F.6` WebSocket, `F.13` a Ring adapter entry point
    (sync half done), `F.13b` async handlers, `F.14` gzip (done), `F.15` static files with caching and
    ranges (done), `F.16` cookies (done), `F.17` multipart.
-3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS,
-   `F.18` request logging and metrics.
+3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS
+   (done; `F.19` ACME and `H.17` dropping root follow), `F.18` request logging
+   and metrics.
 
 Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
 
@@ -298,11 +299,36 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   have one. Use Ring 1.11's `:ring.websocket/listener` response shape, so
   handlers written for Ring's websocket API run unchanged. ring-chez-adapter's
   `websocket.clj` is the reference for framing.
-- [ ] **`F.7` · TLS (`https://`).** Jolt binds OpenSSL only on the client side
-  (`stdlib/jolt/mvn_http.clj`, 0.8.21), and those calls block, which invariant 1
-  forbids on a connection fiber. A server needs OpenSSL driven through memory
-  BIOs, with the socket I/O staying on `jolt.socket`. Large; `F.11` behind a
-  TLS-terminating proxy covers most deployments meanwhile.
+- [x] **`F.7` · TLS (`https://`).** (done 2026-11-06) `:tls {:certs [{:cert
+  :key} ...] :reload-ms :handshake-ms}` on `run-server`/`http-listen`. A new
+  `plumeria.tls` drives OpenSSL 3 over memory BIOs, so the ciphertext moves
+  through `plumeria.socket` and every wait parks the fiber; a `TlsConn` behind
+  the new `socket/Transport` protocol keeps conn, parse and response unaware of
+  TLS. One certificate per domain: the first TLS record is read in Clojure, its
+  SNI name parsed, and the first pair whose certificate covers it is used (an
+  OpenSSL servername callback was the first design, but jolt can preempt a fiber
+  inside a foreign callback and abandon OpenSSL's C frames: 18 of 200 handshakes
+  at a tight quantum). Changed files reload without a restart, a bad renewal
+  keeps the old pair, and replaced contexts are freed after `:handshake-ms`.
+  TLS-layer writes stamp the connection's `:write-ms` deadline. `:redirect-http`
+  adds a plain listener answering 301, and `plumeria.https/wrap-hsts` the HSTS
+  header. OpenSSL's atexit cleanup is skipped (it raced exiting threads, about 5
+  exits in 18 of the tests). Keep-alive over TLS ran at 0.76-0.85 of plaintext
+  on loopback; new connections at 299/s, see `P.4`. jolt upstream: a fiber
+  should not be preempted inside a foreign callback (not filed yet).
+- [ ] **`F.19` · Automatic certificates (ACME).** Obtain and renew Let's Encrypt
+  certificates in-process (HTTP-01 on the `:redirect-http` listener), feeding
+  `F.7`'s registry, which already swaps pairs at runtime.
+- [ ] **`H.17` · Drop root after binding.** Plumeria runs as root to bind 443/80
+  and read certbot's keys, so the handler runs as root too. `setuid`/`setgid`
+  after binding needs a way to keep reloading root-only keys (read them before
+  the drop and reload through a privileged helper, or ask for group-readable
+  keys), so it needs a design first.
+- [ ] **`P.4` · TLS handshake cost.** ab at c=10 got 299 new HTTPS connections a
+  second (p50 31 ms); one sequential `openssl s_time` client got about 490 (TLS
+  1.2), with the server spending about 0.9 ms of CPU each. The 31 ms median
+  isn't explained. Probe the per-handshake allocations (two 17 KB native
+  buffers and one heap buffer each) and whether a write stalls on Nagle.
 - [x] **`F.9` · `Expect: 100-continue`.** (done 2026-10-12) A client that sends
   it holds its body until the server answers `100 Continue`; curl sends it on
   large POSTs and waits 1 s before giving up, so a 2 MB curl POST took 1.11 s.
@@ -382,8 +408,8 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   and its 304 at 25-28k, against 26-33k bare; 20 concurrent 64 MiB downloads over loopback leave `/plaintext`
   at about a tenth of its throughput (about half with `:file-threads 2`, for
   11-16% slower downloads), so capping concurrent transfers is a possible
-  follow-up. Nothing bypasses the connection's writer, so `F.7` (TLS) can
-  wrap it; `F.7` is the next arc.
+  follow-up. Nothing bypasses the connection's writer, so `F.7` (TLS) wraps
+  it unchanged.
 - [x] **`F.16` · Cookies.** (done 2026-11-04) `ring.middleware.cookies` and
   `ring.middleware.session` need `java.util.Locale`, which Jolt core lacks and
   `jolt-lang/time` provides (RFC 0014 `:jolt/provides`). It is a documented

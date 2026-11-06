@@ -13,6 +13,21 @@
 ;; room for a typical request head
 (def ^:const READ-MIN 4096)
 
+(defprotocol Transport
+  "A connection that isn't a plain java.net.Socket (a plumeria.tls TlsConn,
+  F.7). read!, write!, close!, remote-addr and local-port dispatch to it and
+  it answers by their contract: bytes | :eof, true | false, never a throw.
+  `-release!` frees what the transport holds (only the owning fiber calls
+  it); `-goodbye` answers the bytes to send before closing (a TLS
+  close_notify), or nil."
+  (-read! [t timeout-ms buf])
+  (-write! [t bytes off len])
+  (-close! [t])
+  (-release! [t])
+  (-goodbye [t])
+  (-remote-addr [t])
+  (-local-port [t]))
+
 (defn listen!
   "A ServerSocket bound to host:port with `backlog`."
   ([host port] (listen! host port 128))
@@ -32,13 +47,16 @@
   "The next chunk of bytes (non-empty byte array), or :eof when the peer closed,
   the read failed, or `timeout-ms` (when given, > 0) elapsed with nothing read.
   With `buf` the read goes through that buffer (at most its length is read),
-  and the answer is still a new array of exactly the bytes that arrived."
-  ([^Socket s] (read! s 0))
-  ([^Socket s timeout-ms] (read! s timeout-ms (byte-array READ-CHUNK)))
+  and the answer is still a new array of exactly the bytes that arrived. A
+  Transport (a TLS connection) answers by the same contract."
+  ([s] (read! s 0))
+  ([s timeout-ms] (read! s timeout-ms (byte-array READ-CHUNK)))
   ;; `buf` is the caller's scratch buffer, reused read after read (one per
   ;; connection: allocating 64 KB per read cost 4.6 us and fed the collector
   ;; ~1.5 GB/s under keep-alive load, P.3). The answer is always a fresh array.
-  ([^Socket s timeout-ms ^bytes buf]
+  ([s timeout-ms ^bytes buf]
+   (if-not (instance? Socket s)
+     (try (-read! s timeout-ms buf) (catch Exception _ :eof))
      (try
        (.setSoTimeout s (int (max 0 timeout-ms)))
        ;; jolt's InputStream.read(b off len) allocates `len` bytes of native
@@ -58,34 +76,56 @@
            (let [out (byte-array n)] (System/arraycopy buf 0 out 0 n) out)
            :eof))
        (catch SocketTimeoutException _ :eof)
-       (catch Exception _ :eof))))
+       (catch Exception _ :eof)))))
 
 (defn write!
   "Write all of `bytes`, or the `len` bytes from `off`; true on success, false
   on any failure."
-  ([^Socket s ^bytes bytes] (write! s bytes 0 (alength bytes)))
-  ([^Socket s ^bytes bytes off len]
-   (try
-     (let [out (.getOutputStream s)]
+  ([s ^bytes bytes] (write! s bytes 0 (alength bytes)))
+  ([s ^bytes bytes off len]
+   (if-not (instance? Socket s)
+     (try (boolean (-write! s bytes off len)) (catch Exception _ false))
+     (try
+       (let [out (.getOutputStream s)]
        (.write out bytes (int off) (int len))
        (.flush out)
        true)
-     (catch Exception _ false))))
+     (catch Exception _ false)))))
 
-(defn close! [s]
-  (try (.close s) (catch Exception _ nil))
+(defn close!
+  "Close a connection or a listener; safe from any fiber, more than once."
+  [s]
+  (try (if (satisfies? Transport s) (-close! s) (.close s))
+       (catch Exception _ nil))
   nil)
+
+(defn release!
+  "Free what a Transport holds once it is closed (a TLS connection's SSL and
+  buffers); nil, and a no-op for a Socket. Only the owning fiber calls it."
+  [s]
+  (try (when-not (instance? Socket s) (-release! s))
+       (catch Exception _ nil))
+  nil)
+
+(defn goodbye
+  "The bytes to send before closing (a TLS close_notify, once), or nil (always
+  nil for a Socket)."
+  [s]
+  (try (when-not (instance? Socket s) (-goodbye s))
+       (catch Exception _ nil)))
 
 (defn remote-addr
   "The peer's address as a string (e.g. \"127.0.0.1\"), or nil on any failure."
-  [^Socket s]
-  (try (.getHostAddress (.getInetAddress s))
+  [s]
+  (try (if (instance? Socket s)
+         (.getHostAddress (.getInetAddress ^Socket s))
+         (-remote-addr s))
        (catch Exception _ nil)))
 
 (defn local-port
   "The local port the connection was accepted on, or -1 on any failure."
-  [^Socket s]
-  (try (.getLocalPort s)
+  [s]
+  (try (if (instance? Socket s) (.getLocalPort ^Socket s) (-local-port s))
        (catch Exception _ -1)))
 
 (defn bound-port
