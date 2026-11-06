@@ -1,6 +1,10 @@
 (ns plumeria.tls-test
   (:require [clojure.test :refer [deftest is testing run-tests]]
             [clojure.string :as str]
+            [jolt.fibers :as fib]
+            [plumeria.conn :as conn]
+            [plumeria.socket :as socket]
+            [plumeria.test-client :as client]
             [plumeria.tls :as tls]))
 
 (def dir (str (or (System/getenv "JOLT_PWD") (System/getProperty "user.dir")) "/test/resources/tls/"))
@@ -37,5 +41,113 @@
         (is (str/ends-with? (str (:file d)) file))))
     (is (= n0 (tls/live-ctx-count)))))
 
+
+;; --- Task 2: connections and SNI -------------------------------------------------
+
+(def reg3 (delay (tls/registry (mapv (comp tls/load-pair pair) ["a" "b" "wild"]))))
+
+(defn- bytes-of [^String s] (.getBytes s "UTF-8"))
+(defn- text [b] (when (bytes? b) (String. ^bytes b "UTF-8")))
+
+(defn- pair-up
+  "A loopback TLS pair. The server side runs on a fiber: accept, tls/accept,
+  handshake! with `hs-ms`, then (f conn reason); the conn is closed and
+  released after. Answers [client-socket result-promise]."
+  ([registry f] (pair-up registry 5000 f))
+  ([registry hs-ms f]
+   (let [ss  (socket/listen! "127.0.0.1" 0)
+         res (promise)]
+     (fib/spawn
+      (fn []
+        (let [s (socket/accept! ss)]
+          (socket/close! ss)
+          (let [c (tls/accept s registry)]
+            (deliver res
+                     (try (f c (tls/handshake! c hs-ms))
+                          (catch Throwable e e)
+                          (finally (socket/close! c) (socket/release! c))))))))
+     [(client/connect "127.0.0.1" (socket/bound-port ss)) res])))
+
+(defn- served-name
+  "Handshake as a client sending `servername` (nil: none) and answer which of
+  a.test / b.test / x.wild.test the server's certificate covers."
+  [servername]
+  (let [[s res] (pair-up @reg3 (fn [c r] (when-not r (socket/read! c 2000)) r))
+        cl (tls/client s {:servername servername})
+        got (first (filter #(tls/peer-matches? cl %) ["a.test" "b.test" "x.wild.test"]))]
+    (socket/write! cl (bytes-of "x"))
+    (deref res 5000 :hung)
+    (socket/close! cl) (socket/release! cl)
+    got))
+
+(deftest echo-over-tls
+  (let [n0 (tls/open-ssl-count)
+        [s res] (pair-up @reg3 (fn [c r]
+                                 (when-not r
+                                   (let [b (socket/read! c 2000)]
+                                     (socket/write! c b)
+                                     (text b)))))
+        cl (tls/client s {:servername "a.test"})]
+    (is (true? (socket/write! cl (bytes-of "ping"))))
+    (is (= "ping" (text (socket/read! cl 2000))))
+    (is (= "ping" (deref res 5000 :hung)))
+    (socket/close! cl) (socket/release! cl)
+    (is (= n0 (tls/open-ssl-count)))))
+
+(deftest sni-picks-each-certificate
+  (is (= "a.test" (served-name "a.test")))
+  (is (= "b.test" (served-name "b.test")))
+  (is (= "x.wild.test" (served-name "x.wild.test")))
+  (is (= "a.test" (served-name "other.test")))
+  (is (= "a.test" (served-name nil))))
+
+(deftest sni-is-case-insensitive-and-ignores-trailing-dot
+  (is (= "b.test" (served-name "B.TEST")))
+  (is (= "b.test" (served-name "b.test."))))
+
+(deftest sni-under-concurrency
+  (let [n0 (tls/open-ssl-count)
+        fs (doall (for [i (range 20)]
+                    (future (let [want (if (even? i) "a.test" "b.test")]
+                              (every? #(= want %) (repeatedly 10 #(served-name want)))))))]
+    (is (every? true? (map #(deref % 60000 :hung) fs)))
+    (is (= n0 (tls/open-ssl-count)))))
+
+(deftest tls-1-1-is-refused
+  (let [[s res] (pair-up @reg3 (fn [_ r] r))]
+    (is (thrown? Exception (tls/client s {:servername "a.test" :max-version 0x0302})))
+    (.close s)
+    (is (= :protocol (deref res 5000 :hung)))))
+
+(deftest handshake-deadline
+  (let [t0 (conn/now-ms)
+        [s res] (pair-up @reg3 200 (fn [_ r] [r (- (conn/now-ms) t0)]))
+        [r took] (deref res 5000 [:hung 0])]
+    (is (= :timeout r))
+    (is (<= 200 took 1000) (str "took " took))
+    (.close s)))
+
+(deftest read-answers-eof-on-timeout-and-close
+  (let [[s res] (pair-up @reg3 (fn [c r]
+                                 (when-not r
+                                   (let [a (socket/read! c 100)
+                                         _ (socket/write! c (bytes-of "go"))
+                                         b (socket/read! c 3000)]
+                                     [a b]))))
+        cl (tls/client s {:servername "a.test"})]
+    (is (= "go" (text (socket/read! cl 3000))))
+    (socket/close! cl) (socket/release! cl)
+    (is (= [:eof :eof] (deref res 5000 :hung)))))
+
+(deftest goodbye-is-a-close-notify
+  (let [[s res] (pair-up @reg3 (fn [c r]
+                                 (when-not r
+                                   (let [g1 (socket/goodbye c) g2 (socket/goodbye c)]
+                                     [(and (bytes? g1) (pos? (alength ^bytes g1))) g2]))))
+        cl (tls/client s {:servername "a.test"})]
+    (is (= [true nil] (deref res 5000 :hung)))
+    (socket/close! cl) (socket/release! cl)))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.tls-test)]
-  (when (pos? (+ fail error)) (System/exit 1)))
+  (shutdown-agents)
+  (System/exit (if (pos? (+ fail error)) 1 0)))

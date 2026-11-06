@@ -11,8 +11,10 @@
   jolt-lang/http-client's `jolt.http.tls` (EPL-2.0). Unlike that list, this
   one never falls back to /usr/lib on macOS, which is LibreSSL."
   (:require [clojure.string :as str]
-            [jolt.ffi :as ffi])
-  (:import (java.io File)))
+            [jolt.ffi :as ffi]
+            [plumeria.conn :as conn]
+            [plumeria.socket :as socket])
+  (:import (java.io File ByteArrayOutputStream)))
 
 ;; --- loading the right OpenSSL ----------------------------------------------
 ;; Chez resolves a foreign symbol against the loaded shared objects
@@ -64,11 +66,41 @@
 (ffi/defcfn SSL-CTX-ctrl "SSL_CTX_ctrl" [:pointer :int :int64 :pointer] :int64)
 (ffi/defcfn SSL-CTX-get0-cert "SSL_CTX_get0_certificate" [:pointer] :pointer)
 (ffi/defcfn X509-check-host "X509_check_host" [:pointer :pointer :uint64 :uint :pointer] :int)
+(ffi/defcfn X509-free "X509_free" [:pointer] :void)
+(ffi/defcfn SSL-CTX-callback-ctrl "SSL_CTX_callback_ctrl" [:pointer :int :pointer] :int64)
+(ffi/defcfn SSL-new "SSL_new" [:pointer] :pointer)
+(ffi/defcfn SSL-free "SSL_free" [:pointer] :void)
+(ffi/defcfn SSL-set-bio "SSL_set_bio" [:pointer :pointer :pointer] :void)
+(ffi/defcfn SSL-set-accept-state "SSL_set_accept_state" [:pointer] :void)
+(ffi/defcfn SSL-set-connect-state "SSL_set_connect_state" [:pointer] :void)
+(ffi/defcfn SSL-do-handshake "SSL_do_handshake" [:pointer] :int)
+(ffi/defcfn SSL-read "SSL_read" [:pointer :pointer :int] :int)
+(ffi/defcfn SSL-write "SSL_write" [:pointer :pointer :int] :int)
+(ffi/defcfn SSL-shutdown "SSL_shutdown" [:pointer] :int)
+(ffi/defcfn SSL-get-error "SSL_get_error" [:pointer :int] :int)
+(ffi/defcfn SSL-get-servername "SSL_get_servername" [:pointer :int] :pointer)
+(ffi/defcfn SSL-get-SSL-CTX "SSL_get_SSL_CTX" [:pointer] :pointer)
+(ffi/defcfn SSL-set-SSL-CTX "SSL_set_SSL_CTX" [:pointer :pointer] :pointer)
+(ffi/defcfn SSL-ctrl "SSL_ctrl" [:pointer :int :int64 :pointer] :int64)
+(ffi/defcfn SSL-get1-peer-cert "SSL_get1_peer_certificate" [:pointer] :pointer)
+(ffi/defcfn BIO-new "BIO_new" [:pointer] :pointer)
+(ffi/defcfn BIO-s-mem "BIO_s_mem" [] :pointer)
+(ffi/defcfn BIO-read "BIO_read" [:pointer :pointer :int] :int)
+(ffi/defcfn BIO-write "BIO_write" [:pointer :pointer :int] :int)
+(ffi/defcfn ERR-clear-error "ERR_clear_error" [] :void)
 
 (def ^:private FILETYPE-PEM 1)
 (def ^:private CTRL-SET-MIN-PROTO 123)
 (def ^:private CTRL-SET-MAX-PROTO 124)
 (def ^:private TLS1-2 0x0303)
+(def ^:private CTRL-SET-TLSEXT-HOSTNAME 55)
+(def ^:private CTRL-SET-TLSEXT-SERVERNAME-CB 53)
+(def ^:private WANT-READ 2)
+(def ^:private WANT-WRITE 3)
+;; one TLS record of plaintext (16 KB), plus room for its ciphertext overhead.
+;; Every copy through a native buffer is chunked to this size.
+(def ^:private RECORD 16384)
+(def ^:private BUF-SIZE (+ RECORD 1024))
 
 ;; --- contexts ------------------------------------------------------------------
 
@@ -130,3 +162,222 @@
   [ctx name]
   (let [x (SSL-CTX-get0-cert ctx)]
     (and (not (ffi/null? x)) (host-matches? x name))))
+
+;; --- connections ---------------------------------------------------------------
+
+(def ^:private ssl-count (atom 0))
+
+(defn open-ssl-count
+  "Live SSL objects (connections made by accept or client, minus released)."
+  []
+  @ssl-count)
+
+(defn- flush!
+  "Send everything OpenSSL has written to the write BIO; false when the
+  socket write failed. Drains through `outbuf`."
+  [{:keys [sock wbio outbuf]}]
+  (loop []
+    (let [n (BIO-read wbio outbuf BUF-SIZE)]
+      (if (pos? n)
+        (and (socket/write! sock (ffi/read-array outbuf n)) (recur))
+        true))))
+
+(defn- feed!
+  "Hand ciphertext bytes `b` to the read BIO, through `inbuf`."
+  [{:keys [rbio inbuf]} ^bytes b]
+  (let [n (alength b)]
+    (loop [off 0]
+      (when (< off n)
+        (let [k (min (- n off) BUF-SIZE)]
+          (ffi/write-array inbuf :uint8 b 0 off k)
+          (BIO-write rbio inbuf k)
+          (recur (+ off k)))))))
+
+(defn- read-cipher!
+  "The next ciphertext from the socket before `deadline` (nil: no deadline),
+  or :eof."
+  [{:keys [sock]} deadline buf]
+  (if (nil? deadline)
+    (socket/read! sock 0 buf)
+    (let [left (- deadline (conn/now-ms))]
+      (if (pos? left) (socket/read! sock left buf) :eof))))
+
+(defn- drain-bytes
+  "Everything pending in the write BIO as one byte array, or nil."
+  [{:keys [wbio outbuf]}]
+  (let [out (ByteArrayOutputStream.)]
+    (loop []
+      (let [n (BIO-read wbio outbuf BUF-SIZE)]
+        (when (pos? n)
+          (.write out ^bytes (ffi/read-array outbuf n) 0 (int n))
+          (recur))))
+    (when (pos? (.size out)) (.toByteArray out))))
+
+;; `inbuf` carries ciphertext into the read BIO and the plaintext SSL_read
+;; answers; `outbuf` carries plaintext into SSL_write and the ciphertext
+;; drained from the write BIO. They are apart because a read flushes the write
+;; BIO before its plaintext is copied out. Feeding through `inbuf` on
+;; WANT_READ is safe: an SSL_read that wants input left no plaintext there.
+;; `state`: {:closed? :released? :goodbye-sent? :client-ctx}.
+(defrecord TlsConn [sock ssl rbio wbio inbuf outbuf state]
+  socket/Transport
+  (-read! [c timeout-ms buf]
+    (let [deadline (when (pos? timeout-ms) (+ (conn/now-ms) timeout-ms))
+          want     (int (min RECORD (alength ^bytes buf)))]
+      (loop []
+        (ERR-clear-error)
+        (let [n (SSL-read ssl inbuf want)]
+          (if (pos? n)
+            (let [_ (flush! c)]
+              (ffi/read-array inbuf n))
+            (let [e (SSL-get-error ssl n)]
+              (cond
+                (not (flush! c)) :eof
+                (= e WANT-READ)  (let [b (read-cipher! c deadline buf)]
+                                   (if (bytes? b) (do (feed! c b) (recur)) :eof))
+                (= e WANT-WRITE) (recur)
+                :else :eof)))))))
+  (-write! [c bytes off len]
+    (loop [o off left len]
+      (if (<= left 0)
+        true
+        (let [k (int (min left RECORD))]
+          (ffi/write-array outbuf :uint8 bytes 0 o k)
+          (ERR-clear-error)
+          (if (and (= k (SSL-write ssl outbuf k)) (flush! c))
+            (recur (+ o k) (- left k))
+            false)))))
+  (-close! [_]
+    (let [[old _] (swap-vals! state assoc :closed? true)]
+      (when-not (:closed? old) (socket/close! sock))
+      nil))
+  (-release! [_]
+    (let [[old _] (swap-vals! state assoc :released? true)]
+      (when-not (:released? old)
+        (SSL-free ssl)                  ; frees both BIOs
+        (ffi/free inbuf)
+        (ffi/free outbuf)
+        (swap! ssl-count dec)
+        (when-let [cc (:client-ctx old)] (free-ctx! cc)))
+      nil))
+  (-goodbye [c]
+    (let [[old _] (swap-vals! state assoc :goodbye-sent? true)]
+      (when-not (or (:goodbye-sent? old) (:released? old))
+        (ERR-clear-error)
+        (SSL-shutdown ssl)
+        (drain-bytes c))))
+  (-remote-addr [_] (socket/remote-addr sock))
+  (-local-port [_] (socket/local-port sock)))
+
+(defn- new-conn [sock ssl state]
+  (let [rb (BIO-new (BIO-s-mem))
+        wb (BIO-new (BIO-s-mem))]
+    (SSL-set-bio ssl rb wb)
+    (swap! ssl-count inc)
+    (->TlsConn sock ssl rb wb (ffi/alloc BUF-SIZE) (ffi/alloc BUF-SIZE) (atom state))))
+
+(defn handshake!
+  "Run the TLS handshake on `c` within `ms` milliseconds of the call: nil on
+  success, else :timeout (the time ran out), :eof (the peer went away) or
+  :protocol (anything OpenSSL refused). Never throws."
+  [c ms]
+  (let [deadline (+ (conn/now-ms) ms)
+        buf      (byte-array BUF-SIZE)
+        ssl      (:ssl c)]
+    (try
+      (loop []
+        (ERR-clear-error)
+        (let [r  (SSL-do-handshake ssl)
+              e  (when-not (= r 1) (SSL-get-error ssl r))
+              ok (flush! c)]
+          (cond
+            (= r 1)          (if ok nil :eof)
+            (not ok)         :eof
+            (= e WANT-READ)  (let [b (read-cipher! c deadline buf)]
+                               (cond (bytes? b) (do (feed! c b) (recur))
+                                     (>= (conn/now-ms) deadline) :timeout
+                                     :else :eof))
+            (= e WANT-WRITE) (recur)
+            :else            :protocol)))
+      (catch Throwable _ :protocol))))
+
+;; --- SNI -------------------------------------------------------------------------
+;; The servername callback gets only the SSL, so it finds its registry by the
+;; address of the context the SSL was made with.
+
+(def ^:private owners (atom {}))
+
+(defn- sni-name [^String n]
+  (let [n (str/lower-case n)]
+    (if (str/ends-with? n ".") (subs n 0 (dec (count n))) n)))
+
+;; int cb(SSL *s, int *al, void *arg); 0 = SSL_TLSEXT_ERR_OK, keep going with
+;; whatever context is set. Nothing may throw back into C.
+(defn- on-servername [ssl _al _arg]
+  (try
+    (let [p (SSL-get-servername ssl 0)]
+      (when-not (ffi/null? p)
+        (when-let [reg (get @owners (ffi/address (SSL-get-SSL-CTX ssl)))]
+          (let [name (sni-name (ffi/ptr->string p))]
+            (when (seq name)
+              (when-let [hit (some #(when (cert-matches? (:ctx %) name) %) @reg)]
+                (SSL-set-SSL-CTX ssl (:ctx hit))))))))
+    (catch Throwable _ nil))
+  0)
+
+(def ^:private servername-cb
+  (delay (ffi/callback (ffi/global-arena) on-servername [:pointer :pointer :pointer] :int)))
+
+(defn- own! [reg ctx]
+  (swap! owners assoc (ffi/address ctx) reg)
+  (SSL-CTX-callback-ctrl ctx CTRL-SET-TLSEXT-SERVERNAME-CB @servername-cb))
+
+(defn registry
+  "An atom of the vector of loaded `pairs` (load-pair's maps), in order: SNI
+  picks the first whose certificate covers the name, and the first is the
+  default. Sets the servername callback on every context."
+  [pairs]
+  (let [reg (atom (vec pairs))]
+    (doseq [{:keys [ctx]} pairs] (own! reg ctx))
+    reg))
+
+(defn unregister!
+  "Forget the registry's contexts in the callback's address map."
+  [reg]
+  (swap! owners #(apply dissoc % (map (comp ffi/address :ctx) @reg)))
+  nil)
+
+(defn accept
+  "A server-mode TlsConn over accepted socket `sock`, on the registry's first
+  context (the handshake is not done yet), or nil when SSL_new fails."
+  [sock reg]
+  (let [ssl (SSL-new (:ctx (first @reg)))]
+    (when-not (ffi/null? ssl)
+      (SSL-set-accept-state ssl)
+      (new-conn sock ssl {}))))
+
+(defn client
+  "A client TlsConn over connected socket `sock`, after its handshake.
+  Certificates are not verified (TEST USE ONLY). `:servername` sets SNI,
+  `:max-version` caps the protocol (e.g. 0x0302). Throws ex-info on failure."
+  [sock {:keys [servername max-version]}]
+  (let [ctx (SSL-CTX-new (TLS-client-method))]
+    (swap! ctx-count inc)
+    (when max-version (SSL-CTX-ctrl ctx CTRL-SET-MAX-PROTO max-version ffi/null))
+    (let [ssl (SSL-new ctx)]
+      (SSL-set-connect-state ssl)
+      (when servername
+        (with-cstr servername #(SSL-ctrl ssl CTRL-SET-TLSEXT-HOSTNAME 0 %)))
+      (let [c (new-conn sock ssl {:client-ctx ctx})]
+        (if-let [r (handshake! c 5000)]
+          (do (socket/close! c) (socket/release! c)
+              (throw (ex-info "plumeria: TLS client handshake failed" {:reason r})))
+          c)))))
+
+(defn peer-matches?
+  "Whether the peer's certificate covers host `name`."
+  [c name]
+  (let [x (SSL-get1-peer-cert (:ssl c))]
+    (if (ffi/null? x)
+      false
+      (try (host-matches? x name) (finally (X509-free x))))))
