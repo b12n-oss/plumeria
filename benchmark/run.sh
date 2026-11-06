@@ -10,6 +10,7 @@
 #   JSON=1 benchmark/run.sh                 # add a /json pass
 #   BIG=1 benchmark/run.sh                  # add the 32 MB GET and POST cells (plumeria)
 #   GZIP=1 benchmark/run.sh                 # add the wrap-gzip ka cells (plumeria)
+#   TLS=1 benchmark/run.sh                  # add HTTPS cells (plumeria, ab -f TLS1.2)
 #   STATIC=1 benchmark/run.sh               # add the wrap-static cells (plumeria;
 #                                           # PLUMERIA_FILE_THREADS=n sets :file-threads)
 #   SETTLE=0 benchmark/run.sh               # don't wait for TIME_WAIT between cells
@@ -84,6 +85,10 @@ preflight() {
       busy=1
     fi
   done
+  if [ -n "${TLS:-}" ] && wants plumeria && [ -n "$(listener_pids "${PLUMERIA_TLS_PORT:-8444}")" ]; then
+    echo "port ${PLUMERIA_TLS_PORT:-8444} (plumeria https) already has a listener; refusing to run" >&2
+    busy=1
+  fi
   [ "$busy" = 0 ] || exit 2
 }
 
@@ -201,11 +206,12 @@ settle() {
 
 run_ab() { # label port mode c [path] [header]   (mode: plain|ka)
   local label="$1" port="$2" mode="$3" c="$4" path="${5:-/plaintext}" hdr="${6:-}" out rc rps p50 p99 max ka note=""
-  local flags=(-n "$N" -c "$c")
+  local flags=(-n "$N" -c "$c") scheme="${AB_SCHEME:-http}"
   if [ "$mode" = "ka" ]; then flags+=(-k); fi
+  if [ "$scheme" = "https" ]; then flags+=(-f TLS1.2); fi
   if [ -n "$hdr" ]; then flags+=(-H "$hdr"); fi
   settle
-  out=$(timeout "$AB_TIMEOUT" ab "${flags[@]}" "http://127.0.0.1:$port$path" 2>&1) && rc=0 || rc=$?
+  out=$(timeout "$AB_TIMEOUT" ab "${flags[@]}" "$scheme://127.0.0.1:$port$path" 2>&1) && rc=0 || rc=$?
   if [ "$rc" -eq 0 ]; then
     if grep -qE "apr_socket_recv|timed out|Connection reset|Broken pipe" <<<"$out"; then
       note="  <- client errors (stall?)"
@@ -308,6 +314,9 @@ if wants plumeria; then
     dd if=/dev/urandom of="$STATIC_DIR/big.bin" bs=1048576 count=64 2>/dev/null
     export PLUMERIA_STATIC_DIR="$STATIC_DIR"
   fi
+  if [ -n "${TLS:-}" ]; then
+    export PLUMERIA_TLS_DIR="$ROOT/test/resources/tls" PLUMERIA_TLS_PORT="${PLUMERIA_TLS_PORT:-8444}"
+  fi
   (cd "$ROOT" && PORT="$PLUMERIA_PORT" JOLT_PWD="$ROOT" JOLT_QUIET=1 "$JOLT" -m bench-server >"$PLUMERIA_LOG" 2>&1) &
   PLUMERIA_PID=$!
   PORTS="$PORTS $PLUMERIA_PORT"
@@ -357,6 +366,22 @@ fi
 # (/page), through wrap-gzip to a client that sends no Accept-Encoding (the
 # middleware's cost when it declines) and through wrap-gzip to a gzip client
 # (compression per request). ka only, since plain is the connect ceiling.
+# HTTPS cells (plumeria): keep-alive /plaintext over TLS next to the same
+# run's plaintext cell, and new connections (no -k: one handshake per request)
+if [ -n "${TLS:-}" ] && wants plumeria; then
+  # bench_server prints this once the HTTPS listener is bound (wait_up's
+  # plain-http probe can't speak to it)
+  for _ in $(seq 1 60); do grep -q '^tls listening on' "$PLUMERIA_LOG" && break; sleep 1; done
+  echo
+  echo "--- HTTPS (F.7): /plaintext over TLS 1.2 (ECDSA P-256), plumeria ---"
+  ab -n 2000 -c 10 -k -f TLS1.2 "https://127.0.0.1:$PLUMERIA_TLS_PORT/plaintext" >/dev/null 2>&1 || true
+  for c in $C_LIST; do
+    run_ab "plumeria http" "$PLUMERIA_PORT" ka "$c"
+    AB_SCHEME=https run_ab "plumeria https" "$PLUMERIA_TLS_PORT" ka "$c"
+  done
+  AB_SCHEME=https run_ab "plumeria https" "$PLUMERIA_TLS_PORT" plain 10
+fi
+
 GZ_AE="Accept-Encoding: gzip"
 gzip_size() { # port path [header]: status, bytes on the wire, Content-Encoding
   curl -s -o /dev/null ${3:+-H "$3"} -w '%{http_code} %{size_download}B %header{content-encoding}' \

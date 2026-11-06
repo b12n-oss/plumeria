@@ -69,6 +69,27 @@ case "$cl" in "count 209715200"*) ;; *) ok=0 ;; esac
 case "$ch" in "count 209715200"*) ;; *) ok=0 ;; esac
 [ "$grow" -lt 51200 ] || ok=0
 
+# HTTPS (F.7): bench_server with its TLS listener on a free port, curl
+# trusting the test certificate (a.test, resolved to loopback)
+unset HTTPS_PROXY HTTP_PROXY https_proxy http_proxy
+TLS_OUT=$(mktemp)
+(PORT=0 PLUMERIA_TLS_PORT=0 PLUMERIA_TLS_DIR="$PWD/test/resources/tls" JOLT_PWD="$PWD" JOLT_QUIET=1 \
+   exec "$JOLT" -m bench-server > "$TLS_OUT" 2>&1) &
+TLS_PID=$!
+trap 'rm -f "$big" "$TLS_OUT"; kill "$TLS_PID" 2>/dev/null' EXIT
+TP=""
+for _ in $(seq 1 30); do
+  TP=$(awk '/^tls listening on/{print $NF}' "$TLS_OUT")
+  [ -n "$TP" ] && break
+  sleep 0.5
+done
+tb=$(curl -s -m 5 --noproxy '*' --cacert test/resources/tls/a-cert.pem \
+       --resolve "a.test:${TP:-0}:127.0.0.1" "https://a.test:${TP:-0}/plaintext")
+echo "https curl -> $tb"
+case "$tb" in "Hello, World!"*) ;; *) ok=0; cat "$TLS_OUT" ;; esac
+kill "$TLS_PID" 2>/dev/null
+wait "$TLS_PID" 2>/dev/null
+
 kill "$PID" 2>/dev/null
 wait "$PID" 2>/dev/null
 echo "--- server output ---"; cat /tmp/jolt-http.out

@@ -4,6 +4,7 @@
   measures is the server, not a middleware stack.
 
     jolt -m bench-server        ; PORT=8081 to override
+                                ; PLUMERIA_TLS_DIR=test/resources/tls adds HTTPS on 8444
 
   GET /plaintext and GET /json are the ab endpoints. For the large-transfer
   cells (BIG=1 benchmark/run.sh): GET /big answers a fixed 32 MB body, POST
@@ -92,5 +93,13 @@
                                      :stream-body (fn [req] (= "/upload" (:uri req)))
                                      :max-body (* 64 1024 1024)})]
     (println "listening on 127.0.0.1:" (:port server))
+    ;; PLUMERIA_TLS_DIR (F.7): a second server, HTTPS only, on PLUMERIA_TLS_PORT
+    ;; (default 8444; 0 for any free port) with that dir's a-cert.pem/a-key.pem
+    (when-let [tls-dir (System/getenv "PLUMERIA_TLS_DIR")]
+      (let [tls-port (Long/parseLong (or (System/getenv "PLUMERIA_TLS_PORT") "8444"))
+            tls      (http/run-server app {:port tls-port
+                                           :tls {:certs [{:cert (str tls-dir "/a-cert.pem")
+                                                          :key  (str tls-dir "/a-key.pem")}]}})]
+        (println "tls listening on 127.0.0.1:" (:port tls))))
     ;; run-server returns at once (the server runs on fibers); keep the process up
     @(promise)))
