@@ -148,6 +148,82 @@
     (is (= [true nil] (deref res 5000 :hung)))
     (socket/close! cl) (socket/release! cl)))
 
+;; --- Task 4: reload ----------------------------------------------------------------
+
+(def ^:private no-attrs (into-array java.nio.file.attribute.FileAttribute []))
+
+(defn- copy! [from to]
+  (java.nio.file.Files/write (.toPath (java.io.File. ^String to))
+                             (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String from)))
+                             (into-array java.nio.file.OpenOption [])))
+
+(defn- temp-pair
+  "A pair in a fresh temp dir, holding a copy of pair `n`."
+  [n]
+  (let [d (str (.toFile (java.nio.file.Files/createTempDirectory "plumeria-tls" no-attrs)))
+        p {:cert (str d "/cert.pem") :key (str d "/key.pem")}]
+    (copy! (:cert (pair n)) (:cert p)) (copy! (:key (pair n)) (:key p))
+    p))
+
+(defn- touch! [path plus-ms]
+  (.setLastModified (java.io.File. ^String path) (+ (System/currentTimeMillis) plus-ms)))
+
+(defn- served-by [reg]
+  (let [[s res] (pair-up reg (fn [c r] (when-not r (socket/read! c 2000)) r))
+        cl  (tls/client s {:servername "a.test"})
+        got (first (filter #(tls/peer-matches? cl %) ["a.test" "b.test"]))]
+    (socket/write! cl (bytes-of "x"))
+    (deref res 5000 :hung)
+    (socket/close! cl) (socket/release! cl)
+    got))
+
+(deftest reload-picks-up-a-new-pair
+  (let [n0 (tls/live-ctx-count)
+        tp (temp-pair "a")
+        h  (tls/server {:certs [tp] :handshake-ms 100 :reload-ms 3600000} {:on-error (fn [_])})]
+    (is (= "a.test" (served-by (:registry h))))
+    (is (= [] (tls/check-reload! h (conn/now-ms))))
+    (copy! (:cert (pair "b")) (:cert tp)) (copy! (:key (pair "b")) (:key tp))
+    (touch! (:cert tp) 5000) (touch! (:key tp) 5000)
+    (let [t (conn/now-ms)]
+      (is (= [{:file (:cert tp) :ok? true}] (tls/check-reload! h t)))
+      (is (= "b.test" (served-by (:registry h))))
+      (is (= (+ n0 2) (tls/live-ctx-count)))          ; the new one and the retired one
+      (tls/check-reload! h (+ t 50))
+      (is (= (+ n0 2) (tls/live-ctx-count)))          ; still inside :handshake-ms
+      (tls/check-reload! h (+ t 101))
+      (is (= (+ n0 1) (tls/live-ctx-count))))
+    ((:stop h))
+    (is (= n0 (tls/live-ctx-count)))))
+
+(deftest a-bad-rewrite-keeps-the-old-cert
+  (let [events (atom [])
+        tp (temp-pair "a")
+        h  (tls/server {:certs [tp] :handshake-ms 100 :reload-ms 3600000}
+                       {:on-error #(swap! events conj %)})]
+    (copy! (str dir "mismatch-key.pem") (:key tp))
+    (touch! (:key tp) 5000)
+    (is (= [{:file (:cert tp) :ok? false}] (tls/check-reload! h (conn/now-ms))))
+    (is (= [:tls-reload-failed] (map :type @events)))
+    (is (str/ends-with? (str (:file (first @events))) "key.pem"))
+    (is (= "a.test" (served-by (:registry h))))
+    (copy! (:key (pair "a")) (:key tp))
+    (touch! (:key tp) 10000)
+    (is (= [{:file (:cert tp) :ok? true}] (tls/check-reload! h (conn/now-ms))))
+    (is (= "a.test" (served-by (:registry h))))
+    ((:stop h))))
+
+(deftest stop-frees-every-context
+  (let [n0 (tls/live-ctx-count)
+        tp (temp-pair "a")
+        h  (tls/server {:certs [tp (pair "b")] :handshake-ms 10000 :reload-ms 3600000} {:on-error (fn [_])})]
+    (touch! (:cert tp) 5000)
+    (tls/check-reload! h (conn/now-ms))               ; one retired, not yet free
+    (is (= (+ n0 3) (tls/live-ctx-count)))
+    ((:stop h))
+    ((:stop h))
+    (is (= n0 (tls/live-ctx-count)))))
+
 ;; System/exit without shutdown-agents: letting the future threads that called
 ;; OpenSSL exit while System/exit runs OpenSSL's atexit cleanup faulted about
 ;; once in six runs ("invalid memory reference", exit 134).

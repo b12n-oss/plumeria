@@ -12,6 +12,7 @@
   one never falls back to /usr/lib on macOS, which is LibreSSL."
   (:require [clojure.string :as str]
             [jolt.ffi :as ffi]
+            [jolt.fibers :as fib]
             [plumeria.conn :as conn]
             [plumeria.socket :as socket])
   (:import (java.io File ByteArrayOutputStream)))
@@ -397,26 +398,88 @@
                    (throw e))))
           [] certs))
 
+(defn- retire! [{:keys [retired]} ctx now]
+  (swap! retired conj {:ctx ctx :at now}))
+
+(defn- free-retired!
+  "Free the retired contexts older than :handshake-ms (all of them when
+  `all?`). The grace period covers a callback or an accept that read the old
+  context from the registry just before the swap: SSL_new and SSL_set_SSL_CTX
+  take their own reference, so only that instant needs covering."
+  [{:keys [retired handshake-ms]} now all?]
+  (let [due?    (fn [r] (or all? (< (+ (:at r) handshake-ms) now)))
+        [old _] (swap-vals! retired #(vec (remove due? %)))]
+    (doseq [{:keys [ctx]} (filter due? old)]
+      (swap! owners dissoc (ffi/address ctx))
+      (free-ctx! ctx))))
+
+(defn check-reload!
+  "Reload every pair whose files changed (size or mtime of either) since it
+  was loaded, as of `now` (conn/now-ms). A pair that loads replaces the old
+  one in place, and the old context is retired; one that fails keeps the old
+  pair (and its stamp, so the next check tries again) and is reported as
+  {:type :tls-reload-failed :file :throwable}. Then frees retired contexts
+  past :handshake-ms. Answers [{:file cert :ok? bool}] for the changed pairs."
+  [{:keys [registry lock on-error] :as h} now]
+  (locking lock
+    (if @(:stopped h)
+      []
+      (let [out (vec
+                 (keep-indexed
+                  (fn [i {:keys [cert key ctx] :as p}]
+                    (when (not= (:stamp p) (stamp p))
+                      (try
+                        (let [np (load-pair {:cert cert :key key})]
+                          (own! registry (:ctx np))
+                          (swap! registry assoc i np)
+                          (retire! h ctx now)
+                          {:file cert :ok? true})
+                        (catch Throwable e
+                          (when on-error
+                            (try (on-error {:type :tls-reload-failed
+                                            :file (or (:file (ex-data e)) cert)
+                                            :throwable e})
+                                 (catch Throwable _ nil)))
+                          {:file cert :ok? false}))))
+                  @registry))]
+        (free-retired! h now false)
+        out))))
+
 (defn server
   "Load and validate every pair in `:certs` (before any port is bound) and
   answer the handle plumeria.core keeps:
   {:registry :wrap (fn [sock] conn-or-nil) :handshake (fn [conn] reason-or-nil)
-   :handshake-ms n :stop (fn [])}. `report` is a fn of one :on-error event.
-  Throws ex-info on an empty `:certs` or a bad pair."
+   :handshake-ms n :retired :stop (fn [])}. `on-error` takes one :on-error
+  event (reload failures). A fiber checks the files every :reload-ms until
+  :stop, which frees every context. Throws ex-info on an empty `:certs` or a
+  bad pair."
   [{:keys [certs reload-ms handshake-ms]
     :or {reload-ms RELOAD-MS handshake-ms HANDSHAKE-MS}}
    {:keys [on-error]}]
   (when (empty? certs) (throw (ex-info "plumeria: :tls needs :certs" {})))
-  (let [reg     (registry (load-all certs))
-        stopped (atom false)]
-    {:registry     reg
-     :reload-ms    reload-ms
-     :handshake-ms handshake-ms
-     :on-error     on-error
-     :wrap         (fn [sock] (accept sock reg))
-     :handshake    (fn [c] (handshake! c handshake-ms))
-     :stop         (fn []
-                     (when (compare-and-set! stopped false true)
-                       (unregister! reg)
-                       (doseq [{:keys [ctx]} @reg] (free-ctx! ctx)))
-                     nil)}))
+  (let [reg (registry (load-all certs))
+        h   {:registry     reg
+             :retired      (atom [])
+             :stopped      (atom false)
+             :lock         (Object.)
+             :reload-ms    reload-ms
+             :handshake-ms handshake-ms
+             :on-error     on-error
+             :wrap         (fn [sock] (accept sock reg))
+             :handshake    (fn [c] (handshake! c handshake-ms))}
+        h   (assoc h :stop (fn []
+                             (locking (:lock h)
+                               (when (compare-and-set! (:stopped h) false true)
+                                 (unregister! reg)
+                                 (doseq [{:keys [ctx]} @reg] (free-ctx! ctx))
+                                 (free-retired! h 0 true)))
+                             nil))]
+    ;; reading PEM files is a short local read, like the stat calls that stay
+    ;; on connection fibers (AGENTS.md invariant 1)
+    (fib/spawn (fn []
+                 (loop []
+                   (Thread/sleep reload-ms)
+                   (when-not @(:stopped h)
+                     (try (check-reload! h (conn/now-ms)) (catch Throwable _ nil))
+                     (recur)))))
+    h))

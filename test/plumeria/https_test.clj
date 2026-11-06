@@ -214,6 +214,52 @@
 (deftest tls-needs-certs
   (is (thrown? Exception (http/run-server app {:port 0 :tls {:certs []}}))))
 
+(defn- copy! [^String from ^String to]
+  (java.nio.file.Files/write (.toPath (File. to)) (java.nio.file.Files/readAllBytes (.toPath (File. from)))
+                             (into-array java.nio.file.OpenOption [])))
+
+(deftest reload-under-concurrent-handshakes
+  ;; the pair's files flip between a and b every 100 ms (written in place, so a
+  ;; reload can catch a cert of one and a key of the other: that one fails and
+  ;; keeps the old pair) while 10 threads handshake for 2 s
+  (let [d   (str (.toFile (Files/createTempDirectory "plumeria-reload" no-attrs)))
+        tp  {:cert (str d "/cert.pem") :key (str d "/key.pem")}
+        _   (copy! (:cert (pair "a")) (:cert tp)) _ (copy! (:key (pair "a")) (:key tp))
+        srv (start {:tls {:certs [tp] :reload-ms 50 :handshake-ms 500} :on-error (fn [_])})
+        end (+ (now) 2000)
+        seen (atom #{})
+        fs  (doall (for [_ (range 10)]
+                     (future
+                       (loop [n 0]
+                         (if (> (now) end)
+                           n
+                           (let [[c in] (client/tls-open (:port srv) "a.test")
+                                 nm (some #(when (tls/peer-matches? c %) %) ["a.test" "b.test"])
+                                 _  (when nm (swap! seen conj nm))
+                                 ok (and nm
+                                         (= 200 (:status (get! c in "/"))))]
+                             (client/tls-close c)
+                             ;; paced: unpaced, the threads opened ~4,900
+                             ;; connections in 2 s and ran macOS out of
+                             ;; ephemeral ports (TIME_WAIT), failing a connect
+                             (Thread/sleep 20)
+                             (if ok (recur (inc n)) :failed)))))))]
+    (loop [i 0]
+      (when (< (now) end)
+        (let [n (if (even? i) "b" "a")]
+          (copy! (:cert (pair n)) (:cert tp)) (copy! (:key (pair n)) (:key tp))
+          (.setLastModified (File. ^String (:cert tp)) (+ (System/currentTimeMillis) (* 1000 i)))
+          (.setLastModified (File. ^String (:key tp)) (+ (System/currentTimeMillis) (* 1000 i)))
+          (Thread/sleep 100)
+          (recur (inc i)))))
+    (let [counts (map #(deref % 15000 :hung) fs)]
+      (is (every? pos-int? counts) (str counts))
+      (is (= #{"a.test" "b.test"} @seen)))
+    (let [[c in] (client/tls-open (:port srv) "a.test")]
+      (is (= 200 (:status (get! c in "/"))))
+      (client/tls-close c))
+    (http/stop-server srv)))
+
 ;; Every SSL is released once its connection ends. Checked after all tests (run-tests
 ;; order isn't definition order), allowing the last connection fibers a moment.
 (let [{:keys [fail error]} (run-tests 'plumeria.https-test)
