@@ -319,8 +319,9 @@
       (finally (fib/set-preempt-ticks! ticks) (reset! stop true)
                (doseq [{:keys [ctx]} @reg] (tls/free-ctx! ctx))))))
 
-;; System/exit without shutdown-agents: letting the future threads that called
-;; OpenSSL exit while System/exit runs OpenSSL's atexit cleanup faulted about
-;; once in six runs ("invalid memory reference", exit 134).
+;; shutdown-agents lets the future threads that called OpenSSL exit while
+;; System/exit runs; before OPENSSL_INIT_NO_ATEXIT that crashed about 5 exits
+;; in 18 (OPENSSL_cleanup racing thread-exit destructors), so this tail checks it.
 (let [{:keys [fail error]} (run-tests 'plumeria.tls-test)]
+  (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))

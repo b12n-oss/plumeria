@@ -337,4 +337,5 @@
 (let [{:keys [fail error]} (run-tests 'plumeria.https-test)
       clean? (wait-for #(= ssl0 (tls/open-ssl-count)) 3000)]
   (when-not clean? (println "FAIL no-ssl-left-open:" (tls/open-ssl-count) "open, expected" ssl0))
+  (shutdown-agents)
   (System/exit (if (or (pos? (+ fail error)) (not clean?)) 1 0)))

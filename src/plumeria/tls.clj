@@ -55,6 +55,16 @@
 
 (load-openssl!)
 
+;; OpenSSL registers OPENSSL_cleanup with atexit. At process exit it deletes
+;; its per-thread keys while other threads (carriers, a future pool) may be
+;; exiting and running their thread-local destructors on those same keys:
+;; macOS crash reports showed pthread_key_delete faulting under
+;; OPENSSL_cleanup, about 5 exits in 18 of the TLS tests. Opting out before any
+;; other OpenSSL call leaves that memory to the exiting process instead.
+(ffi/defcfn OPENSSL-init-crypto "OPENSSL_init_crypto" [:uint64 :pointer] :int)
+(def ^:private OPENSSL-INIT-NO-ATEXIT 0x00080000)
+(OPENSSL-init-crypto OPENSSL-INIT-NO-ATEXIT ffi/null)
+
 ;; --- bindings ----------------------------------------------------------------
 
 (ffi/defcfn TLS-server-method "TLS_server_method" [] :pointer)
