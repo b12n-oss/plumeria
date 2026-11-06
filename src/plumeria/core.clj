@@ -32,6 +32,9 @@
 (def ^:const WRITE-MS 30000)
 (def ^:const MAX-CONNECTIONS 1024)
 (def ^:const DRAIN-MS 10000)
+;; how long stop waits, after the drain, for TLS connection fibers to release
+;; their SSLs before it frees the certificate contexts (F.7)
+(def ^:private ^:const STOP-WAIT-MS 1000)
 ;; F.12: a body the :stream-body predicate picks is read as the handler goes,
 ;; under its own size cap and a per-read timeout; at most this much of what the
 ;; handler left unread is drained before the connection can be reused.
@@ -612,12 +615,19 @@
     (>= (count @(:conns server)) (:max-connections opts))
     ;; no plaintext 503 on a TLS port: the client would read garbage
     (if (::tls opts) (socket/close! sock) (refuse! sock))
+    ;; checked before wrapping too: once stop! has begun, a TLS socket must not
+    ;; take a new SSL (the check after registering below stays for plaintext)
+    (and (::tls opts) @(:stopping server))
+    (socket/close! sock)
     :else
-    (let [client (if-let [t (::tls opts)] ((:wrap t) sock) sock)]
+    (let [write-until (atom nil)
+          client (if-let [t (::tls opts)]
+                   ((:wrap t) sock {:write-until write-until :write-ms (:write-ms opts)})
+                   sock)]
      (if (nil? client)
       (socket/close! sock)
      (let [id    (swap! ids inc)
-          entry {:client client :window (atom nil) :write-until (atom nil)}
+          entry {:client client :window (atom nil) :write-until write-until}
           drop! (fn [] (swap! (:conns server) dissoc id)
                   (socket/close! client) (socket/release! client))]
       ;; register, THEN check :stopping: a drain! that has already
@@ -686,7 +696,17 @@
                            ;; returns at once; a producer stuck in a read ends
                            ;; when the read returns and its put is refused
                            (fib/shutdown! pool)
-                           (when tls ((:stop tls)))
+                           (when tls
+                             ;; drain! closed every socket, but a fiber still in
+                             ;; a handshake or a read uses its SSL until its
+                             ;; finally releases it; the contexts are freed only
+                             ;; once every connection is gone (a handler that
+                             ;; outlives the drain leaves them allocated)
+                             (let [end (+ (conn/now-ms) STOP-WAIT-MS)]
+                               (loop []
+                                 (when (and (seq @(:conns server)) (< (conn/now-ms) end))
+                                   (Thread/sleep 5) (recur))))
+                             (when (empty? @(:conns server)) ((:stop tls))))
                            drained)))}))
 
 (defn- start-server!

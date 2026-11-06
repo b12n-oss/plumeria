@@ -173,14 +173,27 @@
   []
   @ssl-count)
 
+(defn- send-cipher!
+  "socket/write! of ciphertext, with the connection's :write-until stamped
+  while it waits (when the server gave one), so the reaper's :write-ms bounds
+  TLS-layer writes too: handshake flights, tickets, and the KeyUpdates OpenSSL
+  writes from inside SSL_read, which a client that never reads could otherwise
+  park forever."
+  [{:keys [sock state]} ^bytes b]
+  (let [{:keys [write-until write-ms]} @state]
+    (if write-until
+      (do (reset! write-until (+ (conn/now-ms) write-ms))
+          (try (socket/write! sock b) (finally (reset! write-until nil))))
+      (socket/write! sock b))))
+
 (defn- flush!
   "Send everything OpenSSL has written to the write BIO; false when the
   socket write failed. Drains through `outbuf`."
-  [{:keys [sock wbio outbuf]}]
+  [{:keys [wbio outbuf] :as c}]
   (loop []
     (let [n (BIO-read wbio outbuf BUF-SIZE)]
       (if (pos? n)
-        (and (socket/write! sock (ffi/read-array outbuf n)) (recur))
+        (and (send-cipher! c (ffi/read-array outbuf n)) (recur))
         true))))
 
 (defn- feed!
@@ -219,7 +232,7 @@
 ;; drained from the write BIO. They are apart because a read flushes the write
 ;; BIO before its plaintext is copied out. Feeding through `inbuf` on
 ;; WANT_READ is safe: an SSL_read that wants input left no plaintext there.
-;; `state`: {:closed? :released? :goodbye-sent? :client-ctx}.
+;; `state`: {:closed? :released? :goodbye-sent? :client-ctx :write-until :write-ms}.
 (defrecord TlsConn [sock ssl rbio wbio inbuf outbuf state]
   socket/Transport
   (-read! [c timeout-ms buf]
@@ -350,12 +363,15 @@
 
 (defn accept
   "A server-mode TlsConn over accepted socket `sock`, on the registry's first
-  context (the handshake is not done yet), or nil when SSL_new fails."
-  [sock reg]
-  (let [ssl (SSL-new (:ctx (first @reg)))]
-    (when-not (ffi/null? ssl)
-      (SSL-set-accept-state ssl)
-      (new-conn sock ssl {}))))
+  context (the handshake is not done yet), or nil when SSL_new fails.
+  `:write-until` (an atom) and `:write-ms` bound its TLS-layer writes the way
+  plumeria.core's deadline writer bounds a response."
+  ([sock reg] (accept sock reg {}))
+  ([sock reg {:keys [write-until write-ms]}]
+   (let [ssl (SSL-new (:ctx (first @reg)))]
+     (when-not (ffi/null? ssl)
+       (SSL-set-accept-state ssl)
+       (new-conn sock ssl (if write-until {:write-until write-until :write-ms write-ms} {}))))))
 
 (defn client
   "A client TlsConn over connected socket `sock`, after its handshake.
@@ -465,8 +481,12 @@
              :reload-ms    reload-ms
              :handshake-ms handshake-ms
              :on-error     on-error
-             :wrap         (fn [sock] (accept sock reg))
              :handshake    (fn [c] (handshake! c handshake-ms))}
+        ;; under the lock and refused once stopped, so a socket the accept
+        ;; loop took just before stop never reaches SSL_new on a freed context
+        h   (assoc h :wrap (fn [sock opts]
+                             (locking (:lock h)
+                               (when-not @(:stopped h) (accept sock reg opts)))))
         h   (assoc h :stop (fn []
                              (locking (:lock h)
                                (when (compare-and-set! (:stopped h) false true)

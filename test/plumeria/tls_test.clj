@@ -224,6 +224,43 @@
     ((:stop h))
     (is (= n0 (tls/live-ctx-count)))))
 
+;; --- final review fixes ---------------------------------------------------------
+
+(deftest tls-writes-stamp-the-write-deadline
+  ;; every ciphertext write a TlsConn makes (here a 4 MB response to a client
+  ;; that never reads) stamps the :write-until it was accepted with, so the
+  ;; server's reaper can bound it; that includes writes OpenSSL makes from
+  ;; inside a read (handshake flights, tickets, KeyUpdates)
+  (let [wu  (atom nil)
+        ss  (socket/listen! "127.0.0.1" 0)
+        res (promise)
+        _   (fib/spawn
+             (fn []
+               (let [s (socket/accept! ss)
+                     c (tls/accept s @reg3 {:write-until wu :write-ms 60000})]
+                 (socket/close! ss)
+                 (deliver res
+                          (try (when-not (tls/handshake! c 5000)
+                                 (socket/write! c (byte-array (* 4 1024 1024))))
+                               (finally (socket/close! c) (socket/release! c)))))))
+        cl  (tls/client (client/connect "127.0.0.1" (socket/bound-port ss)) {:servername "a.test"})]
+    (Thread/sleep 500)
+    (is (number? @wu) "a parked ciphertext write carries a deadline")
+    (socket/close! cl) (socket/release! cl)
+    (deref res 5000 :hung)
+    (is (nil? @wu))))
+
+(deftest wrap-after-stop-answers-nil
+  ;; a socket the accept loop took just before stop closed the listener must
+  ;; not reach SSL_new on a context stop has freed
+  (let [h  (tls/server {:certs [(pair "a")]} {:on-error (fn [_])})
+        ss (socket/listen! "127.0.0.1" 0)
+        c  (client/connect "127.0.0.1" (socket/bound-port ss))
+        s  (socket/accept! ss)]
+    ((:stop h))
+    (is (nil? ((:wrap h) s {})))
+    (socket/close! s) (.close c) (socket/close! ss)))
+
 ;; System/exit without shutdown-agents: letting the future threads that called
 ;; OpenSSL exit while System/exit runs OpenSSL's atexit cleanup faulted about
 ;; once in six runs ("invalid memory reference", exit 134).

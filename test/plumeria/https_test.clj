@@ -322,6 +322,16 @@
         r (h {:scheme :https})]
     (is (= {"strict-transport-security" "max-age=5"} (:headers r)))))
 
+(deftest stop-frees-contexts-only-after-connections-end
+  ;; drain gives up on a connection stuck mid-handshake; stop must still wait
+  ;; for its fiber to release the SSL before freeing the contexts it may use
+  (let [srv (start {:tls {:certs certs :handshake-ms 10000}})
+        s   (client/connect "127.0.0.1" (:port srv))]
+    (Thread/sleep 100)
+    (http/stop-server srv 50)
+    (is (= ssl0 (tls/open-ssl-count)))
+    (client/close s)))
+
 ;; Every SSL is released once its connection ends. Checked after all tests (run-tests
 ;; order isn't definition order), allowing the last connection fibers a moment.
 (let [{:keys [fail error]} (run-tests 'plumeria.https-test)
