@@ -8,7 +8,9 @@
   plumeria.response). A java.io.File or response/file-range body is opened and
   read on the server's disk pool (:file-threads), never on a connection fiber
   (F.15); plumeria.static and plumeria.files serve directories and answer
-  304/206/416. Routing lives in plumeria.router."
+  304/206/416. Routing lives in plumeria.router. With :tls the connections
+  are plumeria.tls TlsConns (F.7), loaded only then, and :redirect-http adds a
+  plain listener answering with plumeria.https/redirect-handler."
   (:require [plumeria.socket :as socket]
             [plumeria.conn :as conn]
             [plumeria.https :as https]

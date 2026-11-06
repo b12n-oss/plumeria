@@ -39,7 +39,13 @@ Written in **Clojure on the Jolt runtime (Chez Scheme)**, not the JVM.
 ## Requirements
 
 - **Jolt 0.8.15 or newer**, for `jolt.socket`, `jolt.fibers` and read timeouts on
-  a fiber. Tested on 0.8.23. Nothing else: no libuv, no native libraries.
+  a fiber. Tested on 0.8.24. Plain HTTP needs nothing else: no libuv, no native
+  libraries.
+- **OpenSSL 3**, only for HTTPS (`:tls`). On macOS that's Homebrew's `openssl@3`
+  (`/opt/homebrew/opt/openssl@3/lib` or `/usr/local/opt/openssl@3/lib`), never the
+  system LibreSSL in `/usr/lib`. On Linux it's `libssl.so.3`. Set
+  `JOLT_OPENSSL_LIBDIR` to point somewhere else. A server without `:tls` never
+  loads it.
 
 ## Layers
 
@@ -55,6 +61,8 @@ flowchart TD
     gzip["plumeria.gzip<br/>wrap-gzip: Ring middleware, gzip for buffered and streamed bodies"]
     files["plumeria.files<br/>304 / 206 / 416 for File bodies (wrap-file-conditions)"]
     static["plumeria.static<br/>wrap-static: serve a directory, cache, SPA fallback"]
+    tls["plumeria.tls<br/>:tls: OpenSSL 3 over memory BIOs, SNI, certificate reload"]
+    https["plumeria.https<br/>redirect-handler (:redirect-http), wrap-hsts"]
     core["plumeria.core<br/>http-listen: a fiber per connection, keep-alive loop + idle window, request deadline + size limits"]
 
     socket --> conn --> core
@@ -64,6 +72,8 @@ flowchart TD
     router -.->|handler| core
     response --> gzip -.->|wraps the handler| core
     response --> files --> static -.->|wraps the handler| core
+    socket --> tls -.->|loaded only with :tls| core
+    https --> core
 ```
 
 Called on a fiber, `accept!`, `read!` and `write!` park that fiber until the
@@ -101,8 +111,9 @@ So a handler reads a JSON body with `(json/decode (slurp (:body req)))`.
 answers `400`). Plumeria doesn't parse query strings or forms; ring-core's
 middleware does (below).
 
-**Behind a proxy.** A reverse proxy that terminates TLS makes every request look
-like it came from the proxy over plain HTTP. Name the proxy's addresses and the
+**Behind a proxy.** Plumeria can serve HTTPS itself (see HTTPS below), but when
+a reverse proxy terminates TLS instead, every request looks like it came from the
+proxy over plain HTTP. Name the proxy's addresses and the
 server reads what it says about the client:
 
 ```clojure
@@ -285,7 +296,74 @@ Files are opened and read on a disk pool the server keeps, never on the
 connection fibers, so a slow disk can't stall other requests. Its size is
 `:file-threads` (default one per CPU), and each request carries the pool as
 `:plumeria/file-pool`. Nothing in this path bypasses the connection's own
-writer, which is where TLS will sit once `F.7` lands.
+writer, so file bodies go out over HTTPS the same way.
+
+### HTTPS
+
+Give the server certificate files and it speaks TLS itself, with no proxy in
+front:
+
+```clojure
+(http/run-server handler
+  {:port 443 :host "0.0.0.0"
+   :tls {:certs [{:cert "/etc/letsencrypt/live/example.com/fullchain.pem"
+                  :key  "/etc/letsencrypt/live/example.com/privkey.pem"}
+                 {:cert "/etc/letsencrypt/live/other.org/fullchain.pem"
+                  :key  "/etc/letsencrypt/live/other.org/privkey.pem"}]
+         :reload-ms 60000        ; how often the files are checked (default)
+         :handshake-ms 10000}    ; a client gets this long to finish its handshake (default)
+   :redirect-http {:port 80}})   ; optional: plain HTTP answers 301 to https
+```
+
+Each entry is a PEM certificate chain and its key. The server reads the name the
+client asks for (SNI) and answers with the first certificate that covers it,
+wildcards included. The first entry is the default, for a client that sends no
+name or one nothing covers. Names compare without regard to case, and a
+trailing dot is ignored. Every pair is loaded and checked before the port is
+bound, so a missing file or a key that doesn't match its certificate throws at
+start with the file named in the `ex-data`.
+
+The files are checked every `:reload-ms`, and a pair whose size or mtime changed
+is loaded again, so a renewal from certbot takes effect within a minute without a
+restart. If the new files don't load, say a renewal caught halfway, the old
+certificate stays and the failure reaches `:on-error` as `:tls-reload-failed`.
+The next check tries again.
+
+Only TLS 1.2 and 1.3 are accepted. Requests carry `:scheme :https`. A client that
+connects and never finishes its handshake is closed after `:handshake-ms`, and
+one that sends plain HTTP to the TLS port gets no HTTP back, just a closed
+connection. Failed handshakes reach `:on-error` as `:tls-handshake-failed`, but
+the default hook doesn't print them, since scanners on the open internet make a
+lot of them. Past `:max-connections`, a new TLS connection is closed without the
+plaintext 503.
+
+`:redirect-http {:port 80}` starts a second, plain listener that answers every
+request with a 301 to the same host and path over https. `:https-port` sets the
+port in that URL and defaults to the TLS server's own, so behind port 443 the URL
+carries no port. A `Host` that isn't a plain host name gets 400 instead of a
+redirect. The handle from `run-server` gains `:redirect-port`, and
+`stop-server` stops both listeners.
+
+`plumeria.https/wrap-hsts` adds `Strict-Transport-Security` to responses over
+https:
+
+```clojure
+(https/wrap-hsts handler {:max-age 31536000 :include-subdomains? false :preload? false})
+```
+
+Browsers remember that header for `max-age` seconds and then refuse plain HTTP to
+the host, so start with a small value until HTTPS is known to work.
+
+**Running on 443 and 80.** Binding ports below 1024 takes root, and so does
+reading certbot's key files. Run that way, your handler code runs as root too,
+and so does every library it uses. Plumeria doesn't drop privileges after binding
+yet (it's on the roadmap), so keep the handler small and careful, and serve files
+only through `wrap-static`, which refuses paths that leave its root.
+
+One caution for handlers: a TLS connection's state belongs to its own fiber. A
+handler that passes a stream's `write!` or a streamed `:body` to another fiber
+breaks it. Over plain HTTP that only interleaves bytes, but over TLS it corrupts
+the connection's OpenSSL state.
 
 ## Run it
 
@@ -317,7 +395,7 @@ jolt -m routed-server      # routing + JSON demo; curl http://127.0.0.1:18090/js
 # test suite (absolute paths + JOLT_PWD, so a source-mode bin/jolt, which
 # cd's into its checkout, still finds this project; `bb test` does all of
 # this, including the -A:test flag ring_compat needs)
-for t in socket parse request response conn json router proxy keepalive framing chunked stream-body stream body sse lifecycle error gzip file files static; do
+for t in socket parse request response conn json router proxy keepalive framing chunked stream-body stream body sse lifecycle error gzip file files static tls https; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
 # ring_compat pulls ring-core, a test-only git dep, so it runs with -A:test
@@ -359,9 +437,16 @@ half with `:file-threads 2`, which made the downloads 11 to 16% slower.
 Loopback is the worst case here, since the clients share the server's cores
 and nothing limits the transfer rate. `benchmark/README.md` has the table.
 
+Over HTTPS (TLS 1.2, an ECDSA P-256 certificate), keep-alive `/plaintext` ran
+at 0.85 of the same run's plain rate with 10 clients and 0.76 with 100. New
+connections are the slow part: 299 handshakes a second from ab with 10 clients,
+which isn't explained yet and is a follow-up. A browser reuses its connection,
+so most traffic rides the keep-alive numbers.
+
 ## Not yet (deferred to follow-on work)
 
-WebSocket upgrade, a supervised worker pool, and TLS (`https://`).
+WebSocket upgrade, a supervised worker pool, automatic certificates (ACME), and
+dropping root after binding.
 
 Chunked request bodies are supported. A `Transfer-Encoding: chunked` body is
 decoded whole into `:body`, and its trailers are checked and dropped. A
