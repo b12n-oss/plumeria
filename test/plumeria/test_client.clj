@@ -2,7 +2,8 @@
   "Shared TCP client for the wire tests, over jolt.socket (java.net.Socket).
   Sends raw request bytes and reads raw response bytes, so a test sees exactly
   what the server put on the wire."
-  (:require [jolt.socket])
+  (:require [clojure.string :as str]
+            [jolt.socket])
   (:import (java.net Socket SocketTimeoutException)))
 
 (defn connect
@@ -41,3 +42,61 @@
       (if (= "" c) acc (recur (str acc c))))))
 
 (defn close [^Socket s] (.close s))
+
+;; ---- byte-level responses (F.15's tests; gzip_test keeps its own copies) ----
+
+(defn read-line-bytes
+  "One CRLF-terminated line from `in`, without the CRLF; nil at EOF."
+  [^java.io.InputStream in]
+  (let [out (java.io.ByteArrayOutputStream.)]
+    (loop [prev -1]
+      (let [c (.read in)]
+        (cond
+          (neg? c) (when (pos? (.size out)) (String. (.toByteArray out) "UTF-8"))
+          (and (= c 10) (= prev 13))
+          (let [b (.toByteArray out)] (String. b 0 (dec (alength b)) "UTF-8"))
+          :else (do (.write out c) (recur c)))))))
+
+(defn read-n
+  "Up to `n` bytes from `in`: fewer when the stream ends first."
+  ^bytes [^java.io.InputStream in n]
+  (let [b (java.io.ByteArrayOutputStream.) buf (byte-array 65536)]
+    (loop [left n]
+      (if (pos? left)
+        (let [r (try (.read in buf 0 (int (min left 65536))) (catch Exception _ -1))]
+          (if (pos? r) (do (.write b buf 0 r) (recur (- left r))) (.toByteArray b)))
+        (.toByteArray b)))))
+
+(defn read-head
+  "The status line and headers, lower-cased and \n-joined; \"\" at EOF."
+  [in]
+  (loop [lines []]
+    (let [l (read-line-bytes in)]
+      (if (or (nil? l) (= "" l)) (str/join "\n" lines) (recur (conj lines (str/lower-case l)))))))
+
+(defn head-value
+  "The value of header `name` (lower case) in a read-head string, or nil."
+  [head name]
+  (some (fn [l] (when (str/starts-with? l (str name ": ")) (subs l (+ 2 (count name)))))
+        (str/split head #"\n")))
+
+(defn read-response
+  "One Content-Length-framed (or bodyless) response from `in`:
+  {:head :status :body bytes}. `head?` true reads no body."
+  ([in] (read-response in false))
+  ([in head?]
+   (let [head   (read-head in)
+         status (when-let [l (first (str/split head #"\n"))]
+                  (some-> (second (str/split l #" ")) parse-long))
+         cl     (head-value head "content-length")
+         body   (if (or head? (#{204 304} status) (nil? cl))
+                  (byte-array 0)
+                  (read-n in (parse-long cl)))]
+     {:head head :status status :body body})))
+
+(defn open
+  "Connect to 127.0.0.1:port with a 3 s read timeout: [socket buffered-in]."
+  [port]
+  (let [s (connect "127.0.0.1" port)]
+    (set-recv-timeout! s 3000)
+    [s (java.io.BufferedInputStream. (.getInputStream ^Socket s))]))

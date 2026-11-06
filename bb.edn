@@ -31,7 +31,7 @@
     (def jolt (or (System/getenv "JOLT") (some-> (fs/which "jolt") str) "jolt"))
     (def project-dir (str (fs/cwd)))
     (def port "18090")
-    (def test-nses ["socket" "parse" "request" "response" "conn" "json" "router" "proxy" "keepalive" "framing" "chunked" "stream-body" "stream" "body" "sse" "lifecycle" "error" "gzip" "ring-compat"])
+    (def test-nses ["socket" "parse" "request" "response" "conn" "json" "router" "proxy" "keepalive" "framing" "chunked" "stream-body" "stream" "body" "sse" "lifecycle" "error" "gzip" "file" "files" "static" "ring-compat"])
     (defn test-path [ns]
       (str project-dir "/test/plumeria/" (str/replace ns "-" "_") "_test.clj"))
     (def jolt-env {"JOLT_PWD" project-dir "JOLT_QUIET" "1"})

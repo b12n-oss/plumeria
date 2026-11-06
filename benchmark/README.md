@@ -29,6 +29,7 @@ SERVERS="plumeria" bb bench                     # subset of undertow/jetty/plume
 JSON=1 bb bench                                 # add a /json pass
 BIG=1 bb bench                                  # add the 32 MB GET and POST cells
 GZIP=1 bb bench                                 # add the wrap-gzip ka cells
+STATIC=1 bb bench                               # add the wrap-static cells (PLUMERIA_FILE_THREADS=n)
 N=2000 C_LIST="10" bb bench                     # quick smoke run
 SETTLE=0 bb bench                               # don't wait for TIME_WAIT between cells
 ```
@@ -62,6 +63,14 @@ table). `DIAGNOSE=0` skips it.
 `POST /upload-buffered` (read whole before the handler, the P.2 path). A
 non-200, a short body or a failed curl prints `FAILED` in place of a timing.
 The references don't serve those routes.
+
+`STATIC=1` adds plumeria-only cells for `plumeria.static/wrap-static` (F.15),
+mounted at `/static` over two generated files: a 12,000-byte `app.css`
+(held in the in-memory cache) and a 64 MiB `big.bin` (sent from disk through
+the disk pool). It measures `ka` throughput for the stylesheet and for its
+304 revalidation, a 64 MiB download at c=10 (MB/s from ab's transfer rate),
+and `/plaintext` at c=10 alone and again while 20 clients download
+`big.bin`. `PLUMERIA_FILE_THREADS=n` sets the server's `:file-threads`.
 
 `GZIP=1` adds plumeria-only `ka` cells for `plumeria.gzip/wrap-gzip` (F.14),
 all on the same 12,863-byte JSON page (160 records):
@@ -216,6 +225,46 @@ quiet rounds (29.0k, then 26.0k at c=10), so read the "after" ratios as "no
 cost this host can resolve" rather than as exact figures. An earlier A/B,
 taken while another session's work held the load at 8 to 17, was too noisy
 to use and isn't quoted here.
+
+### Static files (`STATIC=1`, plumeria only)
+
+2026-11-06, jolt v0.8.23-429 on the PATH, 10 cores, `ab -n 20000`
+(`N` was left at its default), two rounds for each `:file-threads`
+setting. Every run waited for load below 6 (1 min) and 7 (5 min). The one
+exception is round 2 with 2 threads, which gave up waiting and started at
+12.5, so read that row with care. Ranges are the two rounds.
+
+| `:file-threads` | `static-css` c=10 / c=100 | `static-304` c=10 / c=100 | 64 MiB, c=10 | `/plaintext` alone | `/plaintext` + 20 downloads | ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| 2 | 20.1-24.0k / 20.7-22.8k | 19.2-22.0k / 16.4-25.0k | 2,799-2,911 MB/s | 19.4k, 27.8k | 9.8k, 14.5k | 0.51, 0.52 |
+| 10 (default, one per core) | 23.5-26.9k / 22.2-25.7k | 25.5-26.3k / 25.1-28.1k | 3,267-3,318 MB/s | 33.1k, 34.5k | 3.5k, 3.8k | 0.11, 0.11 |
+| 20 | 24.6-25.4k / 20.4-23.1k | 19.8-25.0k / 17.0-25.1k | 2,263-2,936 MB/s | 28.3k, 33.7k | 3.1k, 2.8k | 0.11, 0.08 |
+
+With the default pool, a cached stylesheet runs at 22-27k requests per second
+and its 304 at 25-28k, against 26-33k for the bare `/plaintext` in the same
+runs: a cached file ran at 0.68 to 1.03 of the bare handler's rate in the
+same run and cell. A cache hit reads no file, so the pool size shouldn't
+move these; the lower cells at 2 and 20 threads sit inside the spread one
+setting shows between its own two rounds (16.4k to 25.0k for the 304 at
+c=100 with 2 threads).
+
+**Large downloads do slow everything else, and the pool size decides by how
+much.** With 20 clients pulling the 64 MiB file, `/plaintext` keeps about a
+tenth of its throughput at the default size and about half with 2 threads.
+The 2-thread pool sends the big file 11 to 16% slower, so it trades download
+speed for everyone else's latency. The downloads also lasted longer with 2
+threads (they were still running when the cell ended), while at 10 and 20
+they finished a little before it, which flatters those rows if anything.
+Over loopback, ab and the server share the 10 cores and the bytes move at
+about 3 GB/s, so this is the worst case for CPU contention. A real network
+link caps a download far lower, and it hasn't been measured there.
+
+The default stays at one thread per core. The rule set before measuring
+was to change it only for a size at least 10% faster on the big file in
+both rounds without hurting contended `/plaintext`, and none was. Limiting
+how many transfers run at once, or yielding between slices, would be the
+next step if contended latency matters more than raw download speed (a
+follow-up, not part of F.15).
 
 32 MB over loopback, measured on 2026-11-04 and not re-run on 2026-11-05,
 plumeria only (`BIG=1`), three curls each: `GET /big`

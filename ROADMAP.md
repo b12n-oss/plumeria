@@ -20,7 +20,7 @@ failure hook). Details are in each entry below.
 2. What other servers ship and plumeria doesn't: `F.12` streamed request bodies
    (done), `F.6` WebSocket, `F.13` a Ring adapter entry point
    (sync half done), `F.13b` async handlers, `F.14` gzip (done), `F.15` static files with caching and
-   ranges, `F.16` cookies (done), `F.17` multipart.
+   ranges (done), `F.16` cookies (done), `F.17` multipart.
 3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS,
    `F.18` request logging and metrics.
 
@@ -357,7 +357,7 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   for a `-gz` tag given the `-gz` back. Options `{:min-size :compressible?
   :compress?}`, the last being the BREACH opt-out. Every compressor is ended
   on every path, since an unclosed one leaks about 70 KB of native memory on
-  Jolt (5000 left open: RSS +350 MB). `File` bodies wait for `F.15`.
+  Jolt (5000 left open: RSS +350 MB). `File` bodies are left alone; `F.15`'s `wrap-static` keeps its own gzip copies.
   Benchmarked 2026-11-05 (`GZIP=1 bb bench`, a 12.8 KB JSON page over
   loopback, keep-alive c=10): 27.3k req/s bare, 22.7k through `wrap-gzip`
   for a client that doesn't accept gzip, 19.2k compressed to 1.3 KB. Of the
@@ -366,10 +366,24 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   length is now measured without encoding (`utf8-at-least?`), and the decline
   path takes 2.6 us. A quiet re-run put declined at 0.87 to 1.13 of bare
   throughput, against 0.81 to 0.83 before.
-- [ ] **`F.15` · Static files.** `ETag`/`Last-Modified` with `304`, and
-  `Range`/`206` for media and resumed downloads. Ring's `file-response` runs
-  once `jolt-lang/time` provides `java.util.Locale` (see `F.16`), but it has no
-  `ETag` or ranges, so plumeria still needs its own for those.
+- [x] **`F.15` · Static files.** (done 2026-11-06) `plumeria.static/wrap-static`
+  serves a directory with nothing in front: safe paths (each segment decoded
+  on its own; `..`, encoded `/` or `\`, NUL, dotfiles but `/.well-known/`,
+  symlinks refused and passed to the handler like a miss), mime types, index
+  files and a 301 for a directory without its slash, `:cache-control` as a
+  String or a fn, an optional `:spa-fallback` (after the handler's 404, for
+  HTML navigations to a path with no dot), and an in-memory cache of files up
+  to 1 MiB with gzipped copies of text. `plumeria.files` gives ETag (size +
+  mtime), Last-Modified, 304, single-range 206, 416 and If-Range, also as
+  `wrap-file-conditions` for a handler's own `File`. Core gained a
+  `response/file-range` body and reads every File body on a per-server disk
+  pool (`:file-threads`), which narrows invariant 1's exception to metadata.
+  Benchmarked (`STATIC=1`): with the default pool a cached asset at 22-27k req/s
+  and its 304 at 25-28k, against 26-33k bare; 20 concurrent 64 MiB downloads over loopback leave `/plaintext`
+  at about a tenth of its throughput (about half with `:file-threads 2`, for
+  11-16% slower downloads), so capping concurrent transfers is a possible
+  follow-up. Nothing bypasses the connection's writer, so `F.7` (TLS) can
+  wrap it; `F.7` is the next arc.
 - [x] **`F.16` · Cookies.** (done 2026-11-04) `ring.middleware.cookies` and
   `ring.middleware.session` need `java.util.Locale`, which Jolt core lacks and
   `jolt-lang/time` provides (RFC 0014 `:jolt/provides`). It is a documented

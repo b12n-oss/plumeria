@@ -13,10 +13,16 @@
   For the gzip cells (GZIP=1 benchmark/run.sh), plumeria only: GET /page
   answers a fixed 12.6 KB JSON body as is, and GET /page-gz answers the same body
   through plumeria.gzip/wrap-gzip. Only /page-gz has middleware, so the bare
-  routes above still measure the server alone."
+  routes above still measure the server alone.
+
+  For the static cells (STATIC=1 benchmark/run.sh), plumeria only: with
+  PLUMERIA_STATIC_DIR set, the app is wrapped in plumeria.static/wrap-static
+  mounted at /static over that directory; PLUMERIA_FILE_THREADS sets
+  :file-threads (the disk pool's size)."
   (:require [clojure.string :as str]
             [plumeria.core :as http]
-            [plumeria.gzip :as gzip]))
+            [plumeria.gzip :as gzip]
+            [plumeria.static :as static]))
 
 (def ^:const plaintext-body "Hello, World!")
 (def ^:const json-body "{\"message\":\"Hello, World!\"}")
@@ -74,7 +80,11 @@
 
 (defn -main [& _]
   (let [port   (Long/parseLong (or (System/getenv "PORT") "8081"))
-        server (http/run-server app {:port port
+        dir    (System/getenv "PLUMERIA_STATIC_DIR")
+        ft     (some-> (System/getenv "PLUMERIA_FILE_THREADS") Long/parseLong)
+        server (http/run-server (if dir (static/wrap-static app dir {:prefix "/static"}) app)
+                                {:port port
+                                 :file-threads ft
                                      ;; /upload streams its body (F.12): any size
                                      ;; up to :max-stream-body, nothing held;
                                      ;; /upload-buffered reads it whole, so the

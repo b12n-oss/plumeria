@@ -10,6 +10,8 @@
 #   JSON=1 benchmark/run.sh                 # add a /json pass
 #   BIG=1 benchmark/run.sh                  # add the 32 MB GET and POST cells (plumeria)
 #   GZIP=1 benchmark/run.sh                 # add the wrap-gzip ka cells (plumeria)
+#   STATIC=1 benchmark/run.sh               # add the wrap-static cells (plumeria;
+#                                           # PLUMERIA_FILE_THREADS=n sets :file-threads)
 #   SETTLE=0 benchmark/run.sh               # don't wait for TIME_WAIT between cells
 #
 # Every server runs the SAME bare handler with no middleware (GET /plaintext,
@@ -294,6 +296,18 @@ if wants jetty; then
   PORTS="$PORTS $JETTY_PORT"
 fi
 if wants plumeria; then
+  if [ -n "${STATIC:-}" ]; then
+    # wrap-static fixtures: a 12,000-byte stylesheet (held in memory, gzip
+    # copy) and a 64 MiB file (sent from disk through the disk pool)
+    STATIC_DIR="$LOG_DIR/static"
+    mkdir -p "$STATIC_DIR"
+    # written whole first: `| head -c` would end the loop with SIGPIPE, which
+    # pipefail turns into an exit
+    for i in $(seq 1 600); do printf '.c%d{color:#%06x;margin:0 auto}\n' "$i" "$i"; done >"$STATIC_DIR/app.full"
+    head -c 12000 "$STATIC_DIR/app.full" >"$STATIC_DIR/app.css" && rm "$STATIC_DIR/app.full"
+    dd if=/dev/urandom of="$STATIC_DIR/big.bin" bs=1048576 count=64 2>/dev/null
+    export PLUMERIA_STATIC_DIR="$STATIC_DIR"
+  fi
   (cd "$ROOT" && PORT="$PLUMERIA_PORT" JOLT_PWD="$ROOT" JOLT_QUIET=1 "$JOLT" -m bench-server >"$PLUMERIA_LOG" 2>&1) &
   PLUMERIA_PID=$!
   PORTS="$PORTS $PLUMERIA_PORT"
@@ -360,6 +374,44 @@ if [ -n "${GZIP:-}" ] && wants plumeria; then
     run_ab "page-gz no-ae" "$PLUMERIA_PORT" ka "$c" /page-gz
     run_ab "page-gz gzip" "$PLUMERIA_PORT" ka "$c" /page-gz "$GZ_AE"
   done
+fi
+
+# The static cells (plumeria only): a cached 12 KB stylesheet, its 304
+# revalidation, a 64 MiB file sent from disk (MB/s from ab's transfer rate),
+# and /plaintext measured alone and while 20 clients download the big file.
+big_ab() { # label c n path
+  local out rc rps rate
+  settle
+  out=$(timeout "$AB_TIMEOUT" ab -n "$3" -c "$2" -k "http://127.0.0.1:$PLUMERIA_PORT$4" 2>&1) && rc=0 || rc=$?
+  if [ "$rc" -eq 0 ] && ! grep -q "Non-2xx" <<<"$out"; then
+    rps=$(awk '/Requests per second/{print $4}' <<<"$out")
+    rate=$(awk '/Transfer rate/{printf "%.0f", $3/1024}' <<<"$out")
+    printf '%-18s %-5s c=%-4s %10s req/s  %s MB/s\n' "$1" ka "$2" "$rps" "$rate"
+  else
+    printf '%-18s %-5s c=%-4s %10s  <- FAILED (ab exit %s)\n' "$1" ka "$2" "" "$rc"
+  fi
+}
+if [ -n "${STATIC:-}" ] && wants plumeria; then
+  echo
+  echo "--- wrap-static (plumeria, ka; file-threads=${PLUMERIA_FILE_THREADS:-default}) ---"
+  CSS_TAG=$(curl -sI "http://127.0.0.1:$PLUMERIA_PORT/static/app.css" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r')
+  printf '%-18s %s\n' "app.css" "$(gzip_size "$PLUMERIA_PORT" /static/app.css)"
+  printf '%-18s %s\n' "app.css 304" "$(gzip_size "$PLUMERIA_PORT" /static/app.css "If-None-Match: $CSS_TAG")"
+  printf '%-18s %s\n' "big.bin" "$(gzip_size "$PLUMERIA_PORT" /static/big.bin)"
+  ab -n 2000 -c 10 -k "http://127.0.0.1:$PLUMERIA_PORT/static/app.css" >/dev/null 2>&1 || true
+  for c in $C_LIST; do
+    run_ab "static-css" "$PLUMERIA_PORT" ka "$c" /static/app.css
+    run_ab "static-304" "$PLUMERIA_PORT" ka "$c" /static/app.css "If-None-Match: $CSS_TAG"
+  done
+  big_ab "static-big 64MB" 10 100 /static/big.bin
+  run_ab "plaintext alone" "$PLUMERIA_PORT" ka 10
+  ab -n 300 -c 20 -k "http://127.0.0.1:$PLUMERIA_PORT/static/big.bin" >/dev/null 2>&1 &
+  DL_PID=$!
+  sleep 1
+  run_ab "plaintext +20 dl" "$PLUMERIA_PORT" ka 10
+  if kill -0 "$DL_PID" 2>/dev/null; then dl_note="downloads still running at the end"; else dl_note="downloads FINISHED before the cell ended: rerun with more"; fi
+  wait "$DL_PID" || true
+  printf '%-18s %s\n' "" "($dl_note)"
 fi
 
 if [ -n "${BIG:-}" ] && wants plumeria; then
