@@ -1,0 +1,10 @@
+Test-only certificates (self-signed, EC P-256, valid 100 years). Never use
+them for anything but plumeria's tests. Made from this directory with:
+
+for n in a:a.test b:b.test wild:'*.wild.test'; do
+  f=${n%%:*}; cn=${n#*:}
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout $f-key.pem -out $f-cert.pem -days 36500 \
+    -subj "/CN=$cn" -addext "subjectAltName=DNS:$cn"
+done
+openssl ecparam -name prime256v1 -genkey -noout -out mismatch-key.pem
