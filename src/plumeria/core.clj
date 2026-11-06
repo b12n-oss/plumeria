@@ -56,7 +56,10 @@
   "The :on-error default: one line on *err* per event, such as
   plumeria: handler-threw GET /users/7: java.lang.IllegalStateException: boom"
   [{:keys [type throwable request header file remote-addr backoff-ms]}]
-  (binding [*out* *err*]
+  ;; a failed TLS handshake is routine on the open internet (scanners, plain
+  ;; HTTP on the TLS port), so it reaches :on-error but isn't printed
+  (when-not (= type :tls-handshake-failed)
+   (binding [*out* *err*]
     (println
      (str "plumeria: " (name type)
           (when request
@@ -66,7 +69,7 @@
           (when remote-addr (str " from " remote-addr))
           (when backoff-ms (str " backoff " backoff-ms " ms"))
           (when throwable
-            (str ": " (.getName (class throwable)) ": " (.getMessage ^Throwable throwable)))))))
+            (str ": " (.getName (class throwable)) ": " (.getMessage ^Throwable throwable))))))))
 
 (defn- report!
   "Hand `event` to the :on-error hook. A hook that throws is ignored, so it
@@ -354,7 +357,7 @@
   [parsed client opts]
   (proxy/forwarded-request
    (assoc parsed
-          :scheme      :http
+          :scheme      (if (::tls opts) :https :http)
           :server-port (socket/local-port client)
           :server-name (parse/server-name (get-in parsed [:headers "host"]))
           :remote-addr (socket/remote-addr client)
@@ -465,10 +468,18 @@
   [id entry handler opts {:keys [conns stopping]}]
   (fib/spawn
    (fn []
-     (let [{:keys [client window]} entry]
+     (let [{:keys [client window]} entry
+           ;; made before the try, so the finally can send a TLS close_notify
+           ;; through it (bounded by :write-ms like any write)
+           send!  (deadline-writer client entry (:write-ms opts))
+           tls    (::tls opts)
+           hs-ok? (volatile! (nil? tls))]
        (try
-         (let [send! (deadline-writer client entry (:write-ms opts))
-               rdr   (conn/from-client client window)]
+         (if-let [reason (when tls ((:handshake tls) client))]
+           (report! opts {:type :tls-handshake-failed :reason reason
+                          :remote-addr (socket/remote-addr client)})
+          (let [rdr (conn/from-client client window)]
+           (vreset! hs-ok? true)
            (loop [served 0]
              (arm-window! window rdr opts)
              (let [head (conn/read-head! rdr (:max-head opts))]
@@ -537,14 +548,19 @@
                                    (when (respond! send! req resp
                                                    {:parsed parsed, :connection connection, :opts opts,
                                                     :served served, :stopping stopping, :head? head?})
-                                     (recur (inc served))))))))))))))))
+                                     (recur (inc served)))))))))))))))))
          (catch Exception e
            (report! opts {:type :connection-threw :throwable e
                           :remote-addr (socket/remote-addr client)}))
          (finally
            ;; close on EVERY exit path, including an unanticipated throw from the
-           ;; handler loop, so no path leaks the connection's socket.
+           ;; handler loop, so no path leaks the connection's socket. A TLS
+           ;; connection says goodbye first (only after a handshake), then frees
+           ;; its SSL here, on its own fiber.
+           (when @hs-ok?
+             (when-let [b (socket/goodbye client)] (send! b)))
            (socket/close! client)
+           (socket/release! client)
            (swap! conns dissoc id)))))))
 
 ;; ---- connection cap and graceful stop (H.13) -------------------------------
@@ -590,12 +606,19 @@
 (defn- admit!
   "Take an accepted `client`: refuse it past :max-connections, else register
   it under a fresh id and serve it on its own fiber."
-  [client ids handler opts server]
-  (if (>= (count @(:conns server)) (:max-connections opts))
-    (refuse! client)
-    (let [id    (swap! ids inc)
+  [sock ids handler opts server]
+  (cond
+    (>= (count @(:conns server)) (:max-connections opts))
+    ;; no plaintext 503 on a TLS port: the client would read garbage
+    (if (::tls opts) (socket/close! sock) (refuse! sock))
+    :else
+    (let [client (if-let [t (::tls opts)] ((:wrap t) sock) sock)]
+     (if (nil? client)
+      (socket/close! sock)
+     (let [id    (swap! ids inc)
           entry {:client client :window (atom nil) :write-until (atom nil)}
-          drop! (fn [] (swap! (:conns server) dissoc id) (socket/close! client))]
+          drop! (fn [] (swap! (:conns server) dissoc id)
+                  (socket/close! client) (socket/release! client))]
       ;; register, THEN check :stopping: a drain! that has already
       ;; seen the registry empty and returned set :stopping first,
       ;; so a connection accepted around it is closed here rather
@@ -604,7 +627,7 @@
       (if @(:stopping server)
         (drop!)
         (try (serve-connection id entry handler opts server)
-             (catch Exception _ (drop!)))))))
+             (catch Exception _ (drop!)))))))))
 
 (defn- start-server!
   "Bind `port` on (:host opts) and serve each connection with `handler` on its
@@ -622,7 +645,16 @@
         opts   (update opts :file-threads #(or % (default-file-threads)))
         ;; parsed before binding, so a bad entry throws with no port taken
         opts   (assoc opts ::proxy-ranges (proxy/trusted-ranges (:trusted-proxies opts)))
-        ss     (socket/listen! (:host opts) port)
+        ;; certificates are loaded and checked before binding too (F.7); the
+        ;; namespace loads only here, so plaintext never loads OpenSSL
+        tls    (when (:tls opts)
+                 ((requiring-resolve 'plumeria.tls/server)
+                  (:tls opts) {:on-error (fn [e] (report! opts e))}))
+        opts   (cond-> opts tls (assoc ::tls tls))
+        ss     (try (socket/listen! (:host opts) port)
+                    (catch Throwable e
+                      (when tls ((:stop tls)))
+                      (throw e)))
         ;; made once the port is bound, so a failed bind leaves no threads
         pool   (fib/pool {:name :plumeria-file :size (:file-threads opts)})
         opts   (assoc opts ::file-pool pool)
@@ -653,6 +685,7 @@
                            ;; returns at once; a producer stuck in a read ends
                            ;; when the read returns and its put is refused
                            (fib/shutdown! pool)
+                           (when tls ((:stop tls)))
                            drained)))}))
 
 (defn http-listen

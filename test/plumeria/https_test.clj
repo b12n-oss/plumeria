@@ -1,0 +1,222 @@
+(ns plumeria.https-test
+  "F.7: HTTPS through run-server's :tls, over real sockets."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is run-tests]]
+            [plumeria.core :as http]
+            [plumeria.files :as files]
+            [plumeria.socket :as socket]
+            [plumeria.test-client :as client]
+            [plumeria.tls :as tls])
+  (:import (java.io File FileOutputStream)
+           (java.net Socket)
+           (java.nio.file Files)))
+
+(def dir (str (or (System/getenv "JOLT_PWD") (System/getProperty "user.dir")) "/test/resources/tls/"))
+(defn pair [n] {:cert (str dir n "-cert.pem") :key (str dir n "-key.pem")})
+(def certs [(pair "a") (pair "b") (pair "wild")])
+(def ssl0 (tls/open-ssl-count))
+
+(def ^:private no-attrs (into-array java.nio.file.attribute.FileAttribute []))
+(def tmp (.toFile (Files/createTempDirectory "plumeria-https" no-attrs)))
+(def big-bytes (let [b (byte-array 200000)]
+                 (dotimes [i 200000] (aset b i (unchecked-byte (mod (* i 7) 251))))
+                 b))
+(def big-file (let [f (File. ^File tmp "big.bin")]
+                (with-open [o (FileOutputStream. f)] (.write o ^bytes big-bytes))
+                f))
+;; a stalled reader takes in about 540 KB before the server's write parks
+;; (lifecycle_test), so 4 MB leaves a wide margin
+(def HUGE (* 4 1024 1024))
+(def huge (apply str (repeat HUGE "x")))
+
+(defn app [req]
+  (case (:uri req)
+    "/"       {:status 200 :body "hi"}
+    "/big"    {:status 200 :body big-file}
+    "/stream" {:status 200 :body ["one" "two" "three"]}
+    "/scheme" {:status 200 :body (name (:scheme req))}
+    "/huge"   {:status 200 :body huge}
+    {:status 404 :body "no"}))
+
+(defn- start
+  ([] (start {}))
+  ([opts]
+   (http/run-server (files/wrap-file-conditions app)
+                    (merge {:port 0 :tls {:certs certs :handshake-ms 500}} opts))))
+
+(defn- get!
+  ([c in path] (get! c in path ""))
+  ([c in path extra]
+   (client/tls-send! c (str "GET " path " HTTP/1.1\r\nHost: a.test\r\n" extra "\r\n"))
+   (client/read-response in)))
+
+(defn- text [b] (String. ^bytes b "UTF-8"))
+(defn- now [] (System/currentTimeMillis))
+
+(defn- count-bytes
+  "Read a plain socket until EOF, a reset or a read timeout: [bytes-read first-bytes]."
+  [^Socket s]
+  (let [buf (byte-array 65536) in (.getInputStream s) first-b (atom nil)]
+    (loop [total 0]
+      (let [n (try (.read in buf) (catch Exception _ -1))]
+        (if (pos? n)
+          (do (when-not @first-b (reset! first-b (String. buf 0 (int (min n 5)) "ISO-8859-1")))
+              (recur (+ total n)))
+          [total @first-b])))))
+
+(defn- wait-for [pred ms]
+  (let [end (+ (now) ms)]
+    (loop [] (cond (pred) true (> (now) end) false :else (do (Thread/sleep 10) (recur))))))
+
+(defn- read-chunked
+  "A chunked body from `in`, as a String (the head already read)."
+  [in]
+  (let [out (java.io.ByteArrayOutputStream.)]
+    (loop []
+      (let [n (Long/parseLong (str/trim (first (str/split (client/read-line-bytes in) #";"))) 16)]
+        (if (zero? n)
+          (do (client/read-line-bytes in) (String. (.toByteArray out) "UTF-8"))
+          (do (.write out ^bytes (client/read-n in n) 0 (int n))
+              (client/read-line-bytes in)
+              (recur)))))))
+
+(deftest https-get-with-sni
+  (let [srv (start)]
+    (doseq [n ["a.test" "b.test"]]
+      (let [[c in] (client/tls-open (:port srv) n)
+            r (get! c in "/")]
+        (is (= 200 (:status r)))
+        (is (= "hi" (text (:body r))))
+        (is (tls/peer-matches? c n))
+        (client/tls-close c)))
+    (http/stop-server srv)))
+
+(deftest scheme-is-https
+  (let [srv (start) [c in] (client/tls-open (:port srv) "a.test")]
+    (is (= "https" (text (:body (get! c in "/scheme")))))
+    (client/tls-close c) (http/stop-server srv)))
+
+(deftest keepalive-over-tls
+  (let [srv (start) [c in] (client/tls-open (:port srv) "a.test")]
+    (is (= [200 200 200] (vec (repeatedly 3 #(:status (get! c in "/"))))))
+    (client/tls-close c) (http/stop-server srv)))
+
+(deftest chunked-stream-over-tls
+  (let [srv (start) [c in] (client/tls-open (:port srv) "a.test")]
+    (client/tls-send! c "GET /stream HTTP/1.1\r\nHost: a.test\r\n\r\n")
+    (let [head (client/read-head in)]
+      (is (= "chunked" (client/head-value head "transfer-encoding")))
+      (is (= "onetwothree" (read-chunked in))))
+    (client/tls-close c) (http/stop-server srv)))
+
+(deftest large-file-and-range-over-tls
+  (let [srv (start) [c in] (client/tls-open (:port srv) "a.test")]
+    (let [r (get! c in "/big")]
+      (is (= 200 (:status r)))
+      (is (= (seq big-bytes) (seq (:body r)))))
+    (let [r (get! c in "/big" "Range: bytes=70000-139999\r\n")]
+      (is (= 206 (:status r)))
+      (is (= 70000 (alength ^bytes (:body r))))
+      (is (= (take 70000 (drop 70000 (seq big-bytes))) (seq (:body r)))))
+    (client/tls-close c) (http/stop-server srv)))
+
+(deftest request-split-across-records
+  (let [srv (start) [c in] (client/tls-open (:port srv) "a.test")]
+    (client/tls-send! c "GET / HTTP/1.1\r\nHo")
+    (Thread/sleep 50)
+    (client/tls-send! c "st: a.test\r\n\r\n")
+    (is (= 200 (:status (client/read-response in))))
+    (client/tls-close c) (http/stop-server srv)))
+
+(deftest idle-window-closes-quietly
+  (let [srv (start {:idle-ms 200}) [c in] (client/tls-open (:port srv) "a.test")
+        t0 (now) b (.read ^java.io.InputStream in) took (- (now) t0)]
+    (is (= -1 b))
+    (is (< took 2000) (str "took " took))
+    (client/tls-close c) (http/stop-server srv)))
+
+(deftest request-deadline-408
+  (let [srv (start {:request-ms 300}) [c in] (client/tls-open (:port srv) "a.test")]
+    (client/tls-send! c "GET / HTTP/1.1\r\n")
+    (is (= 408 (:status (client/read-response in))))
+    (client/tls-close c) (http/stop-server srv)))
+
+(deftest half-client-hello-closed-by-handshake-ms
+  (let [events (atom [])
+        srv (start {:on-error #(swap! events conj %)})
+        s (client/connect "127.0.0.1" (:port srv))
+        _ (client/set-recv-timeout! s 3000)
+        _ (.write (.getOutputStream s) (byte-array (map unchecked-byte [0x16 0x03 0x01 0x00 0xc8])))
+        t0 (now) [n _] (count-bytes s) took (- (now) t0)]
+    (is (= 0 n))
+    (is (<= 300 took 2000) (str "took " took))
+    (is (wait-for #(some #{{:type :tls-handshake-failed :reason :timeout}}
+                         (map (fn [e] (select-keys e [:type :reason])) @events))
+                  1000))
+    (client/close s) (http/stop-server srv)))
+
+(deftest plaintext-on-tls-port-gets-no-http
+  (let [events (atom [])
+        srv (start {:on-error #(swap! events conj %)})
+        s (client/connect "127.0.0.1" (:port srv))]
+    (client/set-recv-timeout! s 3000)
+    (client/send! s "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    (let [[_ first-b] (count-bytes s)]
+      (is (not (and first-b (str/starts-with? first-b "HTTP/")))))
+    (is (wait-for #(some (fn [e] (= :tls-handshake-failed (:type e))) @events) 1000))
+    (client/close s) (http/stop-server srv)))
+
+(deftest max-connections-closes-without-503
+  (let [srv (start {:max-connections 1})
+        [c in] (client/tls-open (:port srv) "a.test")
+        _ (is (= 200 (:status (get! c in "/"))))
+        s (client/connect "127.0.0.1" (:port srv))]
+    (client/set-recv-timeout! s 3000)
+    (let [[_ first-b] (count-bytes s)]
+      (is (nil? first-b)))
+    (client/close s) (client/tls-close c) (http/stop-server srv)))
+
+(deftest stalled-tls-reader-is-cut-off
+  (let [srv (start {:write-ms 300}) [c _] (client/tls-open (:port srv) "a.test")]
+    (client/tls-send! c "GET /huge HTTP/1.1\r\nHost: a.test\r\n\r\n")
+    (Thread/sleep 1500)
+    (let [s (:sock c)]
+      (client/set-recv-timeout! s 3000)
+      (let [[n _] (count-bytes s)]
+        (is (pos? n))
+        (is (< n HUGE))))
+    (client/tls-close c) (http/stop-server srv)))
+
+(deftest stop-drains-a-connection-mid-handshake
+  (let [srv (start {:tls {:certs certs :handshake-ms 10000}})
+        s (client/connect "127.0.0.1" (:port srv))
+        _ (Thread/sleep 100)
+        t0 (now)]
+    (http/stop-server srv 200)
+    (is (< (- (now) t0) 2000))
+    (client/close s)))
+
+(deftest default-on-error-is-quiet-for-handshakes
+  (is (= "" (with-out-str (binding [*err* *out*]
+                            (http/default-on-error {:type :tls-handshake-failed :reason :eof}))))))
+
+(deftest bad-cert-throws-before-binding
+  (let [port (let [ss (socket/listen! "127.0.0.1" 0) p (socket/bound-port ss)] (socket/close! ss) p)
+        d (try (http/run-server app {:port port :tls {:certs [{:cert (:cert (pair "a"))
+                                                                 :key (str dir "mismatch-key.pem")}]}})
+               nil
+               (catch Exception e (ex-data e)))]
+    (is (str/ends-with? (str (:file d)) "mismatch-key.pem"))
+    (let [ss (socket/listen! "127.0.0.1" port)]
+      (is (= port (socket/bound-port ss)))
+      (socket/close! ss))))
+
+(deftest tls-needs-certs
+  (is (thrown? Exception (http/run-server app {:port 0 :tls {:certs []}}))))
+
+;; Every SSL is released once its connection ends. Checked after all tests (run-tests
+;; order isn't definition order), allowing the last connection fibers a moment.
+(let [{:keys [fail error]} (run-tests 'plumeria.https-test)
+      clean? (wait-for #(= ssl0 (tls/open-ssl-count)) 3000)]
+  (when-not clean? (println "FAIL no-ssl-left-open:" (tls/open-ssl-count) "open, expected" ssl0))
+  (System/exit (if (or (pos? (+ fail error)) (not clean?)) 1 0)))

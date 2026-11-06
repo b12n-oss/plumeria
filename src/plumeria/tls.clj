@@ -381,3 +381,42 @@
     (if (ffi/null? x)
       false
       (try (host-matches? x name) (finally (X509-free x))))))
+
+;; --- the server handle -----------------------------------------------------------
+
+(def ^:const RELOAD-MS 60000)
+(def ^:const HANDSHAKE-MS 10000)
+
+(defn- load-all
+  "load-pair over `certs`, freeing the ones already loaded when one throws."
+  [certs]
+  (reduce (fn [acc p]
+            (try (conj acc (load-pair p))
+                 (catch Throwable e
+                   (doseq [q acc] (free-ctx! (:ctx q)))
+                   (throw e))))
+          [] certs))
+
+(defn server
+  "Load and validate every pair in `:certs` (before any port is bound) and
+  answer the handle plumeria.core keeps:
+  {:registry :wrap (fn [sock] conn-or-nil) :handshake (fn [conn] reason-or-nil)
+   :handshake-ms n :stop (fn [])}. `report` is a fn of one :on-error event.
+  Throws ex-info on an empty `:certs` or a bad pair."
+  [{:keys [certs reload-ms handshake-ms]
+    :or {reload-ms RELOAD-MS handshake-ms HANDSHAKE-MS}}
+   {:keys [on-error]}]
+  (when (empty? certs) (throw (ex-info "plumeria: :tls needs :certs" {})))
+  (let [reg     (registry (load-all certs))
+        stopped (atom false)]
+    {:registry     reg
+     :reload-ms    reload-ms
+     :handshake-ms handshake-ms
+     :on-error     on-error
+     :wrap         (fn [sock] (accept sock reg))
+     :handshake    (fn [c] (handshake! c handshake-ms))
+     :stop         (fn []
+                     (when (compare-and-set! stopped false true)
+                       (unregister! reg)
+                       (doseq [{:keys [ctx]} @reg] (free-ctx! ctx)))
+                     nil)}))

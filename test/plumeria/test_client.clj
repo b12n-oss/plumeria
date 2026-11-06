@@ -100,3 +100,52 @@
   (let [s (connect "127.0.0.1" port)]
     (set-recv-timeout! s 3000)
     [s (java.io.BufferedInputStream. (.getInputStream ^Socket s))]))
+
+;; ---- TLS (F.7) ----------------------------------------------------------------
+;; plumeria.tls is reached through requiring-resolve, so a plaintext test that
+;; uses this namespace never loads OpenSSL.
+
+(defn tls-in
+  "An InputStream over a TLS conn's socket/read! (3 s per read; EOF on :eof).
+  jolt's proxy-super fails for an InputStream proxy, so every arity is here."
+  [conn]
+  (let [socket-read! (requiring-resolve 'plumeria.socket/read!)
+        left (atom nil) off (atom 0)
+        fill! (fn []
+                (or (and @left (< @off (alength ^bytes @left)))
+                    (let [b (socket-read! conn 3000)]
+                      (when (bytes? b) (reset! left b) (reset! off 0) true))))]
+    (proxy [java.io.InputStream] []
+      (read
+        ([] (if (fill!)
+              (let [v (bit-and 0xff (aget ^bytes @left @off))] (swap! off inc) v)
+              -1))
+        ([b] (.read ^java.io.InputStream this ^bytes b 0 (alength ^bytes b)))
+        ([b o n]
+         (if (zero? n)
+           0
+           (if (fill!)
+             (let [k (min n (- (alength ^bytes @left) @off))]
+               (System/arraycopy @left @off b o k)
+               (swap! off + k)
+               k)
+             -1)))))))
+
+(defn tls-open
+  "Connect to 127.0.0.1:port and handshake sending SNI `servername`:
+  [tls-conn buffered-in]."
+  [port servername]
+  (let [s (connect "127.0.0.1" port)
+        c ((requiring-resolve 'plumeria.tls/client) s {:servername servername})]
+    [c (java.io.BufferedInputStream. (tls-in c))]))
+
+(defn tls-send!
+  "Write `s` (a String) over a TLS conn."
+  [conn ^String s]
+  ((requiring-resolve 'plumeria.socket/write!) conn (.getBytes s "UTF-8")))
+
+(defn tls-close
+  "Close and release a TLS conn."
+  [conn]
+  ((requiring-resolve 'plumeria.socket/close!) conn)
+  ((requiring-resolve 'plumeria.socket/release!) conn))
