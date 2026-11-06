@@ -70,15 +70,17 @@
 
 (defn- served-name
   "Handshake as a client sending `servername` (nil: none) and answer which of
-  a.test / b.test / x.wild.test the server's certificate covers."
-  [servername]
-  (let [[s res] (pair-up @reg3 (fn [c r] (when-not r (socket/read! c 2000)) r))
+  a.test / b.test / x.wild.test the server's certificate covers (nil when the
+  handshake failed)."
+  ([servername] (served-name @reg3 servername))
+  ([reg servername]
+  (let [[s res] (pair-up reg (fn [c r] (when-not r (socket/read! c 2000)) r))
         cl (tls/client s {:servername servername})
         got (first (filter #(tls/peer-matches? cl %) ["a.test" "b.test" "x.wild.test"]))]
     (socket/write! cl (bytes-of "x"))
     (deref res 5000 :hung)
     (socket/close! cl) (socket/release! cl)
-    got))
+    got)))
 
 (deftest echo-over-tls
   (let [n0 (tls/open-ssl-count)
@@ -260,6 +262,62 @@
     ((:stop h))
     (is (nil? ((:wrap h) s {})))
     (socket/close! s) (.close c) (socket/close! ss)))
+
+;; --- the ClientHello reader (replaces the servername callback) -------------------
+
+(defn- u8s [& xs] (byte-array (map unchecked-byte (flatten xs))))
+(defn- u16 [n] [(bit-shift-right n 8) (bit-and n 0xff)])
+(defn- u24 [n] [(bit-shift-right n 16) (bit-and (bit-shift-right n 8) 0xff) (bit-and n 0xff)])
+
+(defn- hello
+  "A TLS record holding a ClientHello whose extensions are `exts`
+  ([type bytes] pairs)."
+  [exts]
+  (let [ext-bytes (vec (mapcat (fn [[t b]] (concat (u16 t) (u16 (count b)) b)) exts))
+        body (vec (concat [3 3] (repeat 32 7) [0] (u16 2) [0x13 0x01] [1 0]
+                          (u16 (count ext-bytes)) ext-bytes))
+        hs   (vec (concat [1] (u24 (count body)) body))]
+    (u8s 0x16 3 1 (u16 (count hs)) hs)))
+
+(defn- sni-ext [^String name]
+  (let [n (vec (.getBytes name "UTF-8"))]
+    [0 (vec (concat (u16 (+ 3 (count n))) [0] (u16 (count n)) n))]))
+
+(deftest client-hello-sni
+  (is (= "a.test" (tls/client-hello-sni (hello [(sni-ext "a.test")]))))
+  (is (= "b.test" (tls/client-hello-sni (hello [[10 [0 2 0 29]] (sni-ext "b.test")]))))
+  (is (nil? (tls/client-hello-sni (hello [[10 [0 2 0 29]]]))))         ; no SNI
+  (is (nil? (tls/client-hello-sni (u8s 0x47 0x45 0x54 0x20 0x2f))))    ; "GET /"
+  (is (nil? (tls/client-hello-sni (byte-array 0))))
+  (let [h (hello [(sni-ext "a.test")])]
+    ;; every truncation answers nil, never a throw or a wrong name
+    (doseq [n (range (alength ^bytes h))]
+      (is (nil? (tls/client-hello-sni (java.util.Arrays/copyOf ^bytes h (int n)))) (str "cut at " n))))
+  ;; a name length that runs past the extension
+  (is (nil? (tls/client-hello-sni (hello [[0 [0 9 0 0 50 97 98]]])))))
+
+(deftest record-length
+  (is (= (+ 5 0x01fc) (tls/record-length (u8s 0x16 3 1 1 0xfc))))
+  (is (nil? (tls/record-length (u8s 0x16 3 1))))
+  (is (= -1 (tls/record-length (u8s 0x47 0x45 0x54 0x20 0x2f)))))
+
+(deftest sni-survives-a-tight-preemption-quantum
+  ;; the servername callback this replaced failed 12 of 200 handshakes here
+  ;; (a fiber preempted inside the callback abandons OpenSSL's C frames); with
+  ;; SNI read in Clojure there is no foreign callback to be preempted in
+  ;; 199 a pairs before b, so picking b walks the whole list (the reviewer's
+  ;; 200-pair repro)
+  (let [ticks (fib/preempt-ticks)
+        stop  (atom false)
+        reg   (tls/registry (conj (vec (repeatedly 199 #(tls/load-pair (pair "a")))) (tls/load-pair (pair "b"))))]
+    (dotimes [_ 20] (fib/spawn (fn [] (loop [x 0] (when-not @stop (recur (inc x)))))))
+    (fib/set-preempt-ticks! 3000)
+    (try
+      (let [got (mapcat deref (doall (for [_ (range 8)]
+                                       (future (doall (repeatedly 25 #(served-name reg "b.test")))))))]
+        (is (= {"b.test" 200} (frequencies got))))
+      (finally (fib/set-preempt-ticks! ticks) (reset! stop true)
+               (doseq [{:keys [ctx]} @reg] (tls/free-ctx! ctx))))))
 
 ;; System/exit without shutdown-agents: letting the future threads that called
 ;; OpenSSL exit while System/exit runs OpenSSL's atexit cleanup faulted about

@@ -68,7 +68,6 @@
 (ffi/defcfn SSL-CTX-get0-cert "SSL_CTX_get0_certificate" [:pointer] :pointer)
 (ffi/defcfn X509-check-host "X509_check_host" [:pointer :pointer :uint64 :uint :pointer] :int)
 (ffi/defcfn X509-free "X509_free" [:pointer] :void)
-(ffi/defcfn SSL-CTX-callback-ctrl "SSL_CTX_callback_ctrl" [:pointer :int :pointer] :int64)
 (ffi/defcfn SSL-new "SSL_new" [:pointer] :pointer)
 (ffi/defcfn SSL-free "SSL_free" [:pointer] :void)
 (ffi/defcfn SSL-set-bio "SSL_set_bio" [:pointer :pointer :pointer] :void)
@@ -79,8 +78,6 @@
 (ffi/defcfn SSL-write "SSL_write" [:pointer :pointer :int] :int)
 (ffi/defcfn SSL-shutdown "SSL_shutdown" [:pointer] :int)
 (ffi/defcfn SSL-get-error "SSL_get_error" [:pointer :int] :int)
-(ffi/defcfn SSL-get-servername "SSL_get_servername" [:pointer :int] :pointer)
-(ffi/defcfn SSL-get-SSL-CTX "SSL_get_SSL_CTX" [:pointer] :pointer)
 (ffi/defcfn SSL-set-SSL-CTX "SSL_set_SSL_CTX" [:pointer :pointer] :pointer)
 (ffi/defcfn SSL-ctrl "SSL_ctrl" [:pointer :int :int64 :pointer] :int64)
 (ffi/defcfn SSL-get1-peer-cert "SSL_get1_peer_certificate" [:pointer] :pointer)
@@ -95,7 +92,6 @@
 (def ^:private CTRL-SET-MAX-PROTO 124)
 (def ^:private TLS1-2 0x0303)
 (def ^:private CTRL-SET-TLSEXT-HOSTNAME 55)
-(def ^:private CTRL-SET-TLSEXT-SERVERNAME-CB 53)
 (def ^:private WANT-READ 2)
 (def ^:private WANT-WRITE 3)
 ;; one TLS record of plaintext (16 KB), plus room for its ciphertext overhead.
@@ -232,7 +228,8 @@
 ;; drained from the write BIO. They are apart because a read flushes the write
 ;; BIO before its plaintext is copied out. Feeding through `inbuf` on
 ;; WANT_READ is safe: an SSL_read that wants input left no plaintext there.
-;; `state`: {:closed? :released? :goodbye-sent? :client-ctx :write-until :write-ms}.
+;; `state`: {:closed? :released? :goodbye-sent? :client-ctx :registry
+;; :write-until :write-ms}.
 (defrecord TlsConn [sock ssl rbio wbio inbuf outbuf state]
   socket/Transport
   (-read! [c timeout-ms buf]
@@ -290,80 +287,131 @@
     (swap! ssl-count inc)
     (->TlsConn sock ssl rb wb (ffi/alloc BUF-SIZE) (ffi/alloc BUF-SIZE) (atom state))))
 
-(defn handshake!
-  "Run the TLS handshake on `c` within `ms` milliseconds of the call: nil on
-  success, else :timeout (the time ran out), :eof (the peer went away) or
-  :protocol (anything OpenSSL refused). Never throws."
-  [c ms]
-  (let [deadline (+ (conn/now-ms) ms)
-        buf      (byte-array BUF-SIZE)
-        ssl      (:ssl c)]
-    (try
-      (loop []
-        (ERR-clear-error)
-        (let [r  (SSL-do-handshake ssl)
-              e  (when-not (= r 1) (SSL-get-error ssl r))
-              ok (flush! c)]
-          (cond
-            (= r 1)          (if ok nil :eof)
-            (not ok)         :eof
-            (= e WANT-READ)  (let [b (read-cipher! c deadline buf)]
-                               (cond (bytes? b) (do (feed! c b) (recur))
-                                     (>= (conn/now-ms) deadline) :timeout
-                                     :else :eof))
-            (= e WANT-WRITE) (recur)
-            :else            :protocol)))
-      (catch Throwable _ :protocol))))
+;; --- SNI ---------------------------------------------------------------------------
+;; The certificate is picked before OpenSSL sees the ClientHello: the first TLS
+;; record is read here, its server_name parsed in Clojure, and the SSL moved to
+;; the matching context. An OpenSSL servername callback would do the same from
+;; C, but jolt can preempt a fiber inside a foreign callback, which abandons
+;; OpenSSL's C frames mid-handshake (reproduced in F.7's final review), so
+;; OpenSSL never calls back into Clojure here.
 
-;; --- SNI -------------------------------------------------------------------------
-;; The servername callback gets only the SSL, so it finds its registry by the
-;; address of the context the SSL was made with.
+(def ^:private MAX-RECORD (+ 5 16384 2048))
 
-(def ^:private owners (atom {}))
+(defn record-length
+  "For the first bytes of a connection: the length of the TLS handshake record
+  they start (header included), nil when fewer than 5 bytes are in, or -1 when
+  they don't start a handshake record (plain HTTP, SSLv2: OpenSSL refuses it)."
+  [^bytes b]
+  (cond
+    (< (alength b) 5) nil
+    (not= 0x16 (bit-and 0xff (aget b 0))) -1
+    :else (+ 5 (bit-or (bit-shift-left (bit-and 0xff (aget b 3)) 8)
+                       (bit-and 0xff (aget b 4))))))
+
+(defn client-hello-sni
+  "The host_name in the server_name extension of the ClientHello that starts
+  `b` (one TLS record), or nil: no SNI, not a ClientHello, a ClientHello split
+  across records, or any length that runs past its container. Never throws."
+  [^bytes b]
+  (try
+    (let [n   (alength b)
+          u8  (fn [i] (if (< i n) (bit-and 0xff (aget b i)) (throw (ex-info "short" {}))))
+          u16 (fn [i] (bit-or (bit-shift-left (u8 i) 8) (u8 (inc i))))
+          rec-end (+ 5 (u16 3))
+          _   (when (or (not= 0x16 (u8 0)) (> rec-end n) (not= 1 (u8 5))) (throw (ex-info "no" {})))
+          hs-end (+ 9 (bit-or (bit-shift-left (u8 6) 16) (u16 7)))
+          _   (when (> hs-end rec-end) (throw (ex-info "split" {})))
+          i   (+ 9 2 32)                         ; version, random
+          i   (+ i 1 (u8 i))                     ; session id
+          i   (+ i 2 (u16 i))                    ; cipher suites
+          i   (+ i 1 (u8 i))                     ; compression methods
+          ext-end (+ i 2 (u16 i))
+          _   (when (> ext-end hs-end) (throw (ex-info "ext" {})))]
+      (loop [j (+ i 2)]
+        (when (<= (+ j 4) ext-end)
+          (let [t (u16 j) len (u16 (+ j 2)) d (+ j 4) e (+ d len)]
+            (when (> e ext-end) (throw (ex-info "ext len" {})))
+            (if (= t 0)
+              ;; server_name_list, then name_type 0 (host_name), a length, the name
+              (let [list-end (+ d 2 (u16 d))]
+                (when (and (<= list-end e) (= 0 (u8 (+ d 2))))
+                  (let [nlen (u16 (+ d 3)) ns (+ d 5)]
+                    (when (and (pos? nlen) (<= (+ ns nlen) list-end))
+                      (String. b (int ns) (int nlen) "UTF-8")))))
+              (recur e))))))
+    (catch Throwable _ nil)))
 
 (defn- sni-name [^String n]
   (let [n (str/lower-case n)]
     (if (str/ends-with? n ".") (subs n 0 (dec (count n))) n)))
 
-;; int cb(SSL *s, int *al, void *arg); 0 = SSL_TLSEXT_ERR_OK, keep going with
-;; whatever context is set. Nothing may throw back into C.
-(defn- on-servername [ssl _al _arg]
-  (try
-    (let [p (SSL-get-servername ssl 0)]
-      (when-not (ffi/null? p)
-        (when-let [reg (get @owners (ffi/address (SSL-get-SSL-CTX ssl)))]
-          (let [name (sni-name (ffi/ptr->string p))]
-            (when (seq name)
-              (when-let [hit (some #(when (cert-matches? (:ctx %) name) %) @reg)]
-                (SSL-set-SSL-CTX ssl (:ctx hit))))))))
-    (catch Throwable _ nil))
-  0)
+(defn- pick-ctx
+  "The context of the first pair in `reg` whose certificate covers `name`."
+  [reg name]
+  (when (seq name)
+    (some #(when (cert-matches? (:ctx %) name) (:ctx %)) @reg)))
 
-(def ^:private servername-cb
-  (delay (ffi/callback (ffi/global-arena) on-servername [:pointer :pointer :pointer] :int)))
+(defn- peek-hello!
+  "Read the connection's first TLS record (before `deadline`), move the SSL to
+  the context its SNI name picks, and hand the bytes to OpenSSL. Answers nil,
+  or :timeout / :eof when the record didn't arrive."
+  [c reg deadline buf]
+  (let [out (java.io.ByteArrayOutputStream.)]
+    (loop []
+      (let [have (.toByteArray out)
+            need (record-length have)]
+        (if (or (and need (<= need (alength have)))
+                (= -1 need)
+                (and need (> need MAX-RECORD)))
+          (do
+            (when (and need (pos? need) (<= need MAX-RECORD))
+              (when-let [ctx (some->> (client-hello-sni have) sni-name (pick-ctx reg))]
+                (SSL-set-SSL-CTX (:ssl c) ctx)))
+            (feed! c have)
+            nil)
+          (let [b (read-cipher! c deadline buf)]
+            (cond (bytes? b) (do (.write out ^bytes b 0 (alength ^bytes b)) (recur))
+                  (>= (conn/now-ms) deadline) :timeout
+                  :else :eof)))))))
 
-(defn- own! [reg ctx]
-  (swap! owners assoc (ffi/address ctx) reg)
-  (SSL-CTX-callback-ctrl ctx CTRL-SET-TLSEXT-SERVERNAME-CB @servername-cb))
+(defn handshake!
+  "Run the TLS handshake on `c` within `ms` milliseconds of the call: nil on
+  success, else :timeout (the time ran out), :eof (the peer went away) or
+  :protocol (anything OpenSSL refused). A server connection first reads the
+  ClientHello and picks its certificate by SNI. Never throws."
+  [c ms]
+  (let [deadline (+ (conn/now-ms) ms)
+        buf      (byte-array BUF-SIZE)
+        ssl      (:ssl c)]
+    (try
+      (or (when-let [reg (:registry @(:state c))]
+            (peek-hello! c reg deadline buf))
+          (loop []
+            (ERR-clear-error)
+            (let [r  (SSL-do-handshake ssl)
+                  e  (when-not (= r 1) (SSL-get-error ssl r))
+                  ok (flush! c)]
+              (cond
+                (= r 1)          (if ok nil :eof)
+                (not ok)         :eof
+                (= e WANT-READ)  (let [b (read-cipher! c deadline buf)]
+                                   (cond (bytes? b) (do (feed! c b) (recur))
+                                         (>= (conn/now-ms) deadline) :timeout
+                                         :else :eof))
+                (= e WANT-WRITE) (recur)
+                :else            :protocol))))
+      (catch Throwable _ :protocol))))
 
 (defn registry
   "An atom of the vector of loaded `pairs` (load-pair's maps), in order: SNI
   picks the first whose certificate covers the name, and the first is the
-  default. Sets the servername callback on every context."
+  default."
   [pairs]
-  (let [reg (atom (vec pairs))]
-    (doseq [{:keys [ctx]} pairs] (own! reg ctx))
-    reg))
-
-(defn unregister!
-  "Forget the registry's contexts in the callback's address map."
-  [reg]
-  (swap! owners #(apply dissoc % (map (comp ffi/address :ctx) @reg)))
-  nil)
+  (atom (vec pairs)))
 
 (defn accept
   "A server-mode TlsConn over accepted socket `sock`, on the registry's first
-  context (the handshake is not done yet), or nil when SSL_new fails.
+  context (handshake! moves it to the SNI pick), or nil when SSL_new fails.
   `:write-until` (an atom) and `:write-ms` bound its TLS-layer writes the way
   plumeria.core's deadline writer bounds a response."
   ([sock reg] (accept sock reg {}))
@@ -371,7 +419,8 @@
    (let [ssl (SSL-new (:ctx (first @reg)))]
      (when-not (ffi/null? ssl)
        (SSL-set-accept-state ssl)
-       (new-conn sock ssl (if write-until {:write-until write-until :write-ms write-ms} {}))))))
+       (new-conn sock ssl (cond-> {:registry reg}
+                            write-until (assoc :write-until write-until :write-ms write-ms)))))))
 
 (defn client
   "A client TlsConn over connected socket `sock`, after its handshake.
@@ -419,14 +468,13 @@
 
 (defn- free-retired!
   "Free the retired contexts older than :handshake-ms (all of them when
-  `all?`). The grace period covers a callback or an accept that read the old
+  `all?`). The grace period covers an SNI pick or an accept that read the old
   context from the registry just before the swap: SSL_new and SSL_set_SSL_CTX
   take their own reference, so only that instant needs covering."
   [{:keys [retired handshake-ms]} now all?]
   (let [due?    (fn [r] (or all? (< (+ (:at r) handshake-ms) now)))
         [old _] (swap-vals! retired #(vec (remove due? %)))]
     (doseq [{:keys [ctx]} (filter due? old)]
-      (swap! owners dissoc (ffi/address ctx))
       (free-ctx! ctx))))
 
 (defn check-reload!
@@ -446,7 +494,6 @@
                     (when (not= (:stamp p) (stamp p))
                       (try
                         (let [np (load-pair {:cert cert :key key})]
-                          (own! registry (:ctx np))
                           (swap! registry assoc i np)
                           (retire! h ctx now)
                           {:file cert :ok? true})
@@ -490,7 +537,6 @@
         h   (assoc h :stop (fn []
                              (locking (:lock h)
                                (when (compare-and-set! (:stopped h) false true)
-                                 (unregister! reg)
                                  (doseq [{:keys [ctx]} @reg] (free-ctx! ctx))
                                  (free-retired! h 0 true)))
                              nil))]
