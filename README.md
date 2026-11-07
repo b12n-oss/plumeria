@@ -314,6 +314,39 @@ connection fibers, so a slow disk can't stall other requests. Its size is
 `:plumeria/file-pool`. Nothing in this path bypasses the connection's own
 writer, so file bodies go out over HTTPS the same way.
 
+### Async handlers
+
+With `:async? true`, plumeria calls Ring's three-argument form,
+`(handler request respond raise)`, which Jetty's and http-kit's adapters
+take too. `respond` takes the response map and `raise` an exception; either
+may be called from any thread or fiber, before or after the handler returns:
+
+```clojure
+(http/run-server
+  (fn [req respond raise]
+    (future
+      (try (respond {:status 200 :body (slow-lookup (:uri req))})
+           (catch Exception e (raise e)))))
+  {:port 18090 :async? true})
+```
+
+The connection waits, parked, for the first answer. A `raise` is answered 500
+and reported as `:handler-threw`, like a sync handler's throw. If neither
+comes within `:async-timeout-ms` (default 30000), the client gets 503, the
+connection closes, and `:on-error` sees `:async-timeout`. Only the first
+answer counts: a later `respond` has its body closed and is dropped, and a
+later `raise` (or a throw after `respond`) is reported. Everything after the
+answer is the same as in sync mode: keep-alive, streamed bodies, files,
+WebSocket listeners, and `:stream-body` request bodies, which stay readable
+until the answer.
+
+Every handler in the stack must take three arguments in this mode, since
+Ring has no way to tell the forms apart. plumeria's router, `wrap-gzip`,
+`wrap-static`, `wrap-file-conditions`, `wrap-hsts` and `redirect-handler`
+take both, and so does most of ring-core's middleware.
+A 1-argument route handler under the async router fails with an arity
+error, answered 500.
+
 ### WebSocket
 
 A handler answers an upgrade request with Ring 1.11's
@@ -514,7 +547,7 @@ jolt -m routed-server      # routing + JSON demo; curl http://127.0.0.1:18090/js
 # test suite (absolute paths + JOLT_PWD, so a source-mode bin/jolt, which
 # cd's into its checkout, still finds this project; `bb test` does all of
 # this, including the -A:test flag ring_compat needs)
-for t in socket parse request response conn json router proxy keepalive framing chunked stream-body stream body sse lifecycle error gzip file files static tls https privileges websocket; do
+for t in socket parse request response conn json router proxy keepalive framing chunked stream-body stream body sse lifecycle error gzip file files static tls https privileges websocket async; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
 # ring_compat pulls ring-core, a test-only git dep, so it runs with -A:test
