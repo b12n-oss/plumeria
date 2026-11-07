@@ -358,6 +358,56 @@
 ;; waits 1 s), so it goes out only when the body will actually be read.
 (def ^:private continue-bytes (.getBytes "HTTP/1.1 100 Continue\r\n\r\n" "UTF-8"))
 
+;; ---- the access log and stats (F.18) ----------------------------------------
+;; Every response leaves through the connection's send!, so a counting wrapper
+;; sees it all: its bytes, and its status from the status line (a 100 Continue
+;; is skipped; a 101 is logged at once, since the socket then lives on). One
+;; entry per response is written before the next request is read, and at the
+;; end of the connection.
+
+(defn- status-of ^long [^bytes b]
+  (if (and (>= (alength b) 12) (= 72 (aget b 0)) (= 84 (aget b 1)) (= 84 (aget b 2))
+           (= 80 (aget b 3)) (= 47 (aget b 4)))
+    (let [d #(- (aget b %) 48)]
+      (+ (* 100 (d 9)) (* 10 (d 10)) (d 11)))
+    -1))
+
+(defn- new-stats []
+  {:requests (atom 0) :websockets (atom 0)
+   :responses (atom {:1xx 0 :2xx 0 :3xx 0 :4xx 0 :5xx 0})})
+
+(defn- flush-log!
+  "Write the entry for the response `meter` saw, if any, and reset it."
+  [meter client opts {:keys [stats]}]
+  (let [[{:keys [status bytes req t0]} _] (swap-vals! meter (constantly {:bytes 0}))]
+    (when status
+      (swap! (:requests stats) inc)
+      (swap! (:responses stats) update
+             (case (quot status 100) 1 :1xx 2 :2xx 3 :3xx 4 :4xx :5xx) (fnil inc 0))
+      (when-let [f (:access-log opts)]
+        (try
+          (f (cond-> {:request-method (:request-method req) :uri (:uri req)
+                      :query-string (:query-string req) :protocol (:protocol req)
+                      :status status :bytes bytes
+                      :duration-ms (when t0 (- (conn/now-ms) t0))
+                      :remote-addr (or (:remote-addr req) (socket/remote-addr client))
+                      :user-agent (get-in req [:headers "user-agent"])
+                      :referer (get-in req [:headers "referer"])
+                      :time-ms (System/currentTimeMillis)}
+               (= 101 status) (assoc :websocket? true)))
+          (catch Throwable _ nil))))))
+
+(defn- metered
+  "send! that counts into `meter` and takes the status from a status line."
+  [send! meter on-101]
+  (fn [^bytes b]
+    (let [st (when (nil? (:status @meter)) (status-of b))]
+      (swap! meter (fn [m] (cond-> (update m :bytes + (alength b))
+                             (and st (>= st 101)) (assoc :status st))))
+      (let [ok (send! b)]
+        (when (= st 101) (on-101))
+        ok))))
+
 ;; ---- the connection loop --------------------------------------------------
 (defn- request-of
   "The Ring request map's head: the parse-head keys plus the socket-derived
@@ -516,13 +566,15 @@
   "Serve `entry`'s client on its own fiber. `entry` ({:client :window
   :write-until}) is the connection's registry entry under `id` in the
   server's :conns; the fiber removes it on the way out."
-  [id entry handler opts {:keys [conns stopping]}]
+  [id entry handler opts {:keys [conns stopping] :as server}]
   (fib/spawn
    (fn []
      (let [{:keys [client window]} entry
+           meter  (atom {:bytes 0})
            ;; made before the try, so the finally can send a TLS close_notify
            ;; through it (bounded by :write-ms like any write)
-           send!  (deadline-writer client entry (:write-ms opts))
+           send!  (metered (deadline-writer client entry (:write-ms opts)) meter
+                           #(flush-log! meter client opts server))
            tls    (::tls opts)
            hs-ok? (volatile! (nil? tls))]
        (try
@@ -532,8 +584,10 @@
           (let [rdr (conn/from-client client window)]
            (vreset! hs-ok? true)
            (loop [served 0]
+             (flush-log! meter client opts server)
              (arm-window! window rdr opts)
-             (let [head (conn/read-head! rdr (:max-head opts))]
+             (let [head (conn/read-head! rdr (:max-head opts))
+                   _    (swap! meter assoc :t0 (or (:started-at @window) (conn/now-ms)))]
                (cond
                  (= head :eof) nil                           ; peer closed
                  (= head :timeout)                           ; a window ran out
@@ -556,6 +610,7 @@
                          (let [clen    (:length framing)
                                head?   (= :head (:request-method parsed))
                                req0    (request-of parsed client opts)
+                               _       (swap! meter assoc :req req0)
                                stream? (when (or (:chunked framing) (pos? clen))
                                          (stream-body? opts req0))]
                            (cond
@@ -600,12 +655,15 @@
                                      ;; F.6: 101 and the socket takes the connection
                                      ;; (or 400/426 for a request that isn't a handshake);
                                      ;; either way it closes after
+                                     (try
+                                      (swap! (:websockets (:stats server)) inc)
                                      ((requiring-resolve 'plumeria.websocket/upgrade!)
                                       req resp
                                       {:rdr rdr :send! send! :client client :window window
                                        :ws-atom (:ws entry) :opts opts :stopping stopping
                                        :report (fn [e] (report! opts {:type :websocket-threw
                                                                        :throwable e :request req}))})
+                                      (finally (swap! (:websockets (:stats server)) dec)))
                                      (when (respond! send! req resp
                                                      {:parsed parsed, :connection connection, :opts opts,
                                                       :served served, :stopping stopping, :head? head?})
@@ -614,6 +672,7 @@
            (report! opts {:type :connection-threw :throwable e
                           :remote-addr (socket/remote-addr client)}))
          (finally
+           (flush-log! meter client opts server)
            ;; close on EVERY exit path, including an unanticipated throw from the
            ;; handler loop, so no path leaks the connection's socket. A TLS
            ;; connection says goodbye first (only after a handshake), then frees
@@ -759,7 +818,7 @@
   (let [;; made once the port is bound, so a failed bind leaves no threads
         pool   (fib/pool {:name :plumeria-file :size (:file-threads opts)})
         opts   (assoc opts ::file-pool pool)
-        server {:conns (atom {}) :stopping (atom false)}
+        server {:conns (atom {}) :stopping (atom false) :stats (new-stats)}
         ids    (atom 0)]
     (start-reaper! server opts)
     (swap! accepting inc)
@@ -783,6 +842,10 @@
          (finally (swap! accepting dec)))))
     {:port (socket/bound-port ss)
      :host (:host opts)
+     :stats (fn [] {:connections (count @(:conns server))
+                    :websockets  @(:websockets (:stats server))
+                    :requests    @(:requests (:stats server))
+                    :responses   @(:responses (:stats server))})
      :stop (fn stop!
              ([] (stop! (:drain-ms opts)))
              ([drain-ms] (let [drained (drain! ss server drain-ms)]
@@ -882,7 +945,9 @@
   checked before binding and a bad one throws; requests get :scheme :https),
   :redirect-http (with :tls: {:port 80 :https-port <the TLS port>}, a plain
   listener answering 301 to https; run-server's handle gains :redirect-port),
-  :async? (F.13b: true calls Ring's (handler req respond raise); respond and
+  :access-log (F.18: a fn of one entry map, called after each response
+  plumeria writes, rejects included; see plumeria.log for the keys and
+  print-log, a one-line formatter; one that throws is ignored), :async? (F.13b: true calls Ring's (handler req respond raise); respond and
   raise may be called from any thread, the first one counts, and a handler
   that calls neither for :async-timeout-ms, default 30000, gets 503 and
   :async-timeout), :run-as (H.17: {:user name-or-uid :group name-or-gid}; after every listener
@@ -919,6 +984,14 @@
   and ((:stop h)) is the same call as (stop-server h)."
   ([handler] (run-server handler {}))
   ([handler opts] (start-server! (get opts :port PORT) handler (dissoc opts :port))))
+
+(defn server-stats
+  "A run-server handle's live numbers (F.18): {:connections :websockets
+  :requests :responses {:1xx :2xx :3xx :4xx :5xx}}; the first two are open
+  now, the rest count since start (every response plumeria wrote, its own
+  rejects included). With :redirect-http, the main server's."
+  [handle]
+  ((:stats handle)))
 
 (defn stop-server
   "Stop the server behind `handle` (from run-server): stops accepting, closes
