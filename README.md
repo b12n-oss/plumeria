@@ -320,6 +320,34 @@ connection fibers, so a slow disk can't stall other requests. Its size is
 `:plumeria/file-pool`. Nothing in this path bypasses the connection's own
 writer, so file bodies go out over HTTPS the same way.
 
+### Access log and stats
+
+`:access-log` takes a fn that's called once for every response plumeria
+writes, its own rejects (400, 408, 413, 431, 505) included, with an entry
+map: `:request-method :uri :query-string :protocol :status :bytes
+:duration-ms :remote-addr :user-agent :referer :time-ms`, and `:websocket?`
+for a 101 (logged when the upgrade is answered). `:bytes` is what actually
+went out, head included (plaintext bytes under TLS). For a request line that
+didn't parse, the method, URI and protocol are nil.
+
+```clojure
+(require '[plumeria.log :as log])
+
+(http/run-server handler {:port 18090 :access-log log/print-log})
+;; 127.0.0.1 - - [08/Nov/2026:01:02:03 +0000] "GET /a?x=1 HTTP/1.1" 200 59 "-" "curl/8.7.1"
+```
+
+`log/print-log` writes NCSA combined lines from one agent, so lines never
+interleave and a connection never waits on stdout; `log/common-log-line`
+is the formatter on its own. Values are escaped the way Apache escapes them
+(`\\`, `\"`, control bytes as `\xhh`), so a client can't forge a line. Your own
+fn runs on the connection's fiber, so like a handler it must not block; one
+that throws is ignored.
+
+`(http/server-stats handle)` answers `{:connections :websockets :requests
+:responses {:1xx :2xx :3xx :4xx :5xx}}`: the first two are open now, the
+rest count every response since the server started.
+
 ### Async handlers
 
 With `:async? true`, plumeria calls Ring's three-argument form,
@@ -601,7 +629,7 @@ jolt -m routed-server      # routing + JSON demo; curl http://127.0.0.1:18090/js
 # test suite (absolute paths + JOLT_PWD, so a source-mode bin/jolt, which
 # cd's into its checkout, still finds this project; `bb test` does all of
 # this, including the -A:test flag ring_compat needs)
-for t in socket parse request response conn json router proxy keepalive framing chunked stream-body stream body sse lifecycle error gzip file files static tls https privileges websocket async; do
+for t in socket parse request response conn json router proxy keepalive framing chunked stream-body stream body sse lifecycle error gzip file files static tls https privileges websocket async log; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
 # ring_compat and multipart pull test-alias git deps (ring-core,
