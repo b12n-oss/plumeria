@@ -18,7 +18,7 @@ failure hook). Details are in each entry below.
 1. Small and urgent: `H.15` (done), `F.9` (done), `F.10` (done),
    `F.11` (done), `P.1` a benchmark (done).
 2. What other servers ship and plumeria doesn't: `F.12` streamed request bodies
-   (done), `F.6` WebSocket, `F.13` a Ring adapter entry point
+   (done), `F.6` WebSocket (done), `F.13` a Ring adapter entry point
    (sync half done), `F.13b` async handlers, `F.14` gzip (done), `F.15` static files with caching and
    ranges (done), `F.16` cookies (done), `F.17` multipart.
 3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS
@@ -295,10 +295,15 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   throws `ex-info`. No request-handling integration — handlers call
   `(json/decode (slurp (:body req)))` themselves, same as `encode`/`response/json`.
   Design: kept outside this repo.)
-- [ ] **`F.6` · WebSocket upgrade.** http-kit, Aleph and ring-chez-adapter all
-  have one. Use Ring 1.11's `:ring.websocket/listener` response shape, so
-  handlers written for Ring's websocket API run unchanged. ring-chez-adapter's
-  `websocket.clj` is the reference for framing.
+- [x] **`F.6` · WebSocket upgrade.** (done 2026-11-08) Ring 1.11's
+  `:ring.websocket/listener` response, so `ring.websocket` code runs
+  unchanged; the socket satisfies `Socket` and `AsyncSocket`. New
+  `plumeria.websocket`: a Clojure SHA-1 (Jolt has no MessageDigest), the
+  RFC 6455 codec and limits adapted from ring-chez-adapter, a frame loop on
+  the connection fiber with ping-based idle detection, one lock per socket
+  and an ordered async queue. `ring/ring-websocket-protocols` is plumeria's
+  first runtime dependency. Stop sends 1001; a TLS connection gained a
+  write-order lock so records from several senders stay in order.
 - [x] **`F.7` · TLS (`https://`).** (done 2026-11-06) `:tls {:certs [{:cert
   :key} ...] :reload-ms :handshake-ms}` on `run-server`/`http-listen`. A new
   `plumeria.tls` drives OpenSSL 3 over memory BIOs, so the ciphertext moves
