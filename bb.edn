@@ -43,10 +43,13 @@
         (System/exit 1)))
     ;; Run one test ns via jolt; pass iff it exits zero. Every test ns uses
     ;; clojure.test with a run-and-exit tail, so a failure is a non-zero exit.
-    (defn run-test [ns] ; only ring-compat needs the :test alias (ring-core, fetched over the network)
+    ;; these need the :test alias: ring-core, and jolt-lang/multipart (an opt-in
+    ;; dependency for apps), both fetched over the network
+    (def test-alias-nses #{"ring-compat" "multipart"})
+    (defn run-test [ns]
       (println (str "-- " ns "_test --"))
       (let [{:keys [exit]} (apply shell {:extra-env jolt-env :continue true}
-                                  (concat [jolt] (when (= ns "ring-compat") ["-A:test"]) ["run" (test-path ns)]))]
+                                  (concat [jolt] (when (test-alias-nses ns) ["-A:test"]) ["run" (test-path ns)]))]
         (zero? exit))))
 
   ;; ─────────────────────────────── Verify ──────────────────────────────────

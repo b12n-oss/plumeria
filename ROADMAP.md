@@ -437,7 +437,8 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   1.15 extends its date protocol to `ZonedDateTime` only.
 - [x] **`F.17` · Multipart form uploads.** (done 2026-11-08)
   `plumeria.multipart/wrap-multipart-params`, Ring's request shape and options
-  over `jolt-lang/multipart`'s incremental parser (a second runtime dep),
+  over `jolt-lang/multipart`'s incremental parser (an opt-in dependency the
+  app adds),
   spooling files to temp files as they arrive. RFC 2046 boundaries only (a
   long one made the parser's search cost ~27 s per 512 KiB), limits on files,
   fields and parts, both arities. Upstream follow-up: the parser's boundary

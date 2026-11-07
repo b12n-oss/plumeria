@@ -60,9 +60,10 @@ doesn't cover yet: open an issue.
 - **`ring/ring-websocket-protocols`**, a git dependency in `deps.edn`: one
   file of Ring 1.11's websocket protocols, so a handler written for
   `ring.websocket` runs unchanged. It loads only on the first upgrade.
-- **`jolt-lang/multipart`**, a git dependency in `deps.edn` (Apache-2.0): the
-  RFC 7578 parser under `plumeria.multipart`, loaded only by an app that
-  requires that namespace.
+- **`jolt-lang/multipart`**, only for `plumeria.multipart` (F.17): add it to
+  your app's `deps.edn` (Apache-2.0, the RFC 7578 parser), so a server that
+  takes no uploads downloads nothing extra:
+  `jolt-lang/multipart {:git/url "https://github.com/jolt-lang/multipart" :git/tag "v0.1.1" :git/sha "ca51dd47aff27dac3cc09557682e82ec63720310"}`.
 
 ## Layers
 
@@ -356,7 +357,8 @@ error, answered 500.
 ### Multipart uploads
 
 Ring's `wrap-multipart-params` needs Apache commons-fileupload, which doesn't
-run on Jolt. `plumeria.multipart/wrap-multipart-params` takes its place with
+run on Jolt (and `plumeria.multipart` needs `jolt-lang/multipart` in your
+`deps.edn`, see Requirements). `plumeria.multipart/wrap-multipart-params` takes its place with
 the same request shape: a `multipart/form-data` request gets
 `:multipart-params` (string keys; a repeated name collects into a vector),
 merged into `:params`.
@@ -599,11 +601,14 @@ jolt -m routed-server      # routing + JSON demo; curl http://127.0.0.1:18090/js
 # test suite (absolute paths + JOLT_PWD, so a source-mode bin/jolt, which
 # cd's into its checkout, still finds this project; `bb test` does all of
 # this, including the -A:test flag ring_compat needs)
-for t in socket parse request response conn json router proxy keepalive framing chunked stream-body stream body sse lifecycle error gzip file files static tls https privileges websocket async multipart; do
+for t in socket parse request response conn json router proxy keepalive framing chunked stream-body stream body sse lifecycle error gzip file files static tls https privileges websocket async; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
-# ring_compat pulls ring-core, a test-only git dep, so it runs with -A:test
-JOLT_PWD="$PWD" JOLT_QUIET=1 jolt -A:test run "$PWD/test/plumeria/ring_compat_test.clj"
+# ring_compat and multipart pull test-alias git deps (ring-core,
+# jolt-lang/multipart), so they run with -A:test
+for t in ring_compat multipart; do
+  JOLT_PWD="$PWD" JOLT_QUIET=1 jolt -A:test run "$PWD/test/plumeria/${t}_test.clj"
+done
 ```
 </details>
 
