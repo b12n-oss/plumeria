@@ -149,3 +149,63 @@
   [conn]
   ((requiring-resolve 'plumeria.socket/close!) conn)
   ((requiring-resolve 'plumeria.socket/release!) conn))
+
+;; ---- WebSocket (F.6) ----------------------------------------------------------
+;; A client side of RFC 6455 for the tests: every frame masked, as a client's
+;; must be. `write` is a fn of a byte array (a plain or a TLS socket's writer).
+
+(def ws-key "dGhlIHNhbXBsZSBub25jZQ==")
+
+(defn ws-request
+  "The opening handshake for `path`, plus any extra header lines."
+  [path & extra]
+  (str "GET " path " HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+       "Sec-WebSocket-Key: " ws-key "\r\nSec-WebSocket-Version: 13\r\n"
+       (apply str (map #(str % "\r\n") extra)) "\r\n"))
+
+(defn socket-writer [^Socket s]
+  (let [out (.getOutputStream s)] (fn [^bytes b] (.write out b) (.flush out))))
+
+(defn ws-frame
+  "A client frame: `op`, `payload` (bytes), masked unless :mask false, FIN
+  unless :fin false; :len overrides the declared length (for bad frames)."
+  ^bytes [op ^bytes payload & [{:keys [fin mask len] :or {fin true mask true}}]]
+  (let [n    (alength payload)
+        dl   (or len n)
+        ext  (cond (< dl 126) [] (< dl 65536) [(bit-shift-right dl 8) (bit-and 0xff dl)]
+                   :else (mapv #(bit-and 0xff (bit-shift-right dl (* 8 (- 7 %)))) (range 8)))
+        len7 (cond (< dl 126) dl (< dl 65536) 126 :else 127)
+        key  [0x12 0x34 0x56 0x78]
+        head (concat [(bit-or (if fin 0x80 0) op) (bit-or (if mask 0x80 0) len7)] ext (when mask key))
+        out  (byte-array (+ (count head) n))]
+    (doseq [[i b] (map-indexed vector head)] (aset-byte out i (unchecked-byte b)))
+    (dotimes [i n]
+      (aset-byte out (+ (count head) i)
+                 (unchecked-byte (if mask (bit-xor (aget payload i) (nth key (bit-and i 3))) (aget payload i)))))
+    out))
+
+(defn ws-read
+  "The next server frame from `in`: {:op :fin :payload bytes}, or nil at EOF
+  or on a read timeout."
+  [^java.io.InputStream in]
+  (let [h (read-n in 2)]
+    (when (= 2 (alength h))
+      (let [b0 (bit-and 0xff (aget h 0)) b1 (bit-and 0xff (aget h 1))
+            len7 (bit-and b1 0x7f)
+            n (case len7
+                126 (let [e (read-n in 2)] (+ (* 256 (bit-and 0xff (aget e 0))) (bit-and 0xff (aget e 1))))
+                127 (let [e (read-n in 8)] (reduce #(+ (* %1 256) (bit-and 0xff %2)) 0 e))
+                len7)]
+        {:op (bit-and b0 0x0f) :fin (bit-test b0 7) :masked (bit-test b1 7) :payload (read-n in n)}))))
+
+(defn ws-close-code [{:keys [payload]}]
+  (when (>= (alength ^bytes payload) 2)
+    (+ (* 256 (bit-and 0xff (aget ^bytes payload 0))) (bit-and 0xff (aget ^bytes payload 1)))))
+
+(defn ws-open
+  "Connect to 127.0.0.1:port, send the handshake for `path` (extra header
+  lines after), read the response head: [socket in write head]."
+  [port path & extra]
+  (let [[s in] (open port) w (socket-writer s)]
+    (w (.getBytes ^String (apply ws-request path extra) "UTF-8"))
+    [s in w (read-head in)]))
