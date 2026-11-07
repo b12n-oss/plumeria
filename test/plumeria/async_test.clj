@@ -4,7 +4,14 @@
             [clojure.test :refer [deftest is testing run-tests]]
             [jolt.fibers :as fib]
             [plumeria.core :as http]
-            [plumeria.test-client :as client]))
+            [plumeria.files :as files]
+            [plumeria.gzip :as gzip]
+            [plumeria.https :as https]
+            [plumeria.router :as router]
+            [plumeria.static :as static]
+            [plumeria.test-client :as client])
+  (:import (java.io File)
+           (java.nio.file Files)))
 
 (defn wait-for [f ms]
   (let [end (+ (System/currentTimeMillis) ms)]
@@ -97,6 +104,89 @@
 (deftest sync-mode-is-unchanged
   (let [h (http/run-server (fn [req] {:status 200 :body "sync"}) {:port 0})]
     (try (is (= "sync" (body (get! (:port h) "/")))) (finally ((:stop h))))))
+
+
+;; ---- plumeria's middleware and router in async mode --------------------------
+
+(defn call3
+  "Call a 3-arity handler and wait for its answer: [:respond resp] or
+  [:raise throwable]."
+  [h req]
+  (let [p (promise)]
+    (h req #(deliver p [:respond %]) #(deliver p [:raise %]))
+    (deref p 3000 [:timeout])))
+
+(defn async-handler [f] (fn [req respond raise] (later 5 #(try (respond (f req)) (catch Throwable e (raise e))))))
+
+(deftest router-in-async-mode
+  (let [r (router/router [(router/GET "/users/:id" (async-handler (fn [req] {:status 200 :body (get-in req [:path-params :id])})))
+                          (router/POST "/users" (async-handler (fn [_] {:status 201})))])]
+    (is (= [:respond {:status 200 :body "7"}] (call3 r {:request-method :get :uri "/users/7"})))
+    (is (= 404 (:status (second (call3 r {:request-method :get :uri "/nope"})))))
+    (is (= 405 (:status (second (call3 r {:request-method :delete :uri "/users"})))))
+    (is (= 400 (:status (second (call3 r {:request-method :get :uri "/users/%zz"})))))
+    ;; the 1-arity is unchanged for sync routes
+    (is (= 404 (:status ((router/router []) {:request-method :get :uri "/"}))))))
+
+(deftest gzip-in-async-mode
+  (let [big (apply str (repeat 3000 "a"))
+        h (gzip/wrap-gzip (async-handler (fn [_] {:status 200 :headers {"Content-Type" "text/plain"} :body big})))
+        [k resp] (call3 h {:request-method :get :uri "/" :headers {"accept-encoding" "gzip"}})]
+    (is (= :respond k))
+    (is (= "gzip" (get-in resp [:headers "Content-Encoding"])))
+    (is (= "Accept-Encoding" (get-in resp [:headers "Vary"])))))
+
+(deftest a-middleware-that-throws-in-respond-raises
+  (let [h (https/wrap-hsts (async-handler (fn [_] {:status 200 :headers 42})))   ; a bad :headers
+        [k v] (call3 h {:request-method :get :uri "/" :scheme :https})]
+    (is (= :raise k))
+    (is (instance? Throwable v))))
+
+(deftest hsts-in-async-mode
+  (let [h (https/wrap-hsts (async-handler (fn [_] {:status 200})))]
+    (is (= "max-age=31536000"
+           (get-in (second (call3 h {:request-method :get :uri "/" :scheme :https}))
+                   [:headers "Strict-Transport-Security"])))))
+
+(deftest redirect-in-async-mode
+  (let [h (https/redirect-handler {:https-port 8443})]
+    (is (= "https://a.test:8443/p?q=1"
+           (get-in (second (call3 h {:request-method :get :uri "/p" :query-string "q=1"
+                                     :headers {"host" "a.test"}}))
+                   [:headers "Location"])))))
+
+(def ^:private no-attrs (into-array java.nio.file.attribute.FileAttribute []))
+(def root (let [d (.toFile (Files/createTempDirectory "plumeria-async" no-attrs))]
+            (spit (File. d "app.css") (apply str (repeat 2000 "body{}")))
+            d))
+
+(deftest static-and-file-conditions-in-async-mode
+  (let [fallback (async-handler (fn [_] {:status 404 :body "nf"}))
+        h (static/wrap-static fallback (str root) {})
+        [k resp] (call3 h {:request-method :get :uri "/app.css" :headers {}})]
+    (is (= [:respond 200] [k (:status resp)]))
+    (let [etag (get-in resp [:headers "ETag"])
+          [_ r304] (call3 h {:request-method :get :uri "/app.css" :headers {"if-none-match" etag}})]
+      (is (= 304 (:status r304))))
+    (is (= [:respond 404] (update (call3 h {:request-method :get :uri "/missing.css" :headers {}}) 1 :status))))
+  (let [f (File. ^File root "app.css")
+        h (files/wrap-file-conditions (async-handler (fn [_] {:status 200 :body f})))
+        [_ r] (call3 h {:request-method :get :uri "/" :headers {}})
+        [_ r2] (call3 h {:request-method :get :uri "/" :headers {"if-none-match" (get-in r [:headers "ETag"])}})]
+    (is (= 304 (:status r2)))))
+
+(def tls-dir (str (or (System/getenv "JOLT_PWD") (System/getProperty "user.dir")) "/test/resources/tls/"))
+
+(deftest the-redirect-listener-works-with-async
+  (let [h (serve (fn [req respond raise] (respond {:status 200}))
+                 {:tls {:certs [{:cert (str tls-dir "a-cert.pem") :key (str tls-dir "a-key.pem")}]}
+                  :redirect-http {:port 0}})]
+    (try
+      (let [[s in] (client/open (:redirect-port h))]
+        (client/send! s "GET /x HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n")
+        (is (= 301 (:status (client/read-response in))))
+        (client/close s))
+      (finally ((:stop h))))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.async-test)]
   (shutdown-agents)

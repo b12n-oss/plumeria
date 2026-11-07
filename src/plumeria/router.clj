@@ -195,25 +195,36 @@
   as a param route, never also as an exact-table entry for its own literal
   path text — so a route always receives its declared params via
   :path-params, even for the degenerate case of a request whose literal
-  path happens to equal the route's own pattern string."
+  path happens to equal the route's own pattern string.
+
+  The handler it builds takes Ring's 1 or 3 arguments (F.13b): with
+  (req respond raise) it calls the route's handler with 3 too, and a 400,
+  404, 405 or OPTIONS answer goes to respond."
   [routes]
   (let [exact-table  (into {} (map (fn [[m p h]] [[m p] h]) (remove route->param-entry routes)))
         entries      (keep route->param-entry routes)
         tiers        [(vec (remove :splat entries)) (vec (filter :splat entries))]]
-    (fn [req]
-      (let [method       (:request-method req)
-            match-path   (:uri req)
-            req-segments (path->segments match-path)
-            hit          (find-route exact-table tiers
-                                     (if (= :head method) [:head :get] [method])
-                                     match-path req-segments)]
-        (if-let [[handler params] hit]
-          (if-let [decoded (decode-params params)]
-            (handler (assoc req :path-params decoded))
-            {:status 400 :body "bad request"})
-          (let [methods (path-methods exact-table tiers match-path req-segments)]
-            (cond
-              (empty? methods)     {:status 404 :body "not found"}
-              (= :options method) {:status 204 :headers {"Allow" (allow-header methods)}}
-              :else                {:status 405 :headers {"Allow" (allow-header methods)}
-                                    :body "method not allowed"})))))))
+    ;; one dispatch for both arities: `call` runs the route's handler, a miss
+    ;; answers directly (F.13b: the 3-arity hands it to respond)
+    (letfn [(dispatch [req call answer]
+              (let [method       (:request-method req)
+                    match-path   (:uri req)
+                    req-segments (path->segments match-path)
+                    hit          (find-route exact-table tiers
+                                             (if (= :head method) [:head :get] [method])
+                                             match-path req-segments)]
+                (if-let [[handler params] hit]
+                  (if-let [decoded (decode-params params)]
+                    (call handler (assoc req :path-params decoded))
+                    (answer {:status 400 :body "bad request"}))
+                  (let [methods (path-methods exact-table tiers match-path req-segments)]
+                    (answer
+                     (cond
+                       (empty? methods)     {:status 404 :body "not found"}
+                       (= :options method) {:status 204 :headers {"Allow" (allow-header methods)}}
+                       :else                {:status 405 :headers {"Allow" (allow-header methods)}
+                                             :body "method not allowed"}))))))]
+      (fn
+        ([req] (dispatch req (fn [h r] (h r)) identity))
+        ([req respond raise]
+         (dispatch req (fn [h r] (h r respond raise)) respond))))))
