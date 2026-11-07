@@ -354,11 +354,55 @@ https:
 Browsers remember that header for `max-age` seconds and then refuse plain HTTP to
 the host, so start with a small value until HTTPS is known to work.
 
-**Running on 443 and 80.** Binding ports below 1024 takes root, and so does
-reading certbot's key files. Run that way, your handler code runs as root too,
-and so does every library it uses. Plumeria doesn't drop privileges after binding
-yet (it's on the roadmap), so keep the handler small and careful, and serve files
-only through `wrap-static`, which refuses paths that leave its root.
+**Running on 443 and 80.** Binding ports below 1024 takes root. Started as root,
+plumeria can give it up with `:run-as`: it binds every listener (the HTTPS one
+and `:redirect-http`'s), becomes that user, checks that it can't get root back,
+and only then accepts a connection, so no request is ever served as root.
+
+```clojure
+(http/run-server handler {:port 443 :host "0.0.0.0"
+                          :tls {:certs [{:cert "/etc/letsencrypt/live/example.com/fullchain.pem"
+                                         :key  "/etc/letsencrypt/live/example.com/privkey.pem"}]}
+                          :redirect-http {:port 80}
+                          :run-as {:user "plumeria"}})
+```
+
+`:user` is a name or a uid, and `:group` (optional) a name or a gid. The process
+takes the user's groups from the system, so a key group the user belongs to
+(Debian's `ssl-cert`, say) still applies. A target of uid or gid 0 is refused,
+and so is a user who would keep group 0 (`wheel` or `root`). Already running as
+that user, `:run-as` does nothing. Started as anyone else, it throws before
+binding. If any step of the drop or its check fails, the listeners are closed and
+`run-server` throws.
+
+Certificate reload goes on working only if the new user can read the PEM files.
+certbot keeps them root-only, so give the plumeria user's group read access, for
+example from a certbot deploy hook:
+
+```sh
+chgrp -R plumeria /etc/letsencrypt/live /etc/letsencrypt/archive
+chmod 0750 /etc/letsencrypt/live /etc/letsencrypt/archive /etc/letsencrypt/archive/*
+chmod 0640 /etc/letsencrypt/archive/*/privkey*.pem
+```
+
+When a file can't be read after the drop, reload turns itself off and
+`:on-error` gets one `:tls-reload-disabled` event naming the files (the default
+hook prints `plumeria: tls-reload-disabled files ...`). Renewed certificates then
+load on the next restart.
+
+On Linux under systemd you can skip root entirely: run as the plumeria user with
+`User=plumeria` and `AmbientCapabilities=CAP_NET_BIND_SERVICE`, which allows
+binding 443 and 80, and leave `:run-as` out.
+
+`bb test` runs unprivileged, so it can't make the real switch. `bb drop-check`
+does, as root: `sudo env PATH="$PATH" bb drop-check` starts HTTPS and the redirect
+with `:run-as` nobody and checks the ids, that `setuid(0)` fails, that both
+listeners answer, and both reload cases. On Linux it also checks that every
+thread of the process changed user, so run it on the host you deploy to.
+
+Without `:run-as`, your handler code runs as root, and so does every library it
+uses. Keep the handler small and careful then, and serve files only through
+`wrap-static`, which refuses paths that leave its root.
 
 One caution for handlers: keep a connection's reads and writes inside the
 handler call. A handler that passes a stream's `write!` or a streamed `:body` to
@@ -447,8 +491,7 @@ so most traffic rides the keep-alive numbers.
 
 ## Not yet (deferred to follow-on work)
 
-WebSocket upgrade, a supervised worker pool, automatic certificates (ACME), and
-dropping root after binding.
+WebSocket upgrade, a supervised worker pool, and automatic certificates (ACME).
 
 Chunked request bodies are supported. A `Transfer-Encoding: chunked` body is
 decoded whole into `:body`, and its trailers are checked and dropped. A

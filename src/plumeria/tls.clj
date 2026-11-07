@@ -521,7 +521,7 @@
   past :handshake-ms. Answers [{:file cert :ok? bool}] for the changed pairs."
   [{:keys [registry lock on-error] :as h} now]
   (locking lock
-    (if @(:stopped h)
+    (if (or @(:stopped h) (some-> (:reload-off h) deref))
       []
       (let [out (vec
                  (keep-indexed
@@ -543,11 +543,32 @@
         (free-retired! h now false)
         out))))
 
+(defn after-drop!
+  "Run once the process has dropped privileges (H.17): try to open every
+  cert and key file as the new user. If any can't be opened, reload is
+  switched off for good (a restart then loads renewed certificates) and one
+  {:type :tls-reload-disabled :files [paths]} event goes to the handle's
+  :on-error. Answers the unreadable paths, [] when all can be read."
+  [{:keys [registry reload-off on-error]}]
+  (let [readable? (fn [path]
+                    (try (.close (java.io.FileInputStream. ^String path)) true
+                         (catch Throwable _ false)))
+        bad (vec (distinct (for [{:keys [cert key]} @registry
+                                 f [cert key]
+                                 :when (not (readable? f))]
+                             f)))]
+    (when (seq bad)
+      (reset! reload-off true)
+      (when on-error
+        (try (on-error {:type :tls-reload-disabled :files bad})
+             (catch Throwable _ nil))))
+    bad))
+
 (defn server
   "Load and validate every pair in `:certs` (before any port is bound) and
   answer the handle plumeria.core keeps:
   {:registry :wrap (fn [sock] conn-or-nil) :handshake (fn [conn] reason-or-nil)
-   :handshake-ms n :retired :stop (fn [])}. `on-error` takes one :on-error
+   :handshake-ms n :retired :reload-off :stop (fn [])}. `on-error` takes one :on-error
   event (reload failures). A fiber checks the files every :reload-ms until
   :stop, which frees every context. Throws ex-info on an empty `:certs` or a
   bad pair."
@@ -559,6 +580,7 @@
         h   {:registry     reg
              :retired      (atom [])
              :stopped      (atom false)
+             :reload-off   (atom false)
              :lock         (Object.)
              :reload-ms    reload-ms
              :handshake-ms handshake-ms

@@ -5,7 +5,10 @@
             [plumeria.conn :as conn]
             [plumeria.socket :as socket]
             [plumeria.test-client :as client]
-            [plumeria.tls :as tls]))
+            [plumeria.privileges :as privileges]
+            [plumeria.tls :as tls])
+  (:import (java.io File)
+           (java.nio.file Files)))
 
 (def dir (str (or (System/getenv "JOLT_PWD") (System/getProperty "user.dir")) "/test/resources/tls/"))
 (defn pair [n] {:cert (str dir n "-cert.pem") :key (str dir n "-key.pem")})
@@ -359,6 +362,49 @@
 ;; shutdown-agents lets the future threads that called OpenSSL exit while
 ;; System/exit runs; before OPENSSL_INIT_NO_ATEXIT that crashed about 5 exits
 ;; in 18 (OPENSSL_cleanup racing thread-exit destructors), so this tail checks it.
+;; ---- H.17: reload after the privilege drop ------------------------------
+
+(def ^:private no-attrs (into-array java.nio.file.attribute.FileAttribute []))
+(defn tmp-pair
+  "A copy of pair `n` in a fresh temp dir, so permission changes never touch
+  test/resources."
+  [n]
+  (let [d (.toFile (Files/createTempDirectory "plumeria-tls" no-attrs))
+        cp (fn [src] (let [f (File. ^File d (.getName (File. ^String src)))]
+                       (spit f (slurp src)) (str f)))
+        {:keys [cert key]} (pair n)]
+    {:cert (cp cert) :key (cp key)}))
+(def root? (zero? (:euid (privileges/current-ids))))
+
+(deftest after-drop-with-readable-files-keeps-reload
+  (let [evs (atom []) h (tls/server {:certs [(tmp-pair "a")]} {:on-error (fn [e] (swap! evs conj e))})]
+    (try (is (= [] (tls/after-drop! h)))
+         (is (false? @(:reload-off h)))
+         (is (empty? @evs))
+         (finally ((:stop h))))))
+
+(deftest unreadable-key-turns-reload-off-once
+  (when-not root?                       ; root reads any file
+    (let [evs (atom []) p (tmp-pair "a")
+          h (tls/server {:certs [p]} {:on-error (fn [e] (swap! evs conj e))})]
+      (try (.setReadable (File. ^String (:key p)) false false)
+           (is (= [(:key p)] (tls/after-drop! h)))
+           (is (true? @(:reload-off h)))
+           (is (= [{:type :tls-reload-disabled :files [(:key p)]}] @evs))
+           (finally (.setReadable (File. ^String (:key p)) true false) ((:stop h)))))))
+
+(deftest reload-off-stops-reload-attempts
+  (when-not root?
+    (let [evs (atom []) p (tmp-pair "a")
+          h (tls/server {:certs [p] :reload-ms 50} {:on-error (fn [e] (swap! evs conj e))})]
+      (try (.setReadable (File. ^String (:key p)) false false)
+           (tls/after-drop! h)
+           (.setLastModified (File. ^String (:cert p)) 1000000) ; the stamp changes
+           (Thread/sleep 300)
+           (is (empty? (filter #(= :tls-reload-failed (:type %)) @evs)))
+           (is (= [] (tls/check-reload! h (conn/now-ms))))
+           (finally (.setReadable (File. ^String (:key p)) true false) ((:stop h)))))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.tls-test)]
   (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))
