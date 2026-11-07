@@ -188,6 +188,52 @@
         (client/close s))
       (finally ((:stop h))))))
 
+
+;; ---- review fixes (F.13b final review) -------------------------------------------
+
+(deftest hsts-sends-a-respond-side-throw-to-raise
+  (let [h (https/wrap-hsts (fn [req respond raise] (later 5 #(respond {:status 200 :headers 42}))))
+        [k v] (call3 h {:request-method :get :uri "/" :scheme :https})]
+    (is (= :raise k))))
+
+(deftest raise-nil-is-a-500-and-reported
+  (let [evs (atom [])
+        h (serve (fn [req respond raise] (raise nil))
+                 {:on-error (fn [e] (swap! evs conj (:type e)))})]
+    (try (is (= 500 (:status (get! (:port h) "/"))))
+         (is (wait-for #(some #{:handler-threw} @evs) 2000))
+         (finally ((:stop h))))))
+
+(deftest a-late-respond-closes-its-body
+  (let [closed (atom 0) late (promise)
+        h (serve (fn [req respond raise] (deliver late respond)) {:async-timeout-ms 100})]
+    (try
+      (is (= 503 (:status (get! (:port h) "/"))))
+      (@late {:status 200 :body (proxy [java.io.ByteArrayInputStream] [(byte-array 3)]
+                                  (close [] (swap! closed inc)))})
+      (is (= 1 @closed))
+      (finally ((:stop h))))))
+
+(deftest an-error-after-the-answer-is-reported
+  (let [evs (atom [])
+        h (serve (fn [req respond raise] (respond {:status 200 :body "ok"}) (throw (ex-info "after" {})))
+                 {:on-error (fn [e] (swap! evs conj [(:type e) (some-> ^Throwable (:throwable e) .getMessage)]))})]
+    (try (is (= 200 (:status (get! (:port h) "/"))))
+         (is (wait-for #(some #{[:handler-threw "after"]} @evs) 2000))
+         (finally ((:stop h))))))
+
+(deftest a-timed-out-streamed-request-answers-without-draining
+  (let [h (serve (fn [req respond raise] nil)
+                 {:stream-body true :async-timeout-ms 150 :body-read-ms 5000})]
+    (try
+      (let [[s in] (client/open (:port h)) t0 (System/currentTimeMillis)]
+        ;; promises 10 bytes, sends 5: a drain would wait for the rest
+        (client/send! s "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhello")
+        (is (= 503 (:status (client/read-response in))))
+        (is (< (- (System/currentTimeMillis) t0) 2000))
+        (client/close s))
+      (finally ((:stop h))))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.async-test)]
   (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))

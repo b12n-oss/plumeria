@@ -421,15 +421,27 @@
   [handler req opts]
   (if-not (:async? opts)
     (handler req)
-    (let [p (promise)]
-      (try (handler req (fn [resp] (deliver p {:resp resp}) nil) (fn [e] (deliver p {:threw e}) nil))
-           (catch Exception e (deliver p {:threw e})))
+    (let [p       (promise)
+          as-ex   (fn [e] (if (instance? Exception e)
+                            e
+                            (ex-info "async handler raised" {:raised e} (when (instance? Throwable e) e))))
+          ;; only the first answer counts; a later one is still accounted for:
+          ;; its body is closed, its error reported
+          respond (fn [resp]
+                    (when-not (deliver p {:resp resp})
+                      (when (map? resp) (try (response/close-body! (:body resp)) (catch Throwable _ nil))))
+                    nil)
+          raise   (fn [e]
+                    (when-not (deliver p {:threw e})
+                      (report! opts {:type :handler-threw :throwable (as-ex e) :request req}))
+                    nil)]
+      (try (handler req respond raise)
+           (catch Exception e (raise e)))
       (deref p (:async-timeout-ms opts) nil)
       (deliver p {:timed-out true})                ; first wins: a late answer is ignored
       (let [r @p]
         (cond
-          (:threw r) (let [e (:threw r)]
-                       (throw (if (instance? Exception e) e (ex-info "async handler raised" {} e))))
+          (contains? r :threw) (throw (as-ex (:threw r)))
           (:timed-out r) (do (report! opts {:type :async-timeout :request req})
                              {:status 503 :body "service unavailable" ::close? true})
           :else (:resp r))))))
@@ -494,7 +506,9 @@
                         (do (report! opts {:type :handler-threw :throwable e :request req})
                             {:status 500 :body "error"})
                         (:resp outcome))
-                keep? (body-keep? body continue?)]
+                ;; a timed-out async handler may still be reading the body on
+                ;; its own thread: closing, not draining, keeps the reader single
+                keep? (and (not (::close? resp)) (body-keep? body continue?))]
             (disarm-window! window)
             (respond! send! req resp (assoc ctx :body-keep? keep?))))))))
 

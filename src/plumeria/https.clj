@@ -56,4 +56,8 @@
                  (assoc-in resp [:headers "Strict-Transport-Security"] value)
                  resp))]
        (fn ([req] (add req (handler req)))
-           ([req respond raise] (handler req #(respond (add req %)) raise)))))))
+           ([req respond raise]
+            (handler req
+                     (fn [resp] (let [out (try {:ok (add req resp)} (catch Throwable e {:err e}))]
+                                  (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+                     raise)))))))
