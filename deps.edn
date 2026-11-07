@@ -3,7 +3,12 @@
  ;; handler written for ring.websocket runs on plumeria unchanged
  :deps {ring/ring-websocket-protocols {:git/url "https://github.com/ring-clojure/ring"
                                        :git/sha "fd08dd8d905bc8062866cfec938c8cbf65afc7b0"
-                                       :deps/root "ring-websocket-protocols"}}
+                                       :deps/root "ring-websocket-protocols"}
+        ;; the RFC 7578 push parser under plumeria.multipart (F.17), loaded
+        ;; only by an app that requires that namespace
+        jolt-lang/multipart {:git/url "https://github.com/jolt-lang/multipart"
+                             :git/tag "v0.1.1"
+                             :git/sha "ca51dd47aff27dac3cc09557682e82ec63720310"}}
  :aliases {:test {:extra-paths ["test"]
                   :extra-deps {ring/ring-core {:git/url "https://github.com/ring-clojure/ring"
                                                :git/sha "fd08dd8d905bc8062866cfec938c8cbf65afc7b0"
