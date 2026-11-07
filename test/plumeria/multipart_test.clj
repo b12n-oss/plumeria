@@ -184,6 +184,89 @@
         (client/close s))
       (finally ((:stop h))))))
 
+
+;; ---- review fixes (F.17 final review) -------------------------------------------
+
+(defn req-b [b body] (req body {:headers {"content-type" (str "multipart/form-data; boundary=" b)}}))
+
+(deftest a-boundary-outside-rfc-2046-is-400-at-once
+  (let [long-b (apply str (repeat 4000 "a"))
+        body (->bytes (str "--" long-b "\r\n" (apply str (repeat 200000 "a"))))
+        t0 (System/currentTimeMillis)
+        [resp q] (capture mp/wrap-multipart-params (req-b long-b body))]
+    (is (= 400 (:status resp)))
+    (is (nil? q))
+    (is (< (- (System/currentTimeMillis) t0) 1000)))
+  (is (= 400 (:status (first (capture mp/wrap-multipart-params
+                                      (req-b (apply str (repeat 71 "b")) (mp-body (apply str (repeat 71 "b")) [{:name "a" :value "1"}])))))))
+  (is (= 400 (:status (first (capture mp/wrap-multipart-params (req-b "a\u0001b" (byte-array 0)))))))
+  (let [b70 (apply str (repeat 70 "c"))]
+    (is (= 200 (:status (first (capture mp/wrap-multipart-params (req-b b70 (mp-body b70 [{:name "a" :value "1"}])))))))))
+
+(deftest an-unknown-charset-falls-back
+  (let [body (mp-body "XyZ" [{:name "a" :value "plain" :headers ["Content-Type: text/plain; charset=bogus-xx"]}])
+        [resp q] (capture mp/wrap-multipart-params (req body))]
+    (is (= 200 (:status resp)))
+    (is (= "plain" (get-in q [:multipart-params "a"]))))
+  (let [body (mp-body "XyZ" [{:name "_charset_" :value "bogus"} {:name "b" :value "x"}])
+        [resp q] (capture mp/wrap-multipart-params (req body))]
+    (is (= [200 "x"] [(:status resp) (get-in q [:multipart-params "b"])])))
+  (is (thrown? Exception (mp/wrap-multipart-params identity {:encoding "no-such-charset"}))))
+
+(deftest encoding-overrides-the-parts-charset
+  (let [body (mp-body "XyZ" [{:name "a" :value (->bytes "café") :headers ["Content-Type: text/plain; charset=ISO-8859-1"]}])
+        [_ q] (capture #(mp/wrap-multipart-params % {:encoding "UTF-8"}) (req body))]
+    (is (= "café" (get-in q [:multipart-params "a"])))))
+
+(defn open-fds []
+  (count (.list (File. "/dev/fd"))))
+
+(deftest a-spilled-part-that-fails-closes-its-file
+  (let [body (mp-body "XyZ" [{:name "f" :filename "x" :bytes (byte-array 300000)}])
+        cut  (java.util.Arrays/copyOf body 200000)           ; spilled, then truncated
+        fd0  (open-fds)]
+    (dotimes [_ 20]
+      (capture #(mp/wrap-multipart-params % {:max-file-size 250000}) (req body))
+      (capture mp/wrap-multipart-params (req cut)))
+    (is (<= (- (open-fds) fd0) 2) "the spool streams are closed, not left to GC")))
+
+(deftest field-bytes-are-capped-in-total
+  (let [body (mp-body "XyZ" (for [i (range 6)] {:name (str "f" i) :value (apply str (repeat 1000 "x"))}))]
+    (is (= 413 (:status (first (capture #(mp/wrap-multipart-params % {:max-fields-size 5000}) (req body))))))
+    (is (= 200 (:status (first (capture #(mp/wrap-multipart-params % {:max-fields-size 7000}) (req body))))))))
+
+(deftest a-stream-that-returns-zero-is-not-eof
+  (let [body (mp-body "XyZ" [{:name "a" :value "hello"}])
+        in (ByteArrayInputStream. body)
+        flip (atom false)
+        zeroish (proxy [java.io.InputStream] []
+                  (read
+                    ([] (.read in))
+                    ([b] (.read ^java.io.InputStream this b 0 (alength ^bytes b)))
+                    ([b off len] (if (swap! flip not) 0 (.read in b off (min 5 len))))))
+        [resp q] (capture mp/wrap-multipart-params (req body {:body zeroish}))]
+    (is (= 200 (:status resp)))
+    (is (= "hello" (get-in q [:multipart-params "a"]))))
+  (let [forever (proxy [java.io.InputStream] [] (read ([] 0) ([b] 0) ([b off len] 0)))
+        f (future (first (capture mp/wrap-multipart-params (req (byte-array 0) {:body forever}))))]
+    (is (= 400 (:status (deref f 5000 {:status :hung}))))))
+
+(deftest a-parser-bug-is-not-a-quiet-400
+  ;; a body that throws something other than a parse error surfaces as is
+  (let [boom (proxy [java.io.InputStream] [] (read ([] (throw (IllegalStateException. "disk on fire")))
+                                                   ([b] (throw (IllegalStateException. "disk on fire")))
+                                                   ([b off len] (throw (IllegalStateException. "disk on fire")))))]
+    (is (thrown? IllegalStateException (capture mp/wrap-multipart-params (req (byte-array 0) {:body boom}))))))
+
+(deftest a-wrapped-temp-file-store-still-cleans-up
+  (let [kept (atom nil)
+        store (fn [m] (assoc ((mp/temp-file-store) m) :wrapped true))
+        h (mp/wrap-multipart-params (fn [q] (reset! kept (get-in q [:multipart-params "f"])) {:status 200})
+                                    {:store store})]
+    (h (req (mp-body "XyZ" [{:name "f" :filename "x" :bytes "data"}])))
+    (is (:wrapped @kept))
+    (is (not (.exists ^File (:tempfile @kept))))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.multipart-test)]
   (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))
