@@ -319,6 +319,43 @@
       (finally (fib/set-preempt-ticks! ticks) (reset! stop true)
                (doseq [{:keys [ctx]} @reg] (tls/free-ctx! ctx))))))
 
+;; --- one owner per connection ----------------------------------------------------
+;; A handler may hand a stream's write! (or the :body) to another fiber. Over
+;; plain HTTP a late or overlapping write fails or mixes bytes; over TLS it must
+;; not reach freed or concurrently used OpenSSL memory.
+
+(deftest a-released-conn-answers-without-touching-openssl
+  (let [[s res] (pair-up @reg3 (fn [c r] (when-not r c)))
+        cl (tls/client s {:servername "a.test"})
+        c  (deref res 5000 :hung)]               ; pair-up has closed and released it
+    (is (false? (socket/write! c (bytes-of "late"))))
+    (is (= :eof (socket/read! c 100)))
+    (is (nil? (socket/goodbye c)))
+    (socket/close! cl) (socket/release! cl)))
+
+(deftest concurrent-writers-on-one-conn-stay-memory-safe
+  ;; ten fibers write to one TLS connection at once while the client reads;
+  ;; the bytes may come out garbled (as over plain HTTP), but the process
+  ;; survives, every write answers true or false, and the SSL is released
+  (let [n0 (tls/open-ssl-count)
+        [s res] (pair-up @reg3
+                         (fn [c r]
+                           (when-not r
+                             (let [ps (doall (for [i (range 10)]
+                                               (let [p (promise)]
+                                                 (fib/spawn (fn []
+                                                              (deliver p (vec (for [_ (range 200)]
+                                                                                (socket/write! c (bytes-of (str "m" i "-"))))))))
+                                                 p)))]
+                               (mapcat #(deref % 20000 [:hung]) ps)))))
+        cl (tls/client s {:servername "a.test"})
+        reader (future (loop [] (when (bytes? (socket/read! cl 2000)) (recur))))
+        got (deref res 30000 [:hung])]
+    (is (every? boolean? got))
+    (deref reader 10000 nil)
+    (socket/close! cl) (socket/release! cl)
+    (is (= n0 (tls/open-ssl-count)))))
+
 ;; shutdown-agents lets the future threads that called OpenSSL exit while
 ;; System/exit runs; before OPENSSL_INIT_NO_ATEXIT that crashed about 5 exits
 ;; in 18 (OPENSSL_cleanup racing thread-exit destructors), so this tail checks it.

@@ -360,10 +360,12 @@ and so does every library it uses. Plumeria doesn't drop privileges after bindin
 yet (it's on the roadmap), so keep the handler small and careful, and serve files
 only through `wrap-static`, which refuses paths that leave its root.
 
-One caution for handlers: a TLS connection's state belongs to its own fiber. A
-handler that passes a stream's `write!` or a streamed `:body` to another fiber
-breaks it. Over plain HTTP that only interleaves bytes, but over TLS it corrupts
-the connection's OpenSSL state.
+One caution for handlers: keep a connection's reads and writes inside the
+handler call. A handler that passes a stream's `write!` or a streamed `:body` to
+another fiber can interleave writes or write after the connection has ended. Over
+HTTPS each connection's OpenSSL calls take a lock, and a write after the end
+answers `false`, so the worst case is a garbled or closed connection, the same as
+over plain HTTP.
 
 ## Run it
 

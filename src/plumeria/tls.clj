@@ -192,16 +192,6 @@
           (try (socket/write! sock b) (finally (reset! write-until nil))))
       (socket/write! sock b))))
 
-(defn- flush!
-  "Send everything OpenSSL has written to the write BIO; false when the
-  socket write failed. Drains through `outbuf`."
-  [{:keys [wbio outbuf] :as c}]
-  (loop []
-    (let [n (BIO-read wbio outbuf BUF-SIZE)]
-      (if (pos? n)
-        (and (send-cipher! c (ffi/read-array outbuf n)) (recur))
-        true))))
-
 (defn- feed!
   "Hand ciphertext bytes `b` to the read BIO, through `inbuf`."
   [{:keys [rbio inbuf]} ^bytes b]
@@ -223,15 +213,22 @@
       (if (pos? left) (socket/read! sock left buf) :eof))))
 
 (defn- drain-bytes
-  "Everything pending in the write BIO as one byte array, or nil."
+  "Everything pending in the write BIO as one byte array, or nil. The common
+  case, one read's worth, is answered as read, with no further copy."
   [{:keys [wbio outbuf]}]
-  (let [out (ByteArrayOutputStream.)]
-    (loop []
-      (let [n (BIO-read wbio outbuf BUF-SIZE)]
-        (when (pos? n)
-          (.write out ^bytes (ffi/read-array outbuf n) 0 (int n))
-          (recur))))
-    (when (pos? (.size out)) (.toByteArray out))))
+  (let [n (BIO-read wbio outbuf BUF-SIZE)]
+    (when (pos? n)
+      (let [first-b (ffi/read-array outbuf n)
+            m       (BIO-read wbio outbuf BUF-SIZE)]
+        (if-not (pos? m)
+          first-b
+          (let [out (ByteArrayOutputStream.)]
+            (.write out ^bytes first-b 0 (int n))
+            (loop [m m]
+              (when (pos? m)
+                (.write out ^bytes (ffi/read-array outbuf m) 0 (int m))
+                (recur (BIO-read wbio outbuf BUF-SIZE))))
+            (.toByteArray out)))))))
 
 ;; `inbuf` carries ciphertext into the read BIO and the plaintext SSL_read
 ;; answers; `outbuf` carries plaintext into SSL_write and the ciphertext
@@ -240,32 +237,57 @@
 ;; WANT_READ is safe: an SSL_read that wants input left no plaintext there.
 ;; `state`: {:closed? :released? :goodbye-sent? :client-ctx :registry
 ;; :write-until :write-ms}.
-(defrecord TlsConn [sock ssl rbio wbio inbuf outbuf state]
+(defn- send-all!
+  "Send ciphertext drained under the lock (nil: nothing); true when it went."
+  [c b]
+  (if b (send-cipher! c b) true))
+
+;; One lock per connection guards the SSL, its BIOs and both buffers. It is
+;; held only across OpenSSL calls and buffer copies, never across a park: the
+;; ciphertext is drained to a heap array under the lock and sent after. So a
+;; handler that hands its stream or :body to another fiber can garble the
+;; stream (as over plain HTTP) but can't run two OpenSSL calls on one SSL at
+;; once, and a connection released by its owner answers :eof / false / nil
+;; without touching freed memory.
+(defrecord TlsConn [sock ssl rbio wbio inbuf outbuf state lock]
   socket/Transport
   (-read! [c timeout-ms buf]
     (let [deadline (when (pos? timeout-ms) (+ (conn/now-ms) timeout-ms))
           want     (int (min RECORD (alength ^bytes buf)))]
       (loop []
-        (ERR-clear-error)
-        (let [n (SSL-read ssl inbuf want)]
-          (if (pos? n)
-            (let [_ (flush! c)]
-              (ffi/read-array inbuf n))
-            (let [e (SSL-get-error ssl n)]
-              (cond
-                (not (flush! c)) :eof
-                (= e WANT-READ)  (let [b (read-cipher! c deadline buf)]
-                                   (if (bytes? b) (do (feed! c b) (recur)) :eof))
-                (= e WANT-WRITE) (recur)
-                :else :eof)))))))
+        (let [[n e data out]
+              (locking lock
+                (if (:released? @state)
+                  [-1 :released nil nil]
+                  (do (ERR-clear-error)
+                      (let [n (SSL-read ssl inbuf want)]
+                        (if (pos? n)
+                          [n nil (ffi/read-array inbuf n) (drain-bytes c)]
+                          [n (SSL-get-error ssl n) nil (drain-bytes c)])))))]
+          (cond
+            (= e :released)         :eof
+            (pos? n)                (do (send-all! c out) data)
+            (not (send-all! c out)) :eof
+            (= e WANT-READ)  (let [b (read-cipher! c deadline buf)]
+                               (if (and (bytes? b)
+                                        (locking lock
+                                          (when-not (:released? @state) (feed! c b) true)))
+                                 (recur)
+                                 :eof))
+            (= e WANT-WRITE) (recur)
+            :else :eof)))))
   (-write! [c bytes off len]
     (loop [o off left len]
       (if (<= left 0)
         true
-        (let [k (int (min left RECORD))]
-          (ffi/write-array outbuf :uint8 bytes 0 o k)
-          (ERR-clear-error)
-          (if (and (= k (SSL-write ssl outbuf k)) (flush! c))
+        (let [k   (int (min left RECORD))
+              out (locking lock
+                    (when-not (:released? @state)
+                      (ffi/write-array outbuf :uint8 bytes 0 o k)
+                      (ERR-clear-error)
+                      (when (= k (SSL-write ssl outbuf k))
+                        (or (drain-bytes c) (byte-array 0)))))]
+          (if (and out (send-cipher! c out))
             (recur (+ o k) (- left k))
             false)))))
   (-close! [_]
@@ -273,20 +295,22 @@
       (when-not (:closed? old) (socket/close! sock))
       nil))
   (-release! [_]
-    (let [[old _] (swap-vals! state assoc :released? true)]
-      (when-not (:released? old)
-        (SSL-free ssl)                  ; frees both BIOs
-        (ffi/free inbuf)
-        (ffi/free outbuf)
-        (swap! ssl-count dec)
-        (when-let [cc (:client-ctx old)] (free-ctx! cc)))
-      nil))
+    (locking lock
+      (let [[old _] (swap-vals! state assoc :released? true)]
+        (when-not (:released? old)
+          (SSL-free ssl)                  ; frees both BIOs
+          (ffi/free inbuf)
+          (ffi/free outbuf)
+          (swap! ssl-count dec)
+          (when-let [cc (:client-ctx old)] (free-ctx! cc)))))
+    nil)
   (-goodbye [c]
-    (let [[old _] (swap-vals! state assoc :goodbye-sent? true)]
-      (when-not (or (:goodbye-sent? old) (:released? old))
-        (ERR-clear-error)
-        (SSL-shutdown ssl)
-        (drain-bytes c))))
+    (locking lock
+      (let [[old _] (swap-vals! state assoc :goodbye-sent? true)]
+        (when-not (or (:goodbye-sent? old) (:released? old))
+          (ERR-clear-error)
+          (SSL-shutdown ssl)
+          (drain-bytes c)))))
   (-remote-addr [_] (socket/remote-addr sock))
   (-local-port [_] (socket/local-port sock)))
 
@@ -295,7 +319,7 @@
         wb (BIO-new (BIO-s-mem))]
     (SSL-set-bio ssl rb wb)
     (swap! ssl-count inc)
-    (->TlsConn sock ssl rb wb (ffi/alloc BUF-SIZE) (ffi/alloc BUF-SIZE) (atom state))))
+    (->TlsConn sock ssl rb wb (ffi/alloc BUF-SIZE) (ffi/alloc BUF-SIZE) (atom state) (Object.))))
 
 ;; --- SNI ---------------------------------------------------------------------------
 ;; The certificate is picked before OpenSSL sees the ClientHello: the first TLS
@@ -373,11 +397,11 @@
         (if (or (and need (<= need (alength have)))
                 (= -1 need)
                 (and need (> need MAX-RECORD)))
-          (do
-            (when (and need (pos? need) (<= need MAX-RECORD))
-              (when-let [ctx (some->> (client-hello-sni have) sni-name (pick-ctx reg))]
-                (SSL-set-SSL-CTX (:ssl c) ctx)))
-            (feed! c have)
+          (let [ctx (when (and need (pos? need) (<= need MAX-RECORD))
+                      (some->> (client-hello-sni have) sni-name (pick-ctx reg)))]
+            (locking (:lock c)
+              (when ctx (SSL-set-SSL-CTX (:ssl c) ctx))
+              (feed! c have))
             nil)
           (let [b (read-cipher! c deadline buf)]
             (cond (bytes? b) (do (.write out ^bytes b 0 (alength ^bytes b)) (recur))
@@ -397,15 +421,16 @@
       (or (when-let [reg (:registry @(:state c))]
             (peek-hello! c reg deadline buf))
           (loop []
-            (ERR-clear-error)
-            (let [r  (SSL-do-handshake ssl)
-                  e  (when-not (= r 1) (SSL-get-error ssl r))
-                  ok (flush! c)]
+            (let [[r e out] (locking (:lock c)
+                              (ERR-clear-error)
+                              (let [r (SSL-do-handshake ssl)]
+                                [r (when-not (= r 1) (SSL-get-error ssl r)) (drain-bytes c)]))
+                  ok (send-all! c out)]
               (cond
                 (= r 1)          (if ok nil :eof)
                 (not ok)         :eof
                 (= e WANT-READ)  (let [b (read-cipher! c deadline buf)]
-                                   (cond (bytes? b) (do (feed! c b) (recur))
+                                   (cond (bytes? b) (do (locking (:lock c) (feed! c b)) (recur))
                                          (>= (conn/now-ms) deadline) :timeout
                                          :else :eof))
                 (= e WANT-WRITE) (recur)
