@@ -298,7 +298,7 @@ follow-up, not part of F.15).
 v0.8.24 (2026-11-08, load 5.8-5.9): `GET /big` 0.026 to 0.030 s; `POST
 /upload`, the streamed F.12 path, 0.029 to 0.036 s; `POST /upload-buffered`,
 read whole through `read-body!` (the P.2 path), 0.042 to 0.061 s. v0.8.24
-ships the socket read fix (jolt-lang/jolt#1503), so the POSTs are 15 to 30
+ships the socket read fix (jolt-lang/jolt#1503), so the POSTs are 14 to 32
 times faster than the 0.88 to 0.94 s they took on v0.8.23 (2026-11-04), when
 each 64 KB chunk was copied out one element at a time. The buffered POST was
 2.3 to 2.5 s before `P.2`. Those runs had measured 0.024 to 0.037 s on a
