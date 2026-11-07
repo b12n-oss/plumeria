@@ -15,6 +15,7 @@
             [plumeria.conn :as conn]
             [plumeria.https :as https]
             [plumeria.parse :as parse]
+            [plumeria.privileges :as privileges]
             [plumeria.proxy :as proxy]
             [plumeria.response :as response]
             [clojure.string :as str]
@@ -642,12 +643,18 @@
         (try (serve-connection id entry handler opts server)
              (catch Exception _ (drop!)))))))))
 
-(defn- start-one!
-  "Bind `port` on (:host opts) and serve each connection with `handler` on its
-  own fiber (the body of http-listen). Answers the server handle
-  {:port <bound port> :host <interface> :stop <stop fn>}; http-listen hands out
-  the :stop alone, run-server the whole handle."
-  [port handler opts]
+(def ^:private accepting
+  "How many accept loops are running (H.17's tests check that none starts
+  before the privilege drop)."
+  (atom 0))
+
+(defn accepting-count [] @accepting)
+
+(defn- bind-one!
+  "The first half of a server start: fill in the option defaults, parse
+  :trusted-proxies, load :tls, and bind `port` on (:host opts). Accepts
+  nothing yet. Answers {:ss :opts :tls}; unbind! undoes it."
+  [port opts]
   (let [opts   (merge {:host HOST :max-head MAX-HEAD :max-body MAX-BODY :idle-ms IDLE-MS
                        :request-ms REQUEST-MS :max-requests MAX-REQUESTS
                        :write-ms WRITE-MS :max-connections MAX-CONNECTIONS
@@ -667,29 +674,47 @@
         ss     (try (socket/listen! (:host opts) port)
                     (catch Throwable e
                       (when tls ((:stop tls)))
-                      (throw e)))
-        ;; made once the port is bound, so a failed bind leaves no threads
+                      (throw e)))]
+    {:ss ss :opts opts :tls tls}))
+
+(defn- unbind!
+  "Undo bind-one!: close the listener and free the TLS contexts."
+  [{:keys [ss tls]}]
+  (try (socket/close! ss) (catch Throwable _ nil))
+  (when tls (try ((:stop tls)) (catch Throwable _ nil))))
+
+(defn- serve-one!
+  "The second half: start the disk pool, the reaper and the accept loop on a
+  listener bind-one! bound, serving each connection with `handler` on its own
+  fiber. Answers the server handle {:port <bound port> :host <interface>
+  :stop <stop fn>}; http-listen hands out the :stop alone, run-server the
+  whole handle."
+  [{:keys [ss opts tls]} handler]
+  (let [;; made once the port is bound, so a failed bind leaves no threads
         pool   (fib/pool {:name :plumeria-file :size (:file-threads opts)})
         opts   (assoc opts ::file-pool pool)
         server {:conns (atom {}) :stopping (atom false)}
         ids    (atom 0)]
     (start-reaper! server opts)
+    (swap! accepting inc)
     (fib/spawn
      (fn []
-       (loop [backoff ACCEPT-BACKOFF-MS]
-         (let [client (socket/accept! ss)]
-           (cond
-             (nil? client) nil                 ; the listener closed: stop! ran
-             ;; out of fds, or a connection aborted before we took it: wait and
-             ;; retry rather than end the loop (H.14). The pending connection
-             ;; stays in the kernel backlog until an accept succeeds.
-             (= :failed client)
-             (do (report! opts {:type :accept-failed :backoff-ms backoff})
-                 (Thread/sleep backoff)
-                 (recur (min ACCEPT-BACKOFF-MAX-MS (* 2 backoff))))
-             :else
-             (do (admit! client ids handler opts server)
-                 (recur ACCEPT-BACKOFF-MS)))))))
+       (try
+         (loop [backoff ACCEPT-BACKOFF-MS]
+           (let [client (socket/accept! ss)]
+             (cond
+               (nil? client) nil               ; the listener closed: stop! ran
+               ;; out of fds, or a connection aborted before we took it: wait and
+               ;; retry rather than end the loop (H.14). The pending connection
+               ;; stays in the kernel backlog until an accept succeeds.
+               (= :failed client)
+               (do (report! opts {:type :accept-failed :backoff-ms backoff})
+                   (Thread/sleep backoff)
+                   (recur (min ACCEPT-BACKOFF-MAX-MS (* 2 backoff))))
+               :else
+               (do (admit! client ids handler opts server)
+                   (recur ACCEPT-BACKOFF-MS)))))
+         (finally (swap! accepting dec)))))
     {:port (socket/bound-port ss)
      :host (:host opts)
      :stop (fn stop!
@@ -712,29 +737,44 @@
                            drained)))}))
 
 (defn- start-server!
-  "start-one!, plus the plain-HTTP redirect listener when :redirect-http
-  {:port p :https-port hp} is given (F.7): it binds after the TLS server and
-  answers every request with a 301 to https on `hp` (default: the TLS
-  server's bound port). The handle gains :redirect-port, and its :stop stops
-  the redirect listener, then the TLS server."
+  "Bind every listener, drop privileges, then serve (H.17). The listeners are
+  the server on `port` and, when :redirect-http {:port p :https-port hp} is
+  given (F.7), a plain-HTTP one answering every request with a 301 to https
+  on `hp` (default: the TLS server's bound port). :run-as is resolved before
+  anything binds; after the last bind the process becomes that user and the
+  drop is checked, and only then does any accept loop start. A throw at any
+  point after a bind closes every listener bound so far and frees the TLS
+  contexts. The handle gains :redirect-port, and its :stop stops the redirect
+  listener, then the TLS server."
   [port handler opts]
-  (let [rd (:redirect-http opts)]
-    (when (and rd (not (:tls opts)))
-      (throw (ex-info "plumeria: :redirect-http needs :tls" {})))
-    (if-not rd
-      (start-one! port handler opts)
-      (let [main (start-one! port handler (dissoc opts :redirect-http))
-            red  (try (start-one! (get rd :port 80)
-                                  (https/redirect-handler {:https-port (or (:https-port rd) (:port main))})
-                                  (dissoc opts :tls :redirect-http))
-                      (catch Throwable e ((:stop main)) (throw e)))]
-        (assoc main
-               :redirect-port (:port red)
-               :stop (fn stop!
-                       ([] (stop! (get opts :drain-ms DRAIN-MS)))
-                       ([drain-ms] (let [a ((:stop red) drain-ms)
-                                         b ((:stop main) drain-ms)]
-                                     (and a b)))))))))
+  (let [rd     (:redirect-http opts)
+        _      (when (and rd (not (:tls opts)))
+                 (throw (ex-info "plumeria: :redirect-http needs :tls" {})))
+        target (some-> (:run-as opts) privileges/resolve-run-as)
+        drop-f (get opts ::drop-fn privileges/drop!)
+        opts   (dissoc opts :redirect-http :run-as ::drop-fn)
+        main   (bind-one! port opts)
+        red    (when rd
+                 (try (bind-one! (get rd :port 80) (dissoc opts :tls))
+                      (catch Throwable e (unbind! main) (throw e))))
+        bound  (filterv some? [main red])]
+    (try
+      (when target (drop-f target))
+      (catch Throwable e
+        (run! unbind! bound)
+        (throw e)))
+    (let [main-h (serve-one! main handler)]
+      (if-not red
+        main-h
+        (let [red-h (serve-one! red (https/redirect-handler
+                                     {:https-port (or (:https-port rd) (:port main-h))}))]
+          (assoc main-h
+                 :redirect-port (:port red-h)
+                 :stop (fn stop!
+                         ([] (stop! (get opts :drain-ms DRAIN-MS)))
+                         ([drain-ms] (let [a ((:stop red-h) drain-ms)
+                                           b ((:stop main-h) drain-ms)]
+                                       (and a b))))))))))
 
 (defn http-listen
   "Listen on `port` and serve each connection with (handler req) on its own
@@ -761,7 +801,12 @@
   the name, the first is the default, changed files are reloaded, every pair is
   checked before binding and a bad one throws; requests get :scheme :https),
   :redirect-http (with :tls: {:port 80 :https-port <the TLS port>}, a plain
-  listener answering 301 to https; run-server's handle gains :redirect-port)
+  listener answering 301 to https; run-server's handle gains :redirect-port),
+  :run-as (H.17: {:user name-or-uid :group name-or-gid}; after every listener
+  binds and before any connection is accepted, the process becomes that user,
+  from root, and checks it can't get root back; already being that user is
+  a no-op, any other non-root start throws, and a failed drop or check closes
+  the listeners and throws; root as the target is refused)
   and :on-error, a fn of one event map
   called when something
   fails that the client didn't cause (default: default-on-error, one line on

@@ -2,7 +2,11 @@
   "H.17: resolving, dropping to and checking a :run-as user. The real drop
   needs root; that runs in `bb drop-check` (script/drop_check.clj)."
   (:require [clojure.test :refer [deftest is run-tests]]
-            [plumeria.privileges :as p]))
+            [plumeria.core :as http]
+            [plumeria.privileges :as p]
+            [plumeria.socket :as socket]
+            [plumeria.test-client :as client]
+            [plumeria.tls :as tls]))
 
 (def me (p/current-ids))
 (def my-name (System/getProperty "user.name"))
@@ -43,6 +47,70 @@
 
 (deftest another-user-without-root-throws
   (is (thrown-with-msg? Exception #"needs root" (p/drop! (p/resolve-run-as {:user "nobody"})))))
+
+;; ---- through run-server (core binds, drops, then accepts) -----------------
+
+(def dir (str (or (System/getenv "JOLT_PWD") (System/getProperty "user.dir")) "/test/resources/tls/"))
+(defn pair [n] {:cert (str dir n "-cert.pem") :key (str dir n "-key.pem")})
+
+(defn free-port []
+  (let [ss (socket/listen! "127.0.0.1" 0) port (socket/bound-port ss)]
+    (socket/close! ss)
+    port))
+
+(defn port-free? [port]
+  (try (socket/close! (socket/listen! "127.0.0.1" port)) true
+       (catch Throwable _ false)))
+
+(defn get-status [port]
+  (let [[s in] (client/open port)]
+    (try (client/send! s "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+         (:status (client/read-response in))
+         (finally (client/close s)))))
+
+(deftest run-as-the-current-user-serves
+  (let [h (http/run-server (fn [_] {:status 200 :body "ok"}) {:port 0 :run-as {:user my-name}})]
+    (try (is (= 200 (get-status (:port h)))) (finally ((:stop h))))))
+
+(deftest run-as-another-user-without-root-throws-and-frees-the-port
+  (let [port (free-port)]
+    (is (thrown-with-msg? Exception #"needs root"
+          (http/run-server (fn [_] {:status 200}) {:port port :run-as {:user "nobody"}})))
+    (is (port-free? port))))
+
+(deftest unknown-user-throws-before-binding
+  (let [port (free-port)]
+    (is (thrown-with-msg? Exception #"no such user"
+          (http/run-server (fn [_] {:status 200}) {:port port :run-as {:user "no-such-user-xyz"}})))
+    (is (port-free? port))))
+
+(defn wait-for [f ms]
+  (let [end (+ (System/currentTimeMillis) ms)]
+    (loop [] (cond (f) true (> (System/currentTimeMillis) end) false :else (do (Thread/sleep 10) (recur))))))
+
+(deftest nothing-accepts-before-the-drop
+  ;; an earlier test's accept loop ends a moment after its stop
+  (is (wait-for #(zero? (http/accepting-count)) 2000))
+  (let [seen (atom nil)
+        h (http/run-server (fn [_] {:status 200 :body "ok"})
+                           {:port 0 :tls {:certs [(pair "a")]} :redirect-http {:port 0}
+                            :run-as {:user my-name}
+                            ::http/drop-fn (fn [_] (reset! seen (http/accepting-count)) :dropped)})]
+    (try (is (= 0 @seen))
+         (is (= 301 (get-status (:redirect-port h))))
+         (finally ((:stop h))))))
+
+(deftest a-failed-drop-unbinds-everything
+  (let [port (free-port) rport (free-port) ctx0 (tls/live-ctx-count)]
+    (is (thrown-with-msg? Exception #"boom"
+          (http/run-server (fn [_] {:status 200})
+                           {:port port :tls {:certs [(pair "a")]} :redirect-http {:port rport}
+                            :run-as {:user my-name}
+                            ::http/drop-fn (fn [_] (throw (ex-info "boom" {})))})))
+    (is (port-free? port))
+    (is (port-free? rport))
+    (is (= ctx0 (tls/live-ctx-count)))
+    (is (wait-for #(zero? (http/accepting-count)) 2000))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.privileges-test)]
   (shutdown-agents)
