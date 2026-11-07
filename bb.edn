@@ -11,6 +11,7 @@
 ;;   bb smoke           end-to-end curl gate  (=> HTTP-SMOKE OK)
 ;;   bb leak-check      200-request RSS-stability spot-check
 ;;   bb emfile-check    the server keeps accepting after running out of fds (H.14)
+;;   bb drop-check      as root (sudo): :run-as drops to nobody and can't get root back (H.17)
 ;;   bb bench           ab matrix vs minimal Undertow/Jetty (benchmark/README.md)
 ;;   bb serve           run the demo hello server on :18090 (Ctrl-C to stop)
 ;;   bb eval "(+ 1 2)"  evaluate a Jolt form
@@ -131,6 +132,17 @@
                                        "bash" "script/emfile-check.sh")]
              (System/exit exit)))}
 
+  drop-check
+  {:doc "As root (sudo env PATH=\"$PATH\" bb drop-check): :run-as nobody drops, can't regain root, still serves (H.17). Skips otherwise."
+   :task (do
+           (check-jolt!)
+           (let [run (fn [locked]
+                       (:exit (shell {:extra-env (assoc jolt-env "DROP_CHECK_LOCKED" locked) :continue true}
+                                     jolt "run" (str project-dir "/script/drop_check.clj"))))
+                 a (run "0")
+                 b (if (zero? a) (run "1") a)]
+             (System/exit (if (and (zero? a) (zero? b)) 0 1))))}
+
   bench
   {:doc "ab matrix: plumeria vs minimal Undertow/Jetty (RCA=<ring-chez checkout> adds it). See benchmark/README.md."
    :task (do
@@ -176,7 +188,7 @@
                line   (fn [t] (println (format "  bb %-11s %s" t (brief t))))
                groups [["Verify"     ["doctor"]]
                        ["Test"       ["test"]]
-                       ["HTTP"       ["smoke" "leak-check" "emfile-check" "bench" "bench-micro" "serve"]]
+                       ["HTTP"       ["smoke" "leak-check" "emfile-check" "drop-check" "bench" "bench-micro" "serve"]]
                        ["Dev"        ["eval" "repl"]]
                        ["Info"       ["info"]]]]
            (doseq [[title names] groups]
