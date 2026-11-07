@@ -110,6 +110,12 @@ After the P.3 pass (same date, same jolt): `analyze` 11.60 us in place of
 the first three rows (parse-head 5.62, frame-body 6.75, connection-tokens
 4.69 as separate views), `render-bytes` 3.47, `dropped-headers` 1.04.
 
+On jolt v0.8.24 (2026-11-08, two runs, host load 18 throughout, so an upper
+bound): `analyze` 13.6-13.8 us (parse-head 6.2-6.3, frame-body 7.9-8.0,
+connection-tokens 6.5-6.8), `render-bytes` 3.7-3.9, `dropped-headers` 1.08.
+`micro.clj` uses `jolt.profile`, new in v0.8.24, so it doesn't run on v0.8.23
+and there is no same-day baseline.
+
 ## Ephemeral ports: read a `plain` failure here before blaming the server
 
 In `plain` mode every request is its own connection and the server closes it,
@@ -127,17 +133,15 @@ read the `ka` cells, which reuse their connections. The full trace, including
 why a cell run straight after a `plain` one measures low until the entries
 expire, is in ring-chez-adapter's `benchmark/README.md`.
 
-## Findings (M-series Mac, jolt v0.8.23-320 nightly, JDK 25, colocated, `ab -n 10000`, 2026-11-05)
+## Findings (M-series Mac, jolt v0.8.24, JDK 25, colocated, `ab -n 10000`, 2026-11-07)
 
 One run per cell, after the TIME_WAIT entries from the cell before had
 drained (no settle ran out). `N=10000` rather than ring-chez's 20000 because
 stock macOS's port table can't hold a 20000-request `plain` cell (above).
-ring-chez-adapter at its `fa0674e` checkout (v0.8.0). plumeria at `main`
-after F.14 (`f82467b`), with the `:max-requests` default of 1000. The host's
-load average was 5 to 7 through the main run. ring-chez `:fibers` ran
-separately straight after, and by its end the load had risen to 28 from
-other work on the host, so treat that row as approximate. Its numbers do
-match the previous run of this table (17.4k and 17.6k).
+ring-chez-adapter at its `fa0674e` checkout (v0.8.0), the same as last time.
+plumeria at `main` after H.17 (`0e021ef`). Each part started once the
+1-minute load was under 6; it was 5.8 to 8.7 during the runs, a little above
+the previous table's 5 to 7, from a VM and another session's jolt build.
 
 **Host caveat.** This machine measures every server's `plain` cells at about
 3k req/s, undertow included, where ring-chez's README reports 22 to 26k for
@@ -145,40 +149,56 @@ undertow, 19 to 26k for jetty and 16k for its own adapter on an M-series Mac
 with the same `ab` setup. Something on this host caps connects at about 3k/s.
 So rows in this table compare with each other, not with ring-chez's table,
 and the `plain` column says nothing about the servers. The JVM keep-alive
-cells read 55-63k, then 68-71k, then 58-70k over three runs with no change
-to them, which is how much the host itself varies.
+cells have read 55-63k, 68-71k, 58-70k and now 58-69k with no change to
+them, which is how much the host itself varies.
 
 | server | plain c=10 | ka c=10 | plain c=100 | ka c=100 |
 |---|---:|---:|---:|---:|
-| undertow | 3.0k | 57.8k | 3.2k | 65.1k |
-| jetty | 3.3k | 63.1k | 3.2k | 69.5k |
-| plumeria | 3.1k | 31.8k | 3.3k | 29.1k |
-| ring-chez `:threads` | 3.1k | 45.3k | 3.1k | 0.9k |
-| ring-chez `:fibers` | 2.6k | 17.5k | 3.1k | 18.9k |
+| undertow | 2.7k | 63.4k | 3.1k | 68.9k |
+| jetty | 3.0k | 58.1k | 3.1k | 65.8k |
+| plumeria | 2.9k | 27.0k | 3.0k | 26.4k |
+| ring-chez `:threads` | 1.3k | 33.5k | 3.4k | 1.1k |
+| ring-chez `:fibers` | 2.7k | 12.4k | 2.5k | 14.4k |
 
-`/json`, plain: undertow 2.9k / 3.2k, jetty 3.1k / 3.0k, plumeria 2.9k /
-3.1k, ring-chez `:threads` 3.2k / 3.0k (c=10 / c=100; the `:fibers` pass ran
+The previous table (jolt v0.8.23-320 nightly, 2026-11-05, plumeria at
+`f82467b`) had plumeria at 31.8k / 29.1k, ring-chez `:threads` at 45.3k /
+0.9k and `:fibers` at 17.5k / 18.9k. plumeria's own `/plaintext` keep-alive
+cell ran six times in this session (the main run and each section below):
+27.0-31.2k at c=10 and 24.6-32.4k at c=100, so it hasn't measurably moved.
+
+**The drops in ring-chez and in gzip aren't clearly jolt's.** An interleaved
+A/B on the same plumeria `main`, jolt v0.8.23 against v0.8.24, `ka c=10`,
+had one clean round (load 5.7 to 6.5; the second round's load jumped to 18
+and is discarded): plumeria 23.8k / 25.6k (v0.8.23 / v0.8.24), the bare
+gzip page 24.8k / 19.5k, a compressed one 12.3k / 11.3k, ring-chez
+`:threads` 34.6k / 26.7k. Compressed responses are as slow on v0.8.23 today,
+so their drop from the earlier 20-23k is the host, not jolt. ring-chez
+`:threads` is the one row where v0.8.24 may be slower, on one round.
+
+`/json`, plain: undertow 3.3k / 3.7k, jetty 3.4k / 3.3k, plumeria 3.1k /
+2.9k, ring-chez `:threads` 3.0k / 3.1k (c=10 / c=100; the `:fibers` pass ran
 the plaintext cells only). The body is 27 bytes instead of 13 and nothing
 else differs.
 
 What the table says:
 
 - **`plain` is this host's connect ceiling, not the servers.** Every server
-  lands between 2.6k and 3.3k; see the caveat above.
+  lands between 2.5k and 3.4k, except ring-chez `:threads` at c=10 (1.3k,
+  p99 46 ms), which ran 3.1k last time; see the caveat above.
 - **`ka` is where the servers differ.** Read as 1/throughput at c=10 (ten
   connections across several carriers, so a budget of server time per
-  request rather than a latency): about 31 us for plumeria (31.8k req/s),
-  22 us for ring-chez `:threads` (its handler runs on a worker thread),
-  16 to 17 us for the JVM servers, and 57 us for ring-chez `:fibers`, whose
-  handler runs on the connection fiber as plumeria's does. The previous run
-  of this table had plumeria at 28.3k and 29.2k, and the first run at 22.7k
-  and 18.2k, before the `P.3` pass (parser, renderer, a read buffer per
-  connection; ROADMAP).
-- **The `ka=` column shows the `:max-requests` default of 1000.** 3 of
+  request rather than a latency): about 37 us for plumeria (27.0k req/s;
+  32-37 us over this session's six runs), 30 us for ring-chez `:threads`
+  (its handler runs on a worker thread), 16 to 17 us for the JVM servers,
+  and 81 us for ring-chez `:fibers`, whose handler runs on the connection
+  fiber as plumeria's does. Earlier runs had plumeria at 31.8k / 29.1k and
+  28.3k / 29.2k, and the first run at 22.7k and 18.2k, before the `P.3`
+  pass (parser, renderer, a read buffer per connection; ROADMAP).
+- **The `ka=` column shows the `:max-requests` default of 1000.** 5 of
   10000 requests reconnected at c=10 and none at c=100.
-- **ring-chez `:threads` at `ka c=100` is still unexplained.** 894 req/s
-  with a 9.8 s max and 40% of requests reconnecting, as in both earlier runs
-  (1.1k, 948 and 1.2k req/s). Its README reports 40.8 to 43.5k for this
+- **ring-chez `:threads` at `ka c=100` is still unexplained.** 1.1k req/s
+  with an 8.0 s max and 41% of requests reconnecting, as in every earlier run
+  (894, 1.1k, 948 and 1.2k req/s). Its README reports 40.8 to 43.5k for this
   cell, and the multi-second maxima look like SYN retransmit backoff on
   reconnects. Reported as measured, cause not established; it is not a
   plumeria result.
@@ -191,12 +211,19 @@ decline-path fix. The "after" column is two rounds on `main` at `776a2c8`
 (PR #22), run once the host had quietened (load 4.1 to 7.0 throughout),
 given as the range of the two.
 
-| variant | bytes | ka c=10 before | ka c=10 after | ka c=100 before | ka c=100 after |
-|---|---:|---:|---:|---:|---:|
-| `/plaintext` (for scale) | 13 | 31.8k | 29.9-33.2k | 29.1k | 25.8-30.2k |
-| `page`: bare handler | 12,863 | 27.3k | 26.0-29.0k | 27.7k | 27.7-28.8k |
-| `page-gz no-ae`: `wrap-gzip`, no `Accept-Encoding` | 12,863 | 22.7k | 27.8-29.4k | 22.5k | 25.2-25.9k |
-| `page-gz gzip`: `wrap-gzip`, gzip client | 1,317 | 19.2k | 20.0-23.2k | 17.7k | 17.8-20.5k |
+| variant | bytes | ka c=10 before | ka c=10 after | ka c=10 v0.8.24 | ka c=100 before | ka c=100 after | ka c=100 v0.8.24 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `/plaintext` (for scale) | 13 | 31.8k | 29.9-33.2k | 28.0k | 29.1k | 25.8-30.2k | 25.3k |
+| `page`: bare handler | 12,863 | 27.3k | 26.0-29.0k | 29.6k | 27.7k | 27.7-28.8k | 26.6k |
+| `page-gz no-ae`: `wrap-gzip`, no `Accept-Encoding` | 12,863 | 22.7k | 27.8-29.4k | 27.3k | 22.5k | 25.2-25.9k | 23.3k |
+| `page-gz gzip`: `wrap-gzip`, gzip client | 1,317 | 19.2k | 20.0-23.2k | 14.2k | 17.7k | 17.8-20.5k | 12.1k |
+
+The "v0.8.24" columns are one run on 2026-11-07 (jolt v0.8.24, `main` at
+`0e021ef`, load 5.8 to 7.4). Compressing now costs about half the bare
+page's rate where it cost 11 to 36%. The A/B under Findings ran the
+compressed cell at 12.3k on jolt v0.8.23 the same night, so that is the host
+on the day, not jolt; the declined path still sits within noise of the bare
+page (0.92 and 0.88).
 
 **Read the gzip rows as CPU cost, not as a verdict on gzip.** ab and the
 server share one machine and talk over loopback, where moving 12.8 KB costs
@@ -239,6 +266,7 @@ exception is round 2 with 2 threads, which gave up waiting and started at
 | 2 | 20.1-24.0k / 20.7-22.8k | 19.2-22.0k / 16.4-25.0k | 2,799-2,911 MB/s | 19.4k, 27.8k | 9.8k, 14.5k | 0.51, 0.52 |
 | 10 (default, one per core) | 23.5-26.9k / 22.2-25.7k | 25.5-26.3k / 25.1-28.1k | 3,267-3,318 MB/s | 33.1k, 34.5k | 3.5k, 3.8k | 0.11, 0.11 |
 | 20 | 24.6-25.4k / 20.4-23.1k | 19.8-25.0k / 17.0-25.1k | 2,263-2,936 MB/s | 28.3k, 33.7k | 3.1k, 2.8k | 0.11, 0.08 |
+| 10, jolt v0.8.24 (2026-11-07, one round, load 5.9-6.5) | 23.3k / 24.9k | 27.6k / 25.7k | 2,924 MB/s | 29.4k | 3.1k | 0.10 |
 
 With the default pool, a cached stylesheet runs at 22-27k requests per second
 and its 304 at 25-28k, against 26-33k for the bare `/plaintext` in the same
@@ -266,20 +294,15 @@ how many transfers run at once, or yielding between slices, would be the
 next step if contended latency matters more than raw download speed (a
 follow-up, not part of F.15).
 
-32 MB over loopback, measured on 2026-11-04 and not re-run on 2026-11-05,
-plumeria only (`BIG=1`), three curls each: `GET /big`
-0.024 to 0.028 s; `POST /upload`, the streamed F.12 path, 0.908 to 0.939 s;
-`POST /upload-buffered`, read whole through `read-body!` (the P.2 path),
-0.907 to 0.923 s. Both POSTs are bound by jolt's socket read, which copied
-each 64 KB chunk out one element at a time. The buffered one was 2.3 to 2.5 s
-before `P.2`.
-
-**On a jolt build with the read fix** (jolt-lang/jolt#1503, not yet merged;
-same host and run, plumeria alone): `ka` 29.9k and 28.5k (c=10 / c=100),
-within noise of the stock build, since plumeria already sizes its reads by
-what has arrived. The 32 MB POSTs drop to 0.024-0.027 s streamed and
-0.032-0.037 s read whole, about 30 times faster, and `GET /big` is
-unchanged at 0.018-0.031 s.
+32 MB over loopback, plumeria only (`BIG=1`), three curls each. On jolt
+v0.8.24 (2026-11-08, load 5.8-5.9): `GET /big` 0.026 to 0.030 s; `POST
+/upload`, the streamed F.12 path, 0.029 to 0.036 s; `POST /upload-buffered`,
+read whole through `read-body!` (the P.2 path), 0.042 to 0.061 s. v0.8.24
+ships the socket read fix (jolt-lang/jolt#1503), so the POSTs are 15 to 30
+times faster than the 0.88 to 0.94 s they took on v0.8.23 (2026-11-04), when
+each 64 KB chunk was copied out one element at a time. The buffered POST was
+2.3 to 2.5 s before `P.2`. Those runs had measured 0.024 to 0.037 s on a
+branch build of the fix, which matches.
 
 **After P.3** (2026-11-04, same host, load under 4, plumeria alone, two
 back-to-back rounds against `main` at `1472160`): `ka c=10` 17.8-20.1k on
@@ -300,11 +323,17 @@ request.
 run. Load was 6.9 at the start and 10.9 at the end (1 min), above the usual
 bar, so read the c=100 cells with care.
 
-| cell | http | https | ratio |
-|---|---:|---:|---:|
-| ka c=10 | 29.6k | 25.3k | 0.85 |
-| ka c=100 | 24.8k | 18.9k | 0.76 |
-| new connection c=10 | 2.9k (main table's `plain`) | 299 | |
+| cell | http | https | ratio | http, 2026-11-07 | https, 2026-11-07 | ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| ka c=10 | 29.6k | 25.3k | 0.85 | 28.4k | 24.4k | 0.86 |
+| ka c=100 | 24.8k | 18.9k | 0.76 | 30.8k | 21.2k | 0.69 |
+| new connection c=10 | 2.9k (main table's `plain`) | 299 | | 3.0k | 336 | |
+
+The 2026-11-07 columns are one run on `main` at `0e021ef` (after the
+per-connection lock, PR #27, and H.17), jolt v0.8.24, load 5.7 to 7.5. At
+c=10 the ratio is unchanged; c=100 came out lower (0.69 against 0.76) on one
+run each, which this host's spread can't separate. Handshakes are still about
+300 a second.
 
 Once a connection is open, TLS costs 15 to 25% of keep-alive throughput over
 loopback, where nothing but CPU separates the two. New connections are the
