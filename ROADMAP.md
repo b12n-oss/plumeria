@@ -23,7 +23,7 @@ failure hook). Details are in each entry below.
    ranges (done), `F.16` cookies (done), `F.17` multipart (done).
 3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS
    (done; `H.17` dropping root done; `F.19` ACME follows), `F.18` request logging
-   and metrics.
+   and metrics (done).
 
 Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
 
@@ -443,8 +443,11 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   long one made the parser's search cost ~27 s per 512 KiB), limits on files,
   fields and parts, both arities. Upstream follow-up: the parser's boundary
   search is naive (~1 s per MB at a 70-char adversarial boundary).
-- [ ] **`F.18` · Request logging and metrics.** Open connections, request
-  counts and latencies, built on `F.10`'s hook.
+- [x] **`F.18` · Request logging and metrics.** (done 2026-11-08)
+  `:access-log` (one entry per response written, core's rejects included,
+  read off the connection's `send!`), `plumeria.log` (NCSA combined lines,
+  Apache escaping, one writer agent) and `server-stats` (open connections and
+  websockets, responses by class). No exporter or histograms.
 
 ## Performance
 
