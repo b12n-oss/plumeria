@@ -19,7 +19,13 @@
 (ffi/defcfn c-geteuid "geteuid" [] :uint32)
 (ffi/defcfn c-getgid "getgid" [] :uint32)
 (ffi/defcfn c-getegid "getegid" [] :uint32)
-(ffi/defcfn c-getgroups "getgroups" [:int :pointer] :int)
+(def ^:private mac? (= "Mac OS X" (System/getProperty "os.name")))
+(def ^:private linux? (= "Linux" (System/getProperty "os.name")))
+;; macOS's plain getgroups is the legacy one, capped at 16 groups; the
+;; $DARWIN_EXTSN variant answers them all (18 on the dev Mac, 2026-11-07)
+(if mac?
+  (ffi/defcfn c-getgroups "getgroups$DARWIN_EXTSN" [:int :pointer] :int)
+  (ffi/defcfn c-getgroups "getgroups" [:int :pointer] :int))
 (ffi/defcfn c-initgroups "initgroups" [:string :uint32] :int)
 (ffi/defcfn c-setgid "setgid" [:uint32] :int)
 (ffi/defcfn c-setuid "setuid" [:uint32] :int)
@@ -55,15 +61,25 @@
       (fail "plumeria: :run-as refuses root" opts))
     {:uid (:uid pw) :gid gid :name (:name pw)}))
 
-(defn- groups []
-  (let [n (c-getgroups 0 ffi/null)]
-    (if (<= n 0)
-      #{}
+(defn groups-with
+  "The supplementary gids from `getgroups` (a fn of [size ptr] -> int, the C
+  call's shape). Throws when either call fails: a group check must not read
+  a failure as \"no groups\"."
+  [getgroups]
+  (let [bad (fn [] (throw (ex-info "plumeria: getgroups failed" {})))
+        n   (getgroups 0 ffi/null)]
+    (cond
+      (neg? n)  (bad)
+      (zero? n) #{}
+      :else
       (let [buf (ffi/alloc (* 4 n))]
         (try
-          (let [m (c-getgroups n buf)]
-            (into #{} (map #(ffi/read buf :uint32 (* 4 %))) (range (max 0 m))))
+          (let [m (getgroups n buf)]
+            (when (neg? m) (bad))
+            (into #{} (map #(ffi/read buf :uint32 (* 4 %))) (range m)))
           (finally (ffi/free buf)))))))
+
+(defn- groups [] (groups-with c-getgroups))
 
 (defn current-ids
   "The process's {:uid :euid :gid :egid :groups #{supplementary gids}}."
@@ -82,48 +98,69 @@
     (contains? (:groups ids) 0) "still in group 0"
     :else nil))
 
-(defn- task-ids
-  "On Linux, each thread's [uids gids] from /proc/self/task/*/status (four
-  fields each: real, effective, saved, filesystem); nil elsewhere."
-  []
-  (let [dir (File. "/proc/self/task")]
-    (when (.isDirectory dir)
-      (vec
-       (for [t (.listFiles dir)
-             :let [status (try (slurp (File. ^File t "status")) (catch Throwable _ nil))]
-             :when status]
-         (let [field (fn [k] (some->> (str/split-lines status)
-                                      (some #(when (str/starts-with? % k) %))
-                                      (re-seq #"\d+")
-                                      (mapv parse-long)))]
-           [(.getName ^File t) (field "Uid:") (field "Gid:")]))))))
+(defn thread-ids-problem
+  "nil when every thread under `dir` (/proc/self/task's shape) shows the
+  target's uid and gid in all four fields (real, effective, saved,
+  filesystem), else a reason. Only `linux?` checks; there a missing or empty
+  dir is a failure, and so is a thread whose status can't be read while it
+  still exists (one that exited in between is skipped)."
+  [{:keys [uid gid]} {:keys [linux? dir]}]
+  (when linux?
+    (let [d     (File. ^String dir)
+          tasks (when (.isDirectory d) (.listFiles d))]
+      (if (empty? tasks)
+        (str "can't read " dir " (is /proc mounted?)")
+        (some (fn [^File t]
+                (let [status (try (slurp (File. t "status")) (catch Throwable _ nil))
+                      field  (fn [k] (some->> status str/split-lines
+                                              (some #(when (str/starts-with? % k) %))
+                                              (re-seq #"\d+")
+                                              (mapv parse-long)))]
+                  (cond
+                    (and (nil? status) (.exists t)) (str "thread " (.getName t) " status unreadable")
+                    (nil? status) nil
+                    (not (and (= [uid uid uid uid] (field "Uid:"))
+                              (= [gid gid gid gid] (field "Gid:"))))
+                    (str "thread " (.getName t) " has Uid " (field "Uid:") " Gid " (field "Gid:"))
+                    :else nil)))
+              tasks)))))
 
 (defn check!
   "Throw unless the process is exactly `target` (check-ids), cannot get uid 0
   or gid 0 back, and (on Linux) every thread shows the target's ids."
-  [{:keys [uid gid] :as target}]
+  [target]
   (let [bad (fn [why] (throw (ex-info (str "plumeria: privilege drop check failed: " why)
                                       {:run-as target})))]
     (when-let [why (check-ids target (current-ids))] (bad why))
     (when (zero? (c-setuid 0)) (bad "setuid(0) succeeded"))
     (when (zero? (c-setgid 0)) (bad "setgid(0) succeeded"))
-    (doseq [[tid uids gids] (task-ids)]
-      (when-not (and (= [uid uid uid uid] uids) (= [gid gid gid gid] gids))
-        (bad (str "thread " tid " has Uid " uids " Gid " gids))))
+    (when-let [why (thread-ids-problem target {:linux? linux? :dir "/proc/self/task"})]
+      (bad why))
     nil))
 
-(defn drop!
-  "Become `target` (resolve-run-as' map). Answers :already when the process
-  already is exactly that user and group (no calls made), else needs euid 0:
-  initgroups(name, gid), setgid(gid), setuid(uid), then check!. Throws on
-  any failure."
-  [{:keys [uid gid name] :as target}]
-  (let [{:keys [euid] :as ids} (current-ids)]
-    (cond
-      (and (= uid (:uid ids) euid) (= gid (:gid ids) (:egid ids)))
-      :already
+(defn- already? [{:keys [uid gid]} ids]
+  (and (= uid (:uid ids) (:euid ids)) (= gid (:gid ids) (:egid ids))))
 
-      (not (zero? euid))
+(defn assert-can-drop!
+  "Throw unless drop! could succeed: the process is root, or already exactly
+  the target. Run before anything binds."
+  [target]
+  (let [ids (current-ids)]
+    (when-not (or (zero? (:euid ids)) (already? target ids))
+      (throw (ex-info "plumeria: :run-as needs root to change user" {:run-as target})))))
+
+(defn drop!
+  "Become `target` (resolve-run-as' map), then check!. Answers :already when
+  the process already is exactly that user and group (no set* calls, but the
+  check still runs, so a group-0 user is refused here too), else needs euid
+  0: initgroups(name, gid), setgid(gid), setuid(uid). Throws on any failure."
+  [{:keys [uid gid name] :as target}]
+  (let [ids (current-ids)]
+    (cond
+      (already? target ids)
+      (do (check! target) :already)
+
+      (not (zero? (:euid ids)))
       (throw (ex-info "plumeria: :run-as needs root to change user" {:run-as target}))
 
       :else

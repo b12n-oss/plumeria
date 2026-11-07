@@ -41,9 +41,45 @@
     (is (p/check-ids t (assoc ok :egid 0)))
     (is (p/check-ids t (assoc ok :gid 0)))))
 
-(deftest already-the-target-is-a-no-op
-  (is (= :already (p/drop! (p/resolve-run-as {:user my-name}))))
+;; this Mac's account is in wheel (gid 0); a Linux CI user usually isn't
+(def group-0? (contains? (:groups me) 0))
+
+(deftest already-the-target-still-runs-the-check
+  (if group-0?
+    (is (thrown-with-msg? Exception #"group 0" (p/drop! (p/resolve-run-as {:user my-name}))))
+    (is (= :already (p/drop! (p/resolve-run-as {:user my-name})))))
   (is (= me (p/current-ids))))
+
+(deftest groups-match-id-G
+  (let [out (:out ((requiring-resolve 'clojure.java.shell/sh) "id" "-G"))
+        ids (into #{} (map parse-long) (re-seq #"\d+" out))]
+    (is (= ids (into ids (:groups me))))                     ; id -G adds the primary gid
+    (is (= (disj ids (:gid me)) (disj (:groups me) (:gid me))))))
+
+(deftest a-failing-getgroups-throws
+  (is (thrown-with-msg? Exception #"getgroups" (p/groups-with (fn [_ _] -1))))
+  (is (thrown-with-msg? Exception #"getgroups" (p/groups-with (fn [n _] (if (zero? n) 2 -1))))))
+
+(defn fake-tasks
+  "A temp dir shaped like /proc/self/task with one thread per status text."
+  [& statuses]
+  (let [d (.toFile (java.nio.file.Files/createTempDirectory "plumeria-task"
+                     (into-array java.nio.file.attribute.FileAttribute [])))]
+    (doseq [[i st] (map-indexed vector statuses)]
+      (let [t (java.io.File. d (str (+ 100 i)))]
+        (.mkdir t)
+        (spit (java.io.File. t "status") st)))
+    (str d)))
+
+(deftest thread-ids-check
+  (let [t {:uid 7 :gid 8}
+        ok "Name:\tx\nUid:\t7\t7\t7\t7\nGid:\t8\t8\t8\t8\n"]
+    (is (nil? (p/thread-ids-problem t {:linux? false :dir "/nonexistent"})))
+    (is (re-find #"/proc" (p/thread-ids-problem t {:linux? true :dir "/nonexistent"})))
+    (is (nil? (p/thread-ids-problem t {:linux? true :dir (fake-tasks ok ok)})))
+    (is (re-find #"thread" (p/thread-ids-problem t {:linux? true :dir (fake-tasks ok "Uid:\t7\t0\t7\t7\nGid:\t8\t8\t8\t8\n")})))
+    (is (re-find #"thread" (p/thread-ids-problem t {:linux? true :dir (fake-tasks ok "Name:\tx\n")})))
+    (is (re-find #"/proc" (p/thread-ids-problem t {:linux? true :dir (fake-tasks)})))))
 
 (deftest another-user-without-root-throws
   (is (thrown-with-msg? Exception #"needs root" (p/drop! (p/resolve-run-as {:user "nobody"})))))
@@ -69,8 +105,30 @@
          (finally (client/close s)))))
 
 (deftest run-as-the-current-user-serves
-  (let [h (http/run-server (fn [_] {:status 200 :body "ok"}) {:port 0 :run-as {:user my-name}})]
-    (try (is (= 200 (get-status (:port h)))) (finally ((:stop h))))))
+  (if group-0?
+    (is (thrown-with-msg? Exception #"group 0"
+          (http/run-server (fn [_] {:status 200 :body "ok"}) {:port 0 :run-as {:user my-name}})))
+    (let [h (http/run-server (fn [_] {:status 200 :body "ok"}) {:port 0 :run-as {:user my-name}})]
+      (try (is (= 200 (get-status (:port h)))) (finally ((:stop h)))))))
+
+(deftest another-user-without-root-throws-before-binding
+  ;; the port is taken, so a bind would fail with a bind error instead
+  (let [ss (socket/listen! "127.0.0.1" 0)]
+    (try (is (thrown-with-msg? Exception #"needs root"
+               (http/run-server (fn [_] {:status 200})
+                                {:port (socket/bound-port ss) :run-as {:user "nobody"}})))
+         (finally (socket/close! ss)))))
+
+(deftest a-failed-serve-unbinds-everything
+  (let [port (free-port) rport (free-port) ctx0 (tls/live-ctx-count)]
+    (is (thrown? Exception
+          (http/run-server (fn [_] {:status 200})
+                           {:port port :tls {:certs [(pair "a")]} :redirect-http {:port rport}
+                            :file-threads 0 ; fib/pool refuses it, inside serve-one!
+                            :run-as {:user my-name} ::http/drop-fn (fn [_] :dropped)})))
+    (is (port-free? port))
+    (is (port-free? rport))
+    (is (= ctx0 (tls/live-ctx-count)))))
 
 (deftest run-as-another-user-without-root-throws-and-frees-the-port
   (let [port (free-port)]

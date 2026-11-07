@@ -743,15 +743,19 @@
   given (F.7), a plain-HTTP one answering every request with a 301 to https
   on `hp` (default: the TLS server's bound port). :run-as is resolved before
   anything binds; after the last bind the process becomes that user and the
-  drop is checked, and only then does any accept loop start. A throw at any
-  point after a bind closes every listener bound so far and frees the TLS
-  contexts. The handle gains :redirect-port, and its :stop stops the redirect
+  drop is checked, and only then does any accept loop start. A :run-as that
+  can't work (not root, not already the target) throws before any bind. A
+  throw at any point after a bind, serving included, closes every listener
+  bound so far and frees the TLS contexts. ::drop-fn is a test seam, not API. The handle gains :redirect-port, and its :stop stops the redirect
   listener, then the TLS server."
   [port handler opts]
   (let [rd     (:redirect-http opts)
         _      (when (and rd (not (:tls opts)))
                  (throw (ex-info "plumeria: :redirect-http needs :tls" {})))
         target (some-> (:run-as opts) privileges/resolve-run-as)
+        ;; not root and not already the target: say so before binding, not
+        ;; with a bind error on 443 or a moment's bind elsewhere
+        _      (some-> target privileges/assert-can-drop!)
         drop-f (get opts ::drop-fn privileges/drop!)
         opts   (dissoc opts :redirect-http :run-as ::drop-fn)
         main   (bind-one! port opts)
@@ -769,11 +773,16 @@
       (catch Throwable e
         (run! unbind! bound)
         (throw e)))
-    (let [main-h (serve-one! main handler)]
+    (let [main-h (try (serve-one! main handler)
+                      (catch Throwable e (run! unbind! bound) (throw e)))]
       (if-not red
         main-h
-        (let [red-h (serve-one! red (https/redirect-handler
-                                     {:https-port (or (:https-port rd) (:port main-h))}))]
+        (let [red-h (try (serve-one! red (https/redirect-handler
+                                          {:https-port (or (:https-port rd) (:port main-h))}))
+                         (catch Throwable e
+                           ((:stop main-h) 0)
+                           (unbind! red)
+                           (throw e)))]
           (assoc main-h
                  :redirect-port (:port red-h)
                  :stop (fn stop!
