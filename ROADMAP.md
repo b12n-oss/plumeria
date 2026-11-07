@@ -20,7 +20,7 @@ failure hook). Details are in each entry below.
 2. What other servers ship and plumeria doesn't: `F.12` streamed request bodies
    (done), `F.6` WebSocket (done), `F.13` a Ring adapter entry point
    (done), `F.13b` async handlers (done), `F.14` gzip (done), `F.15` static files with caching and
-   ranges (done), `F.16` cookies (done), `F.17` multipart.
+   ranges (done), `F.16` cookies (done), `F.17` multipart (done).
 3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS
    (done; `H.17` dropping root done; `F.19` ACME follows), `F.18` request logging
    and metrics.
@@ -435,10 +435,13 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   `,` by plumeria) giving two cookies; and a memory-store session over two
   connections. A `java.util.Date` `:expires` fails on the JVM too, since ring
   1.15 extends its date protocol to `ZonedDateTime` only.
-- [ ] **`F.17` · Multipart form uploads.** Ring's multipart middleware needs a
-  library that doesn't run on Jolt. Write a parser over `F.12`'s streamed body
-  (`:stream-body`, done);
-  ring-chez-adapter's `multipart/` is the reference.
+- [x] **`F.17` · Multipart form uploads.** (done 2026-11-08)
+  `plumeria.multipart/wrap-multipart-params`, Ring's request shape and options
+  over `jolt-lang/multipart`'s incremental parser (a second runtime dep),
+  spooling files to temp files as they arrive. RFC 2046 boundaries only (a
+  long one made the parser's search cost ~27 s per 512 KiB), limits on files,
+  fields and parts, both arities. Upstream follow-up: the parser's boundary
+  search is naive (~1 s per MB at a 70-char adversarial boundary).
 - [ ] **`F.18` · Request logging and metrics.** Open connections, request
   counts and latencies, built on `F.10`'s hook.
 
