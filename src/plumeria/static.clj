@@ -408,25 +408,37 @@
                       {:file f :rel (str/join "/" ss)}))
         cc        (:cache-control opts)
         cache     (when (:cache? opts) (or (:cache opts) (new-cache)))]
-    (fn [req]
-      (let [hit (if cache
-                  (let [r (when (#{:get :head} (:request-method req))
-                            (request-segments (:uri req) (:prefix opts)))]
-                    (when (map? r)
-                      ;; the root is in the key: a cache shared by two mounts
-                      ;; must not answer one root's file for the other's path
-                      (cached-locate cache (str root-real "\u0000" (str/join "/" (:segments r))
-                                                (when (:dir? r) "/"))
-                                     req root-real opts)))
-                  (locate req root-real opts))]
-        (cond
-          (:redirect hit) {:status 301 :headers {"Location" (:redirect hit)} :body ""}
-          (:entry hit) (entry-response req (:entry hit) (cache-control-for cc (:rel (:entry hit))) opts)
-          hit (file-response req (:file hit) (cache-control-for cc (:rel hit)) opts)
-          :else
-          (let [resp (handler req)]
-            (if (and fb (map? resp) (= 404 (:status resp)) (spa-request? req))
-              (file-response req (:file fb)
-                             (or (when (and (not (string? cc)) (ifn? cc)) (cc (:rel fb))) "no-cache")
-                             opts)
-              resp)))))))
+    (letfn [(lookup [req]
+              (if cache
+                (let [r (when (#{:get :head} (:request-method req))
+                          (request-segments (:uri req) (:prefix opts)))]
+                  (when (map? r)
+                    ;; the root is in the key: a cache shared by two mounts
+                    ;; must not answer one root's file for the other's path
+                    (cached-locate cache (str root-real "\u0000" (str/join "/" (:segments r))
+                                              (when (:dir? r) "/"))
+                                   req root-real opts)))
+                (locate req root-real opts)))
+            (served [req hit]
+              (cond
+                (:redirect hit) {:status 301 :headers {"Location" (:redirect hit)} :body ""}
+                (:entry hit) (entry-response req (:entry hit) (cache-control-for cc (:rel (:entry hit))) opts)
+                hit (file-response req (:file hit) (cache-control-for cc (:rel hit)) opts)))
+            (fallback [req resp]
+              (if (and fb (map? resp) (= 404 (:status resp)) (spa-request? req))
+                (file-response req (:file fb)
+                               (or (when (and (not (string? cc)) (ifn? cc)) (cc (:rel fb))) "no-cache")
+                               opts)
+                resp))]
+      ;; both Ring arities (F.13b); the 3-arity's lookup still runs on the
+      ;; calling fiber, as the 1-arity's does
+      (fn
+        ([req]
+         (or (served req (lookup req)) (fallback req (handler req))))
+        ([req respond raise]
+         (if-let [r (try (served req (lookup req)) (catch Throwable e (raise e) ::raised))]
+           (when-not (= r ::raised) (respond r))
+           (handler req
+                    (fn [resp] (let [out (try {:ok (fallback req resp)} (catch Throwable e {:err e}))]
+                                 (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+                    raise)))))))

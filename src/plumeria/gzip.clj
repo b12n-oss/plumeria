@@ -381,13 +381,22 @@
   ([handler] (wrap-gzip handler {}))
   ([handler opts]
    (let [opts (merge {:min-size 1024 :compressible? compressible? :compress? (constantly true)} opts)]
-     (fn [req]
-       (let [accepted? (accepts-gzip? (get-in req [:headers "accept-encoding"]))
-             inm       (get-in req [:headers "if-none-match"])
-             ;; a 304 answering plain tags revalidates an uncompressed copy:
-             ;; it keeps its ETag, so the cache's validator still matches
-             gz-copy?  (or (nil? inm)
-                           (boolean (some (fn [t] (re-matches #"(W/)?\".*-gz\"" (str/trim t)))
-                                          (str/split inm #","))))
-             resp      (handler (if accepted? (strip-request-etags req) req))]
-         (if (map? resp) (gzip-response req resp accepted? gz-copy? opts) resp))))))
+     (letfn [(prepare [req]
+               (let [accepted? (accepts-gzip? (get-in req [:headers "accept-encoding"]))
+                     inm       (get-in req [:headers "if-none-match"])
+                     ;; a 304 answering plain tags revalidates an uncompressed copy:
+                     ;; it keeps its ETag, so the cache's validator still matches
+                     gz-copy?  (or (nil? inm)
+                                   (boolean (some (fn [t] (re-matches #"(W/)?\".*-gz\"" (str/trim t)))
+                                                  (str/split inm #","))))]
+                 [(if accepted? (strip-request-etags req) req)
+                  (fn [resp] (if (map? resp) (gzip-response req resp accepted? gz-copy? opts) resp))]))]
+       ;; both Ring arities (F.13b)
+       (fn
+         ([req] (let [[req' post] (prepare req)] (post (handler req'))))
+         ([req respond raise]
+          (let [[req' post] (prepare req)]
+            (handler req'
+                     (fn [resp] (let [out (try {:ok (post resp)} (catch Throwable e {:err e}))]
+                                  (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+                     raise))))))))

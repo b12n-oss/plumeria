@@ -21,17 +21,20 @@
   and query over https on `:https-port` (no port in the URL for 443), or 400
   when the Host header is missing, blank or not a host name."
   [{:keys [https-port]}]
-  (fn [req]
-    (let [host (some-> (get-in req [:headers "host"]) str/trim)]
-      (if (or (str/blank? host) (not (re-find host-re host)))
-        (bad-request)
-        (let [loc (str "https://" (parse/server-name host)
-                       (when-not (= 443 https-port) (str ":" https-port))
-                       (:uri req)
-                       (when-let [q (:query-string req)] (str "?" q)))]
-          {:status 301
-           :headers {"Location" loc "Content-Type" "text/plain; charset=utf-8"}
-           :body "moved permanently"})))))
+  (letfn [(answer [req]
+            (let [host (some-> (get-in req [:headers "host"]) str/trim)]
+              (if (or (str/blank? host) (not (re-find host-re host)))
+                (bad-request)
+                (let [loc (str "https://" (parse/server-name host)
+                               (when-not (= 443 https-port) (str ":" https-port))
+                               (:uri req)
+                               (when-let [q (:query-string req)] (str "?" q)))]
+                  {:status 301
+                   :headers {"Location" loc "Content-Type" "text/plain; charset=utf-8"}
+                   :body "moved permanently"}))))]
+    ;; both Ring arities, since :async? reaches the redirect listener too
+    (fn ([req] (answer req))
+        ([req respond _raise] (respond (answer req))))))
 
 (defn- has-header? [headers ^String name]
   (some #(.equalsIgnoreCase name (str (if (keyword? %) (clojure.core/name %) %))) (keys headers)))
@@ -47,9 +50,14 @@
    (let [value (str "max-age=" max-age
                     (when include-subdomains? "; includeSubDomains")
                     (when preload? "; preload"))]
-     (fn [req]
-       (let [resp (handler req)]
-         (if (and (= :https (:scheme req)) (map? resp)
-                  (not (has-header? (:headers resp) "strict-transport-security")))
-           (assoc-in resp [:headers "Strict-Transport-Security"] value)
-           resp))))))
+     (letfn [(add [req resp]
+               (if (and (= :https (:scheme req)) (map? resp)
+                        (not (has-header? (:headers resp) "strict-transport-security")))
+                 (assoc-in resp [:headers "Strict-Transport-Security"] value)
+                 resp))]
+       (fn ([req] (add req (handler req)))
+           ([req respond raise]
+            (handler req
+                     (fn [resp] (let [out (try {:ok (add req resp)} (catch Throwable e {:err e}))]
+                                  (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+                     raise)))))))

@@ -47,6 +47,7 @@
 ;; a large download; 2 keeps other requests faster while 20 downloads run.
 (defn- default-file-threads [] (fib/carrier-count))
 (def ^:const BODY-READ-MS 30000)
+(def ^:const ASYNC-TIMEOUT-MS 30000)
 (def ^:private ^:const STREAM-DRAIN-LIMIT 65536)
 ;; H.14: the accept loop's backoff after a failed accept, doubling from the
 ;; first to the cap and reset by the next connection.
@@ -393,6 +394,7 @@
         ;; a File has a Content-Length, so it is not "streaming"
         streaming? (or (some? (:stream resp)) (= :stream kind))
         keep    (and body-keep?
+                     (not (::close? resp))     ; an async timeout (F.13b)
                      (not @stopping)            ; a draining server closes after this response
                      (or chunked (not streaming?))
                      (keep-alive? parsed connection opts (inc served)))
@@ -407,6 +409,42 @@
                   ;; an InputStream is closed on every path (HEAD, 204, failure)
                   (finally (response/close-body! body)))]
     (and keep sent-ok))))
+
+;; ---- async handlers (F.13b) -------------------------------------------------
+(defn- invoke-handler
+  "Call `handler` on `req`: (handler req) normally, or with :async? Ring's
+  (handler req respond raise), waiting (parked) for the first of respond and
+  raise for at most :async-timeout-ms. A raise, or a throw from the call
+  itself, is rethrown here so both modes report and answer it the same way.
+  Past the timeout it answers 503 with ::close? (the connection closes) and
+  reports :async-timeout; a later respond or raise is ignored."
+  [handler req opts]
+  (if-not (:async? opts)
+    (handler req)
+    (let [p       (promise)
+          as-ex   (fn [e] (if (instance? Exception e)
+                            e
+                            (ex-info "async handler raised" {:raised e} (when (instance? Throwable e) e))))
+          ;; only the first answer counts; a later one is still accounted for:
+          ;; its body is closed, its error reported
+          respond (fn [resp]
+                    (when-not (deliver p {:resp resp})
+                      (when (map? resp) (try (response/close-body! (:body resp)) (catch Throwable _ nil))))
+                    nil)
+          raise   (fn [e]
+                    (when-not (deliver p {:threw e})
+                      (report! opts {:type :handler-threw :throwable (as-ex e) :request req}))
+                    nil)]
+      (try (handler req respond raise)
+           (catch Exception e (raise e)))
+      (deref p (:async-timeout-ms opts) nil)
+      (deliver p {:timed-out true})                ; first wins: a late answer is ignored
+      (let [r @p]
+        (cond
+          (contains? r :threw) (throw (as-ex (:threw r)))
+          (:timed-out r) (do (report! opts {:type :async-timeout :request req})
+                             {:status 503 :body "service unavailable" ::close? true})
+          :else (:resp r))))))
 
 ;; ---- streamed request bodies (F.12) ----------------------------------------
 (defn- stream-body?
@@ -455,7 +493,7 @@
                                         {:max-body (:max-stream-body opts),
                                          :on-first-read #(when continue? (send! continue-bytes))})
             req       (assoc req :body (:stream body))
-            outcome   (try {:resp (handler req)}
+            outcome   (try {:resp (invoke-handler handler req opts)}
                            (catch Exception e {:threw e})
                            (finally (conn/finish! body)))
             failure   (:failure @(:state body))]
@@ -468,7 +506,9 @@
                         (do (report! opts {:type :handler-threw :throwable e :request req})
                             {:status 500 :body "error"})
                         (:resp outcome))
-                keep? (body-keep? body continue?)]
+                ;; a timed-out async handler may still be reading the body on
+                ;; its own thread: closing, not draining, keeps the reader single
+                keep? (and (not (::close? resp)) (body-keep? body continue?))]
             (disarm-window! window)
             (respond! send! req resp (assoc ctx :body-keep? keep?))))))))
 
@@ -552,7 +592,7 @@
                                  (write-resp! send! {:status 431 :body "request header fields too large"} "close" head?)
                                  :else
                                  (let [req    (assoc req0 :body (java.io.ByteArrayInputStream. body))
-                                       resp   (try (handler req)
+                                       resp   (try (invoke-handler handler req opts)
                                                    (catch Exception e
                                                      (report! opts {:type :handler-threw :throwable e :request req})
                                                      {:status 500 :body "error"}))]
@@ -686,6 +726,7 @@
                        :drain-ms DRAIN-MS :on-error default-on-error
                        :stream-body nil :max-stream-body MAX-STREAM-BODY
                        :body-read-ms BODY-READ-MS :trusted-proxies nil
+                       :async? false :async-timeout-ms ASYNC-TIMEOUT-MS
                        :file-threads nil} opts)
         opts   (update opts :file-threads #(or % (default-file-threads)))
         ;; parsed before binding, so a bad entry throws with no port taken
@@ -841,7 +882,10 @@
   checked before binding and a bad one throws; requests get :scheme :https),
   :redirect-http (with :tls: {:port 80 :https-port <the TLS port>}, a plain
   listener answering 301 to https; run-server's handle gains :redirect-port),
-  :run-as (H.17: {:user name-or-uid :group name-or-gid}; after every listener
+  :async? (F.13b: true calls Ring's (handler req respond raise); respond and
+  raise may be called from any thread, the first one counts, and a handler
+  that calls neither for :async-timeout-ms, default 30000, gets 503 and
+  :async-timeout), :run-as (H.17: {:user name-or-uid :group name-or-gid}; after every listener
   binds and before any connection is accepted, the process becomes that user,
   from root, and checks it can't get root back; already being that user is
   a no-op, any other non-root start throws, and a failed drop or check closes
@@ -853,7 +897,7 @@
   :file-failed :header-dropped :write-timeout :accept-failed
   :connection-threw :tls-handshake-failed (with :reason; not printed by the
   default) :tls-reload-failed :tls-reload-disabled (with :files, H.17)
-  :websocket-threw (a listener's on-error or on-close threw, F.6)) and, as they apply, :throwable :request :file :files :header
+  :websocket-threw (a listener's on-error or on-close threw, F.6) :async-timeout (F.13b)) and, as they apply, :throwable :request :file :files :header
   (a name; never the value) :remote-addr :backoff-ms. The hook runs on the
   connection's fiber, so like a handler it must not block; one that throws
   is ignored.

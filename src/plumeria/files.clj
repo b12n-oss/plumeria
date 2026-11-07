@@ -225,9 +225,8 @@
   Last-Modified is kept and compared. The File is the whole representation; a
   response/file-range body (a slice the handler chose) passes through as is."
   [handler]
-  (fn [req]
-    (let [resp (handler req)
-          body (when (map? resp) (:body resp))]
+  (letfn [(post [req resp]
+    (let [body (when (map? resp) (:body resp))]
       ;; a File that isn't there is left for core's 500: a size and mtime of
       ;; 0 would otherwise answer 304 or 416 and hide the handler's mistake
       (if (and (instance? java.io.File body)
@@ -242,4 +241,11 @@
                                  :etag (or (hget hs "etag") (file-etag size mtime))
                                  :last-modified (or (hget hs "last-modified") (http-date mtime))
                                  :slice #(response/file-range f %1 %2)}))
-        resp))))
+        resp)))]
+    ;; both Ring arities (F.13b)
+    (fn ([req] (post req (handler req)))
+        ([req respond raise]
+         (handler req
+                  (fn [resp] (let [out (try {:ok (post req resp)} (catch Throwable e {:err e}))]
+                               (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+                  raise)))))

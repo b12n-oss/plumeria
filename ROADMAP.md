@@ -19,7 +19,7 @@ failure hook). Details are in each entry below.
    `F.11` (done), `P.1` a benchmark (done).
 2. What other servers ship and plumeria doesn't: `F.12` streamed request bodies
    (done), `F.6` WebSocket (done), `F.13` a Ring adapter entry point
-   (sync half done), `F.13b` async handlers, `F.14` gzip (done), `F.15` static files with caching and
+   (done), `F.13b` async handlers (done), `F.14` gzip (done), `F.15` static files with caching and
    ranges (done), `F.16` cookies (done), `F.17` multipart.
 3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS
    (done; `H.17` dropping root done; `F.19` ACME follows), `F.18` request logging
@@ -381,8 +381,11 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   every connection finished in time; a further stop once everything has
   finished answers true at once. `http-listen` is unchanged: both are faces of
   one private `start-server!`. The async form is `F.13b`.
-- [ ] **`F.13b` · Async handlers.** Ring's three-argument
-  `(handler req respond raise)` form, which Jetty and http-kit both accept.
+- [x] **`F.13b` · Async handlers.** (done 2026-11-08) `:async? true` calls
+  Ring's `(handler req respond raise)`; the connection parks on a promise for
+  the first answer, up to `:async-timeout-ms` (30 s, then 503 and
+  `:async-timeout`). Later answers are accounted for (bodies closed, errors
+  reported). plumeria's router and middleware take both arities.
 - [x] **`F.14` · gzip.** (done 2026-11-04) `plumeria.gzip/wrap-gzip`, Ring
   middleware over Jolt's `java.util.zip.GZIPOutputStream`. It compresses every
   body kind but `File` and keeps each one's kind: bytes stay length-framed
