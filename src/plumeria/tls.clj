@@ -249,25 +249,35 @@
 ;; stream (as over plain HTTP) but can't run two OpenSSL calls on one SSL at
 ;; once, and a connection released by its owner answers :eof / false / nil
 ;; without touching freed memory.
-(defrecord TlsConn [sock ssl rbio wbio inbuf outbuf state lock]
+;;
+;; A second lock, `wlock`, keeps records in order on the wire (F.6 review):
+;; every path that makes ciphertext (SSL_write, and SSL_read, which writes
+;; KeyUpdates and alerts) holds it from the OpenSSL call through the send, so
+;; a record encrypted first is sent first even when a websocket's senders and
+;; its reader write at once. It may be held across the send's park (Jolt keeps
+;; locks correct across a park); the socket read's park is outside it.
+(defrecord TlsConn [sock ssl rbio wbio inbuf outbuf state lock wlock]
   socket/Transport
   (-read! [c timeout-ms buf]
     (let [deadline (when (pos? timeout-ms) (+ (conn/now-ms) timeout-ms))
           want     (int (min RECORD (alength ^bytes buf)))]
       (loop []
-        (let [[n e data out]
-              (locking lock
-                (if (:released? @state)
-                  [-1 :released nil nil]
-                  (do (ERR-clear-error)
-                      (let [n (SSL-read ssl inbuf want)]
-                        (if (pos? n)
-                          [n nil (ffi/read-array inbuf n) (drain-bytes c)]
-                          [n (SSL-get-error ssl n) nil (drain-bytes c)])))))]
+        (let [[n e data sent?]
+              (locking wlock
+                (let [[n e data out]
+                      (locking lock
+                        (if (:released? @state)
+                          [-1 :released nil nil]
+                          (do (ERR-clear-error)
+                              (let [n (SSL-read ssl inbuf want)]
+                                (if (pos? n)
+                                  [n nil (ffi/read-array inbuf n) (drain-bytes c)]
+                                  [n (SSL-get-error ssl n) nil (drain-bytes c)])))))]
+                  [n e data (when-not (= e :released) (send-all! c out))]))]
           (cond
             (= e :released)         :eof
-            (pos? n)                (do (send-all! c out) data)
-            (not (send-all! c out)) :eof
+            (pos? n)                data
+            (not sent?)             :eof
             (= e WANT-READ)  (let [b (read-cipher! c deadline buf)]
                                (if (and (bytes? b)
                                         (locking lock
@@ -281,13 +291,15 @@
       (if (<= left 0)
         true
         (let [k   (int (min left RECORD))
-              out (locking lock
-                    (when-not (:released? @state)
-                      (ffi/write-array outbuf :uint8 bytes 0 o k)
-                      (ERR-clear-error)
-                      (when (= k (SSL-write ssl outbuf k))
-                        (or (drain-bytes c) (byte-array 0)))))]
-          (if (and out (send-cipher! c out))
+              ok? (locking wlock
+                    (let [out (locking lock
+                                (when-not (:released? @state)
+                                  (ffi/write-array outbuf :uint8 bytes 0 o k)
+                                  (ERR-clear-error)
+                                  (when (= k (SSL-write ssl outbuf k))
+                                    (or (drain-bytes c) (byte-array 0)))))]
+                      (boolean (and out (send-cipher! c out)))))]
+          (if ok?
             (recur (+ o k) (- left k))
             false)))))
   (-close! [_]
@@ -319,7 +331,7 @@
         wb (BIO-new (BIO-s-mem))]
     (SSL-set-bio ssl rb wb)
     (swap! ssl-count inc)
-    (->TlsConn sock ssl rb wb (ffi/alloc BUF-SIZE) (ffi/alloc BUF-SIZE) (atom state) (Object.))))
+    (->TlsConn sock ssl rb wb (ffi/alloc BUF-SIZE) (ffi/alloc BUF-SIZE) (atom state) (Object.) (Object.))))
 
 ;; --- SNI ---------------------------------------------------------------------------
 ;; The certificate is picked before OpenSSL sees the ClientHello: the first TLS

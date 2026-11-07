@@ -190,7 +190,13 @@
   "A close frame's payload: the code, then the reason cut to fit 125 bytes."
   ^bytes [code reason]
   (let [r   (.getBytes (str reason) "UTF-8")
-        r   (if (> (alength r) 123) (java.util.Arrays/copyOf r 123) r)
+        ;; cut to 123 bytes on a character boundary: back over continuation
+        ;; bytes (10xxxxxx) to the lead byte, and drop that too
+        r   (if (> (alength r) 123)
+              (let [end (loop [e 123]
+                          (if (and (pos? e) (= 0x80 (bit-and 0xc0 (aget r e)))) (recur (dec e)) e))]
+                (java.util.Arrays/copyOf r end))
+              r)
         out (byte-array (+ 2 (alength r)))]
     (aset-byte out 0 (unchecked-byte (bit-shift-right code 8)))
     (aset-byte out 1 (unchecked-byte (bit-and 0xff code)))
@@ -203,7 +209,9 @@
 ;; else may follow it), then :closed. :lock serializes every frame, so two
 ;; senders never interleave on the wire; it is held across the write's park,
 ;; which Jolt keeps correct. :sent is the close [code reason] the server sent.
-(defrecord WsSocket [lock state send! client close-ms sent]
+(declare send-async!)
+
+(defrecord WsSocket [lock state send! client close-ms sent async-q]
   p/Socket
   (-open? [_] (= :open @state))
   (-send [this message]
@@ -216,10 +224,27 @@
   (-pong [this data] (send-frame! this OP-PONG (data-bytes data)))
   (-close [this code reason] (close! this (or code 1000) (or reason "")))
   p/AsyncSocket
-  (-send-async [this message succeed fail]
-    (fib/spawn (fn []
-                 (let [r (try (p/-send this message) nil (catch Throwable e e))]
-                   (try (if r (fail r) (succeed)) (catch Throwable _ nil)))))))
+  (-send-async [this message succeed fail] (send-async! this message succeed fail)))
+
+(defn- send-async!
+  "Queue a send; one worker fiber per socket drains the queue in order, so
+  async sends arrive in the order they were made."
+  [{:keys [async-q] :as ws} message succeed fail]
+  (let [[old _] (swap-vals! async-q (fn [{:keys [items running?]}]
+                                      {:items (conj items [message succeed fail]) :running? true}))]
+    (when-not (:running? old)
+      (fib/spawn
+       (fn []
+         (loop []
+           (let [[old _] (swap-vals! async-q (fn [{:keys [items] :as q}]
+                                               (if (seq items)
+                                                 (assoc q :items (pop items))
+                                                 (assoc q :running? false))))]
+             (when-let [[m ok ko] (peek (:items old))]
+               (let [r (try (p/-send ws m) nil (catch Throwable e e))]
+                 (try (if r (ko r) (ok)) (catch Throwable _ nil)))
+               (recur)))))))
+    nil))
 
 (defn- send-frame!
   "Write one frame while the socket is open; throws IOException otherwise or
@@ -283,10 +308,20 @@
 
 (defn- read-frame!
   "The next frame as {:fin :op :payload}, or {:fail code} for a protocol
-  violation, or :eof / :timeout. A length over :max-frame is refused from the
-  header alone, before anything is allocated."
-  [rdr max-frame]
-  (let [h (conn/read-body! rdr 2 Long/MAX_VALUE)]
+  violation, or :eof / :timeout (nothing of a frame arrived in the window) /
+  :stalled (the frame began, then the rest didn't come within
+  `(after-first!)`'s longer window: read-body! drops what a timed-out read
+  had taken, so the stream can't be resumed). The first byte is read alone so
+  that a :timeout never loses a byte. A length over :max-frame is refused
+  from the header alone, before anything is allocated."
+  [rdr max-frame after-first!]
+  (let [h0 (conn/read-body! rdr 1 Long/MAX_VALUE)
+        _  (when-not (keyword? h0) (after-first!))
+        h1 (if (keyword? h0) h0 (conn/read-body! rdr 1 Long/MAX_VALUE))
+        h  (cond (keyword? h0) h0
+                 (keyword? h1) (if (= h1 :timeout) :stalled h1)
+                 :else (byte-array [(aget ^bytes h0 0) (aget ^bytes h1 0)]))
+        mid (fn [r] (if (= r :timeout) :stalled r))]
     (if (keyword? h)
       h
       (let [b0 (bit-and 0xff (aget ^bytes h 0)) b1 (bit-and 0xff (aget ^bytes h 1))
@@ -302,7 +337,7 @@
                                127 (conn/read-body! rdr 8 Long/MAX_VALUE)
                                nil)]
             (if (keyword? ext)
-              ext
+              (mid ext)
               (let [n (cond (nil? ext) len7
                             (= 2 (alength ^bytes ext)) (u16 ext 0)
                             :else (if (bit-test (aget ^bytes ext 0) 7)
@@ -314,8 +349,8 @@
                   (let [mask (conn/read-body! rdr 4 Long/MAX_VALUE)
                         data (if (keyword? mask) mask (conn/read-body! rdr n Long/MAX_VALUE))]
                     (cond
-                      (keyword? mask) mask
-                      (keyword? data) data
+                      (keyword? mask) (mid mask)
+                      (keyword? data) (mid data)
                       :else (let [^bytes data data ^bytes mask mask]
                               (dotimes [i n]
                                 (aset-byte data i (unchecked-byte (bit-xor (aget data i) (aget mask (bit-and i 3))))))
@@ -336,11 +371,18 @@
                (reset! state :closed)
                [code why])]
     (loop [msg nil pinged? false]
-      (reset! window {:read-ms (if (= :open @state) ping-ms (:close-ms ws)) :started-at (conn/now-ms)})
-      (let [f (read-frame! rdr max-frame)]
+      (let [wait (if (= :open @state) ping-ms (:close-ms ws))
+            _    (reset! window {:read-ms wait :started-at (conn/now-ms)})
+            ;; once a frame has begun, the rest gets two ping intervals
+            f    (read-frame! rdr max-frame
+                              #(reset! window {:read-ms (* 2 wait) :started-at (conn/now-ms)}))]
         (cond
           (= f :eof)
           (do (reset! state :closed) (or @sent [1006 ""]))
+
+          (= f :stalled)
+          (let [ours @sent]
+            (send-close! ws 1001 "stalled") (reset! state :closed) (or ours [1006 ""]))
 
           (= f :timeout)
           (cond
@@ -354,7 +396,10 @@
           :else
           (let [{:keys [fin op ^bytes payload]} f]
             (condp = op
-              OP-PING (do (on-ping! l ws (.asReadOnlyBuffer (ByteBuffer/wrap payload)))
+              ;; once our close is out, a ping is still allowed from the peer
+              ;; but needs no answer (and a pong couldn't follow the close)
+              OP-PING (do (when (= :open @state)
+                            (on-ping! l ws (.asReadOnlyBuffer (ByteBuffer/wrap payload))))
                           (recur msg false))
               OP-PONG (do (call! l :on-pong ws (.asReadOnlyBuffer (ByteBuffer/wrap payload)))
                           (recur msg false))
@@ -412,13 +457,16 @@
   opening handshake gets 400 (426 for a version other than 13) and the
   listener is never called. `ctx`: {:rdr :send! :client :window :ws-atom
   :opts :report}. Answers nil; the caller closes the connection."
-  [req resp {:keys [rdr send! client window ws-atom opts report]}]
-  (case (upgrade? req)
+  [req resp {:keys [rdr send! client window ws-atom opts report stopping]}]
+  (case (if (some-> stopping deref) :stopping (upgrade? req))
+    :stopping (refuse! send! 503 {} "service unavailable")
     nil (refuse! send! 400 {} "bad request")
     :bad-version (refuse! send! 426 {"Sec-WebSocket-Version" "13"} "upgrade required")
     :ok
     (let [l     (:ring.websocket/listener resp)
-          proto (:ring.websocket/protocol resp)
+          proto (let [v (:ring.websocket/protocol resp)]
+                  ;; a token only: a CR/LF here would inject header lines (H.11)
+                  (when (and (string? v) (re-matches #"[!#$%&'*+.^_`|~0-9A-Za-z-]+" v)) v))
           o     (merge {:max-frame MAX-FRAME :max-message MAX-MESSAGE :ping-ms PING-MS
                         :close-ms CLOSE-MS}
                        (:websocket opts))
@@ -426,7 +474,8 @@
                      "Sec-WebSocket-Accept: " (accept-token (get-in req [:headers "sec-websocket-key"])) "\r\n"
                      (when proto (str "Sec-WebSocket-Protocol: " proto "\r\n"))
                      "\r\n")
-          ws    (->WsSocket (Object.) (atom :open) send! client (:close-ms o) (atom nil))
+          ws    (->WsSocket (Object.) (atom :open) send! client (:close-ms o) (atom nil)
+                            (atom {:items clojure.lang.PersistentQueue/EMPTY :running? false}))
           once  (atom false)
           close-cb (fn [[code reason]]
                      (when (compare-and-set! once false true)
@@ -438,7 +487,8 @@
           (call! l :on-open ws)
           (close-cb (serve-frames! ws l rdr window o))
           (catch Throwable e
-            ;; a listener callback threw: on-error, then 1011
+            ;; a listener callback threw: report it, on-error, then 1011
+            (report e)
             (try (call! l :on-error ws e) (catch Throwable e2 (report e2)))
             (send-close! ws 1011 "internal error")
             (reset! (:state ws) :closed)

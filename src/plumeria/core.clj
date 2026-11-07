@@ -563,7 +563,7 @@
                                      ((requiring-resolve 'plumeria.websocket/upgrade!)
                                       req resp
                                       {:rdr rdr :send! send! :client client :window window
-                                       :ws-atom (:ws entry) :opts opts
+                                       :ws-atom (:ws entry) :opts opts :stopping stopping
                                        :report (fn [e] (report! opts {:type :websocket-threw
                                                                        :throwable e :request req}))})
                                      (when (respond! send! req resp
@@ -613,14 +613,18 @@
   [ss {:keys [conns stopping]} drain-ms]
   (reset! stopping true)                ; first, so no response after this keeps alive
   (socket/close! ss)
-  ;; open websockets are told the server is going away (F.6); each closes
-  ;; once its peer answers, or after the socket's :close-ms
-  (doseq [e (vals @conns)]
-    (when-let [w (some-> (:ws e) deref)]
-      (try ((requiring-resolve 'plumeria.websocket/close!) w 1001 "going away")
-           (catch Throwable _ nil))))
-  (let [deadline (+ (conn/now-ms) drain-ms)]
+  (let [deadline (+ (conn/now-ms) drain-ms)
+        told     (atom #{})]
     (loop []
+      ;; open websockets are told the server is going away (F.6), on a fiber
+      ;; each, since a close frame can park behind a peer that isn't reading;
+      ;; every pass, so one upgraded after the first pass is told too
+      (doseq [[id e] @conns]
+        (when-let [w (some-> (:ws e) deref)]
+          (when-not (@told id)
+            (swap! told conj id)
+            (fib/spawn (fn [] (try ((requiring-resolve 'plumeria.websocket/close!) w 1001 "going away")
+                                   (catch Throwable _ nil)))))))
       (doseq [e (vals @conns)]
         (when (idle? e) (socket/close! (:client e))))
       (cond

@@ -350,6 +350,151 @@
       (finally ((:stop h))))
     (is (wait-for #(= ssl0 (tls/open-ssl-count)) 3000))))
 
+
+;; ---- review fixes (F.6 final review) -------------------------------------------
+
+(deftest a-ping-while-the-servers-close-is-out-is-not-an-error
+  (let [evs (atom []) sock (promise)
+        h (serve (recorder evs {:on-open (fn [s] (deliver sock s))}))]
+    (try
+      (let [[s in w] (client/ws-open (:port h) "/")]
+        (wp/-close @sock 4000 "bye")
+        (is (= 8 (:op (client/ws-read in))))
+        (w (client/ws-frame 9 (utf8 "p")))                     ; allowed before the peer's close
+        (w (client/ws-frame 8 (byte-array [(unchecked-byte 0x0f) (unchecked-byte 0xa0)])))
+        (is (wait-for #(seq (closes evs)) 2000))
+        (is (= [[:close 4000 "bye"]] (closes evs)))
+        (is (not-any? #(= :error (first %)) @evs))
+        (client/close s))
+      (finally ((:stop h))))))
+
+(deftest a-frame-split-by-a-pause-is-not-misread
+  (let [evs (atom []) h (serve (recorder evs) {:websocket {:ping-ms 300}})]
+    (try
+      (let [[s in w] (client/ws-open (:port h) "/")
+            f (client/ws-frame 1 (utf8 "split"))]
+        (w (java.util.Arrays/copyOfRange f 0 2))
+        (Thread/sleep 450)                                       ; past :ping-ms, inside 2x
+        (w (java.util.Arrays/copyOfRange f 2 (alength f)))
+        ;; the server may ping during the pause; skip pings to the echo
+        (let [f (first (drop-while #(and % (= 9 (:op %))) (repeatedly #(client/ws-read in))))]
+          (is (= [1 "split"] [(:op f) (some-> (:payload f) text)])))
+        (is (empty? (closes evs)))
+        (client/close s))
+      (finally ((:stop h))))))
+
+(deftest a-peer-stalled-mid-frame-is-closed-not-misread
+  (let [evs (atom []) h (serve (recorder evs) {:websocket {:ping-ms 150}})]
+    (try
+      (let [[s in w] (client/ws-open (:port h) "/")
+            f (client/ws-frame 1 (utf8 "never finished"))]
+        (w (java.util.Arrays/copyOfRange f 0 3))
+        (let [ops (map :op (take-while some? (repeatedly 4 #(client/ws-read in))))
+              close (first (filter #(= 8 (:op %)) (take-while some? (repeatedly 1 #(client/ws-read in)))))]
+          (is (not-any? #{1} ops)))
+        (is (wait-for #(seq (closes evs)) 3000))
+        (is (= 1006 (second (first (closes evs)))))
+        (client/close s))
+      (finally ((:stop h))))))
+
+(deftest stop-is-prompt-with-a-stalled-peer
+  (let [sock (promise)
+        h (serve {:on-open (fn [s] (deliver sock s)
+                             (fib/spawn (fn [] (try (dotimes [_ 2000] (wp/-send s (apply str (repeat 8000 \x))))
+                                                    (catch Throwable _ nil)))))}
+                 {:write-ms 6000})]
+    (let [[s] (client/ws-open (:port h) "/")]                  ; never reads
+      @sock
+      (Thread/sleep 300)                                         ; the sender is parked on a full buffer
+      (let [t0 (System/currentTimeMillis)]
+        ((:stop h) 500)
+        (is (< (- (System/currentTimeMillis) t0) 2500)))
+      (client/close s))))
+
+(deftest an-upgrade-during-stop-is-refused
+  (let [gate (promise) entered (promise)
+        h (serve nil)
+        h (do ((:stop h)) (http/run-server (fn [req] (deliver entered true) @gate
+                                              {:ring.websocket/listener {}})
+                                            {:port 0 :drain-ms 2000}))]
+    (let [[s in] (client/open (:port h))]
+      (client/send! s (client/ws-request "/"))
+      @entered
+      (let [stopped (future ((:stop h)))]
+        (Thread/sleep 100)
+        (deliver gate true)
+        (is (= 503 (:status (client/read-response in))))
+        (is (true? (deref stopped 3000 :hung))))
+      (client/close s))))
+
+(deftest send-async-keeps-order
+  (let [sock (promise) h (serve {:on-open (fn [s] (deliver sock s))})]
+    (try
+      (let [[s in] (client/ws-open (:port h) "/")]
+        (dotimes [i 300] (wp/-send-async @sock (str i) (fn []) (fn [_])))
+        (is (= (map str (range 300)) (map #(text (:payload %)) (repeatedly 300 #(client/ws-read in)))))
+        (client/close s))
+      (finally ((:stop h))))))
+
+(deftest a-long-close-reason-is-cut-on-a-character
+  (let [b (#'ws/close-payload 1000 (apply str (repeat 70 "é")))]
+    (is (<= (alength b) 125))
+    (is (ws/valid-utf8? (java.util.Arrays/copyOfRange b 2 (alength b))))))
+
+(deftest a-subprotocol-cannot-inject-headers
+  (let [h (http/run-server (fn [_] {:ring.websocket/listener {}
+                                    :ring.websocket/protocol "chat\r\nX-Evil: 1"})
+                           {:port 0})]
+    (try
+      (let [[s _ _ head] (client/ws-open (:port h) "/")]
+        (is (nil? (client/head-value head "x-evil")))
+        (client/close s))
+      (finally ((:stop h))))))
+
+(deftest a-throwing-listener-is-reported-too
+  (let [reported (atom [])
+        h (serve {:on-message (fn [s m] (throw (ex-info "boom" {})))}
+                 {:on-error (fn [e] (swap! reported conj (:type e)))})]
+    (try
+      (let [[s in w] (client/ws-open (:port h) "/")]
+        (w (client/ws-frame 1 (utf8 "x")))
+        (client/ws-read in)
+        (is (wait-for #(some #{:websocket-threw} @reported) 2000))
+        (client/close s))
+      (finally ((:stop h))))))
+
+(require '[jolt.ffi :as ffi])
+(ffi/defcfn ssl-key-update "SSL_key_update" [:pointer :int] :int)
+
+(deftest wss-records-stay-in-order-under-key-updates
+  ;; the server writes a KeyUpdate from inside SSL_read while other fibers
+  ;; send; its records must reach the wire in the order they were encrypted
+  (let [sock (promise)
+        h (serve {:on-open (fn [s] (deliver sock s))}
+                 {:tls {:certs [{:cert (str tls-dir "a-cert.pem") :key (str tls-dir "a-key.pem")}]}})]
+    (try
+      (let [[c in] (client/tls-open (:port h) "a.test")
+            w (fn [^bytes b] ((requiring-resolve 'plumeria.socket/write!) c b))]
+        (client/tls-send! c (client/ws-request "/"))
+        (is (str/starts-with? (client/read-head in) "http/1.1 101"))
+        (let [ws @sock
+              senders (doall (for [t (range 4)]
+                               (let [d (promise)]
+                                 (fib/spawn (fn [] (try (dotimes [_ 150] (wp/-send ws (apply str (repeat 2000 (char (+ 65 t))))))
+                                                        (catch Throwable _ nil))
+                                              (deliver d true)))
+                                 d)))
+              updater (fib/spawn (fn [] (dotimes [_ 150]
+                                          (ssl-key-update (:ssl c) 1)   ; 1: update requested
+                                          (w (client/ws-frame 10 (byte-array 0)))
+                                          (Thread/sleep 1))))
+              got (doall (take-while some? (repeatedly 600 #(client/ws-read in))))]
+          (run! #(deref % 5000 :hung) senders)
+          (is (= 600 (count got)))
+          (is (every? #(and (= 1 (:op %)) (= 2000 (alength ^bytes (:payload %)))) got)))
+        (client/tls-close c))
+      (finally ((:stop h))))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.websocket-test)]
   (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))
