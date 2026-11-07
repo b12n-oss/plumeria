@@ -12,7 +12,8 @@
             [ring.util.codec :as codec]
             [ring.util.response :as response]
             [clojure.edn :as edn]
-            [clojure.string :as str])
+            [clojure.string :as str]
+            [ring.websocket :as rws])
   (:import (java.net Socket)))
 
 (def ^:const PORT 18170)
@@ -178,6 +179,37 @@
     (is (str/includes? second-head "HTTP/1.1 304"))
     (is (str/includes? second-head "etag: \"v1-gz\"\r\n"))
     (is (str/includes? second-head "vary: Accept-Encoding\r\n"))))
+
+(deftest ring-websocket-fns-drive-a-plumeria-socket
+  ;; F.6: a handler written for ring.websocket, unchanged: upgrade-request?,
+  ;; a map listener, send/ping/close and open? on the socket plumeria gives it
+  (let [seen (atom []) closed (promise)
+        h (http/run-server
+           (fn [req]
+             (if (rws/upgrade-request? req)
+               {:ring.websocket/listener
+                {:on-open    (fn [s] (rws/send s "welcome") (rws/ping s))
+                 :on-message (fn [s m] (swap! seen conj m)
+                               (if (= m "bye") (rws/close s 1000 "done") (rws/send s (str "echo " m))))
+                 :on-close   (fn [s c r] (deliver closed [c r (rws/open? s)]))}}
+               {:status 400}))
+           {:port 0})]
+    (try
+      (let [[s in w head] (client/ws-open (:port h) "/")
+            frame #(let [f (client/ws-read in)] [(:op f) (String. ^bytes (:payload f) "UTF-8")])]
+        (is (str/starts-with? head "http/1.1 101"))
+        (is (= [1 "welcome"] (frame)))
+        (is (= 9 (first (frame))))                                ; rws/ping
+        (w (client/ws-frame 1 (.getBytes "hi" "UTF-8")))
+        (is (= [1 "echo hi"] (frame)))
+        (w (client/ws-frame 9 (.getBytes "p" "UTF-8")))           ; the map's on-ping default: pong
+        (is (= [10 "p"] (frame)))
+        (w (client/ws-frame 1 (.getBytes "bye" "UTF-8")))
+        (is (= 8 (first (frame))))
+        (w (client/ws-frame 8 (byte-array [3 (unchecked-byte 0xe8)])))
+        (is (= [1000 "done" false] (deref closed 3000 :timeout)))
+        (client/close s))
+      (finally ((:stop h))))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.ring-compat-test)]
   (System/exit (if (pos? (+ fail error)) 1 0)))

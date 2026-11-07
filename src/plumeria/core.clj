@@ -378,6 +378,9 @@
   body left unread or failed) forces Connection: close."
   [send! req resp {:keys [parsed connection opts served stopping head? body-keep?]
                    :or {body-keep? true}}]
+  (if (and (map? resp) (contains? resp :ring.websocket/listener))
+    ;; a listener on a streamed request: a body means it isn't a handshake
+    (do (write-resp! send! {:status 400 :body "bad request"} "close" head?) false)
   (let [report  (fn [type m] (report! opts (assoc m :type type :request req)))
         _       (doseq [h (try (when (map? resp) (response/dropped-headers (:headers resp)))
                                (catch Exception _ nil))]   ; a bad :headers is render-failed's to report
@@ -403,7 +406,7 @@
                     :else (write-resp! send! resp conn-v head? report))
                   ;; an InputStream is closed on every path (HEAD, 204, failure)
                   (finally (response/close-body! body)))]
-    (and keep sent-ok)))
+    (and keep sent-ok))))
 
 ;; ---- streamed request bodies (F.12) ----------------------------------------
 (defn- stream-body?
@@ -553,10 +556,20 @@
                                                    (catch Exception e
                                                      (report! opts {:type :handler-threw :throwable e :request req})
                                                      {:status 500 :body "error"}))]
-                                   (when (respond! send! req resp
-                                                   {:parsed parsed, :connection connection, :opts opts,
-                                                    :served served, :stopping stopping, :head? head?})
-                                     (recur (inc served)))))))))))))))))
+                                   (if (and (map? resp) (contains? resp :ring.websocket/listener))
+                                     ;; F.6: 101 and the socket takes the connection
+                                     ;; (or 400/426 for a request that isn't a handshake);
+                                     ;; either way it closes after
+                                     ((requiring-resolve 'plumeria.websocket/upgrade!)
+                                      req resp
+                                      {:rdr rdr :send! send! :client client :window window
+                                       :ws-atom (:ws entry) :opts opts
+                                       :report (fn [e] (report! opts {:type :websocket-threw
+                                                                       :throwable e :request req}))})
+                                     (when (respond! send! req resp
+                                                     {:parsed parsed, :connection connection, :opts opts,
+                                                      :served served, :stopping stopping, :head? head?})
+                                       (recur (inc served))))))))))))))))))
          (catch Exception e
            (report! opts {:type :connection-threw :throwable e
                           :remote-addr (socket/remote-addr client)}))
@@ -600,6 +613,12 @@
   [ss {:keys [conns stopping]} drain-ms]
   (reset! stopping true)                ; first, so no response after this keeps alive
   (socket/close! ss)
+  ;; open websockets are told the server is going away (F.6); each closes
+  ;; once its peer answers, or after the socket's :close-ms
+  (doseq [e (vals @conns)]
+    (when-let [w (some-> (:ws e) deref)]
+      (try ((requiring-resolve 'plumeria.websocket/close!) w 1001 "going away")
+           (catch Throwable _ nil))))
   (let [deadline (+ (conn/now-ms) drain-ms)]
     (loop []
       (doseq [e (vals @conns)]
@@ -631,7 +650,8 @@
      (if (nil? client)
       (socket/close! sock)
      (let [id    (swap! ids inc)
-          entry {:client client :window (atom nil) :write-until write-until}
+          entry {:client client :window (atom nil) :write-until write-until
+                 :ws (atom nil)}
           drop! (fn [] (swap! (:conns server) dissoc id)
                   (socket/close! client) (socket/release! client))]
       ;; register, THEN check :stopping: a drain! that has already
@@ -828,7 +848,8 @@
   stderr). An event has :type (:handler-threw :render-failed :stream-threw
   :file-failed :header-dropped :write-timeout :accept-failed
   :connection-threw :tls-handshake-failed (with :reason; not printed by the
-  default) :tls-reload-failed :tls-reload-disabled (with :files, H.17)) and, as they apply, :throwable :request :file :files :header
+  default) :tls-reload-failed :tls-reload-disabled (with :files, H.17)
+  :websocket-threw (a listener's on-error or on-close threw, F.6)) and, as they apply, :throwable :request :file :files :header
   (a name; never the value) :remote-addr :backoff-ms. The hook runs on the
   connection's fiber, so like a handler it must not block; one that throws
   is ignored.
