@@ -5,7 +5,12 @@
                                        :git/sha "fd08dd8d905bc8062866cfec938c8cbf65afc7b0"
                                        :deps/root "ring-websocket-protocols"}}
  :aliases {:test {:extra-paths ["test"]
-                  :extra-deps {ring/ring-core {:git/url "https://github.com/ring-clojure/ring"
+                  :extra-deps {;; plumeria.multipart's parser (F.17): opt-in for apps, so a
+                               ;; server that takes no uploads downloads nothing extra
+                               jolt-lang/multipart {:git/url "https://github.com/jolt-lang/multipart"
+                                                    :git/tag "v0.1.1"
+                                                    :git/sha "ca51dd47aff27dac3cc09557682e82ec63720310"}
+                               ring/ring-core {:git/url "https://github.com/ring-clojure/ring"
                                                :git/sha "fd08dd8d905bc8062866cfec938c8cbf65afc7b0"
                                                :deps/root "ring-core"}
                                ring/ring-codec {:git/url "https://github.com/ring-clojure/ring-codec"

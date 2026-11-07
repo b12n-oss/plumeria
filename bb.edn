@@ -32,7 +32,7 @@
     (def jolt (or (System/getenv "JOLT") (some-> (fs/which "jolt") str) "jolt"))
     (def project-dir (str (fs/cwd)))
     (def port "18090")
-    (def test-nses ["socket" "parse" "request" "response" "conn" "json" "router" "proxy" "keepalive" "framing" "chunked" "stream-body" "stream" "body" "sse" "lifecycle" "error" "gzip" "file" "files" "static" "tls" "https" "privileges" "websocket" "async" "ring-compat"])
+    (def test-nses ["socket" "parse" "request" "response" "conn" "json" "router" "proxy" "keepalive" "framing" "chunked" "stream-body" "stream" "body" "sse" "lifecycle" "error" "gzip" "file" "files" "static" "tls" "https" "privileges" "websocket" "async" "multipart" "ring-compat"])
     (defn test-path [ns]
       (str project-dir "/test/plumeria/" (str/replace ns "-" "_") "_test.clj"))
     (def jolt-env {"JOLT_PWD" project-dir "JOLT_QUIET" "1"})
@@ -43,10 +43,13 @@
         (System/exit 1)))
     ;; Run one test ns via jolt; pass iff it exits zero. Every test ns uses
     ;; clojure.test with a run-and-exit tail, so a failure is a non-zero exit.
-    (defn run-test [ns] ; only ring-compat needs the :test alias (ring-core, fetched over the network)
+    ;; these need the :test alias: ring-core, and jolt-lang/multipart (an opt-in
+    ;; dependency for apps), both fetched over the network
+    (def test-alias-nses #{"ring-compat" "multipart"})
+    (defn run-test [ns]
       (println (str "-- " ns "_test --"))
       (let [{:keys [exit]} (apply shell {:extra-env jolt-env :continue true}
-                                  (concat [jolt] (when (= ns "ring-compat") ["-A:test"]) ["run" (test-path ns)]))]
+                                  (concat [jolt] (when (test-alias-nses ns) ["-A:test"]) ["run" (test-path ns)]))]
         (zero? exit))))
 
   ;; ─────────────────────────────── Verify ──────────────────────────────────

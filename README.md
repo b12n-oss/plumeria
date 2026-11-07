@@ -16,8 +16,8 @@ Written in **Clojure on the Jolt runtime (Chez Scheme)**, not the JVM.
 
 **Status: early and in active development.** It serves keep-alive HTTP/1.1
 with routing, streaming, SSE, chunked bodies, Ring-shaped requests and
-responses, WebSocket, gzip, static files and HTTPS, and it can drop root after
-binding.
+responses, async handlers, WebSocket, multipart uploads, gzip, static files
+and HTTPS, and it can drop root after binding.
 There are no releases yet, and options, defaults and namespaces may still
 change between commits (binding `127.0.0.1` by default was one such change),
 so pin a commit if you depend on it. Most of the testing has been on macOS.
@@ -60,6 +60,10 @@ doesn't cover yet: open an issue.
 - **`ring/ring-websocket-protocols`**, a git dependency in `deps.edn`: one
   file of Ring 1.11's websocket protocols, so a handler written for
   `ring.websocket` runs unchanged. It loads only on the first upgrade.
+- **`jolt-lang/multipart`**, only for `plumeria.multipart` (F.17): add it to
+  your app's `deps.edn` (Apache-2.0, the RFC 7578 parser), so a server that
+  takes no uploads downloads nothing extra:
+  `jolt-lang/multipart {:git/url "https://github.com/jolt-lang/multipart" :git/tag "v0.1.1" :git/sha "ca51dd47aff27dac3cc09557682e82ec63720310"}`.
 
 ## Layers
 
@@ -78,6 +82,7 @@ flowchart TD
     tls["plumeria.tls<br/>:tls: OpenSSL 3 over memory BIOs, SNI, certificate reload"]
     https["plumeria.https<br/>redirect-handler (:redirect-http), wrap-hsts"]
     websocket["plumeria.websocket<br/>RFC 6455 for Ring 1.11 listeners (F.6)"]
+    multipart["plumeria.multipart<br/>wrap-multipart-params over jolt-lang/multipart (F.17)"]
     core["plumeria.core<br/>http-listen: a fiber per connection, keep-alive loop + idle window, request deadline + size limits"]
 
     socket --> conn --> core
@@ -89,6 +94,7 @@ flowchart TD
     response --> files --> static -.->|wraps the handler| core
     socket --> tls -.->|loaded only with :tls| core
     conn --> websocket -.->|loaded on the first upgrade| core
+    multipart -.->|wraps the handler| core
     https --> core
 ```
 
@@ -343,9 +349,57 @@ until the answer.
 Every handler in the stack must take three arguments in this mode, since
 Ring has no way to tell the forms apart. plumeria's router, `wrap-gzip`,
 `wrap-static`, `wrap-file-conditions`, `wrap-hsts` and `redirect-handler`
-take both, and so does most of ring-core's middleware.
+take both, and so do `wrap-multipart-params` and most of ring-core's
+middleware.
 A 1-argument route handler under the async router fails with an arity
 error, answered 500.
+
+### Multipart uploads
+
+Ring's `wrap-multipart-params` needs Apache commons-fileupload, which doesn't
+run on Jolt (and `plumeria.multipart` needs `jolt-lang/multipart` in your
+`deps.edn`, see Requirements). `plumeria.multipart/wrap-multipart-params` takes its place with
+the same request shape: a `multipart/form-data` request gets
+`:multipart-params` (string keys; a repeated name collects into a vector),
+merged into `:params`.
+
+```clojure
+(require '[plumeria.multipart :refer [wrap-multipart-params]])
+
+(http/run-server
+  (wrap-multipart-params
+    (fn [req]
+      (let [{:keys [filename size tempfile]} (get-in req [:params "upload"])]
+        {:status 200 :body (str filename ": " size " bytes")})))
+  {:port 18090})
+```
+
+A file arrives as `{:filename :content-type :tempfile :size}` by default
+(`temp-file-store`), or `{:filename :content-type :bytes}` with
+`{:store (byte-array-store)}`; any Ring store fn of `{:filename :content-type
+:stream}` works. A file is held in memory up to `:memory-threshold` (64 KB)
+and then written to a temp file as it arrives. **Temp files are deleted once
+the handler has answered**, so copy one to keep it (Ring keeps them an hour).
+
+| option | default | |
+|---|---|---|
+| `:encoding` | | the charset for every text field, overriding the part's own |
+| `:fallback-encoding` | `"UTF-8"` | used when neither the part nor an HTML5 `_charset_` field names one |
+| `:store` | `(temp-file-store)` | |
+| `:max-file-size` | | bytes per file, checked as they arrive |
+| `:max-file-count` | | files per request |
+| `:max-field-size` | 1 MiB | bytes per text field |
+| `:max-fields-size` | 4 MiB | text field bytes in all |
+| `:max-parts` | 1000 | parts per request (past it: 400) |
+| `:memory-threshold` | 65536 | bytes of a file kept in memory |
+| `:error-handler` | 413 | the answer when a size or count limit is hit |
+
+A malformed body, one missing its closing delimiter, or a boundary over
+RFC 2046's 70 characters is 400; a charset this runtime doesn't know is
+skipped for the next choice. The request body is plumeria's buffered one
+(capped by `:max-body`, 10 MiB) unless the server streams it: for large
+uploads, pass `:stream-body` (true, or a predicate on the request) and the
+parts are read from the socket as they're parsed. Both Ring arities.
 
 ### WebSocket
 
@@ -550,8 +604,11 @@ jolt -m routed-server      # routing + JSON demo; curl http://127.0.0.1:18090/js
 for t in socket parse request response conn json router proxy keepalive framing chunked stream-body stream body sse lifecycle error gzip file files static tls https privileges websocket async; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
-# ring_compat pulls ring-core, a test-only git dep, so it runs with -A:test
-JOLT_PWD="$PWD" JOLT_QUIET=1 jolt -A:test run "$PWD/test/plumeria/ring_compat_test.clj"
+# ring_compat and multipart pull test-alias git deps (ring-core,
+# jolt-lang/multipart), so they run with -A:test
+for t in ring_compat multipart; do
+  JOLT_PWD="$PWD" JOLT_QUIET=1 jolt -A:test run "$PWD/test/plumeria/${t}_test.clj"
+done
 ```
 </details>
 
