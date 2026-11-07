@@ -14,6 +14,16 @@ runs on the sockets and fibers that Jolt itself ships.
 
 Written in **Clojure on the Jolt runtime (Chez Scheme)**, not the JVM.
 
+**Status: early and in active development.** It serves keep-alive HTTP/1.1
+with routing, streaming, SSE, chunked bodies, Ring-shaped requests and
+responses, gzip, static files and HTTPS, and it can drop root after binding.
+There are no releases yet, and options, defaults and namespaces may still
+change between commits (binding `127.0.0.1` by default was one such change),
+so pin a commit if you depend on it. Most of the testing has been on macOS.
+[`ROADMAP.md`](ROADMAP.md) lists what's next and what's deliberately left out.
+Feedback is welcome, whether that's a bug, a rough edge or a use case it
+doesn't cover yet: open an issue.
+
 ```clojure
 (require '[plumeria.core :as http])
 
@@ -558,6 +568,14 @@ rest. It answers `true` when everything finished in time.
 - [`docs/guide/getting-started.md`](docs/guide/getting-started.md): install, run, a minimal echo server.
 - [`docs/guide/architecture.md`](docs/guide/architecture.md): the concurrency model, how a connection parks on its socket, the idle window and request deadline.
 - [`ROADMAP.md`](ROADMAP.md): what's shipped and what's deliberately deferred.
+
+## Contributing
+
+Before a change, run `bb test` and `bb smoke` (see [Run it](#run-it)); CI is
+run by hand for now, so local gates are what a pull request is checked by.
+Changes written with an LLM's help are welcome on the same terms as any
+other: the person who submits a change owns its quality and correctness.
+[AI_POLICY.md](AI_POLICY.md) is the full stance.
 
 ## Acknowledgements
 
