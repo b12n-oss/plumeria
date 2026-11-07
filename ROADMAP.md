@@ -22,7 +22,7 @@ failure hook). Details are in each entry below.
    (sync half done), `F.13b` async handlers, `F.14` gzip (done), `F.15` static files with caching and
    ranges (done), `F.16` cookies (done), `F.17` multipart.
 3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS
-   (done; `F.19` ACME and `H.17` dropping root follow), `F.18` request logging
+   (done; `H.17` dropping root done; `F.19` ACME follows), `F.18` request logging
    and metrics.
 
 Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
@@ -319,11 +319,17 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
 - [ ] **`F.19` · Automatic certificates (ACME).** Obtain and renew Let's Encrypt
   certificates in-process (HTTP-01 on the `:redirect-http` listener), feeding
   `F.7`'s registry, which already swaps pairs at runtime.
-- [ ] **`H.17` · Drop root after binding.** Plumeria runs as root to bind 443/80
-  and read certbot's keys, so the handler runs as root too. `setuid`/`setgid`
-  after binding needs a way to keep reloading root-only keys (read them before
-  the drop and reload through a privileged helper, or ask for group-readable
-  keys), so it needs a design first.
+- [x] **`H.17` · Drop root after binding.** (done 2026-11-07) `:run-as {:user
+  :group}` on `run-server`/`http-listen`: every listener binds as root, then
+  `plumeria.privileges` calls libc's `initgroups`, `setgid` and `setuid` (never
+  raw syscalls, so glibc changes every thread), checks the ids, that no group 0
+  is left and that `setuid(0)`/`setgid(0)` fail, and on Linux reads every
+  thread's ids under `/proc/self/task`; only then do the accept loops start. A
+  failure closes the listeners and throws; uid/gid 0 targets are refused. With
+  group-readable keys reload goes on working; otherwise `tls/after-drop!` turns
+  it off with one `:tls-reload-disabled` event. `bb drop-check` (as root) is
+  the real gate; `bb test` covers everything around the switch. The systemd
+  alternative (`CAP_NET_BIND_SERVICE`) is in the README.
 - [ ] **`P.4` · TLS handshake cost.** ab at c=10 got 299 new HTTPS connections a
   second (p50 31 ms); one sequential `openssl s_time` client got about 490 (TLS
   1.2), with the server spending about 0.9 ms of CPU each. The 31 ms median
