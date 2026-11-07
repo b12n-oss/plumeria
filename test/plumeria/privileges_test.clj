@@ -112,6 +112,23 @@
     (is (= ctx0 (tls/live-ctx-count)))
     (is (wait-for #(zero? (http/accepting-count)) 2000))))
 
+(deftest run-server-turns-reload-off-for-unreadable-keys
+  (when-not (zero? (:euid me))
+    (let [d   (.toFile (java.nio.file.Files/createTempDirectory "plumeria-priv"
+                         (into-array java.nio.file.attribute.FileAttribute [])))
+          cp  (fn [src] (let [f (java.io.File. ^java.io.File d (.getName (java.io.File. ^String src)))]
+                          (spit f (slurp src)) (str f)))
+          p   {:cert (cp (:cert (pair "a"))) :key (cp (:key (pair "a")))}
+          evs (atom [])
+          ;; readable for the load, unreadable by the time the drop has run
+          drop-f (fn [_] (.setReadable (java.io.File. ^String (:key p)) false false) :dropped)
+          h   (http/run-server (fn [_] {:status 200})
+                               {:port 0 :tls {:certs [p]} :run-as {:user my-name}
+                                :on-error (fn [e] (swap! evs conj e)) ::http/drop-fn drop-f})]
+      (try (is (= [{:type :tls-reload-disabled :files [(:key p)]}]
+                  (filterv #(= :tls-reload-disabled (:type %)) @evs)))
+           (finally (.setReadable (java.io.File. ^String (:key p)) true false) ((:stop h)))))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.privileges-test)]
   (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))

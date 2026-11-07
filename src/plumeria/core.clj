@@ -62,7 +62,7 @@
 (defn default-on-error
   "The :on-error default: one line on *err* per event, such as
   plumeria: handler-threw GET /users/7: java.lang.IllegalStateException: boom"
-  [{:keys [type throwable request header file remote-addr backoff-ms]}]
+  [{:keys [type throwable request header file files remote-addr backoff-ms]}]
   ;; a failed TLS handshake is routine on the open internet (scanners, plain
   ;; HTTP on the TLS port), so it reaches :on-error but isn't printed
   (when-not (= type :tls-handshake-failed)
@@ -73,6 +73,7 @@
             (str " " (str/upper-case (name (:request-method request))) " " (:uri request)))
           (when header (str " header " header))
           (when file (str " file " file))
+          (when (seq files) (str " files " (str/join " " files)))
           (when remote-addr (str " from " remote-addr))
           (when backoff-ms (str " backoff " backoff-ms " ms"))
           (when throwable
@@ -759,7 +760,12 @@
                       (catch Throwable e (unbind! main) (throw e))))
         bound  (filterv some? [main red])]
     (try
-      (when target (drop-f target))
+      (when target
+        (drop-f target)
+        ;; the new user may not be able to read the PEM files: then reload
+        ;; turns itself off, with one :tls-reload-disabled event
+        (when-let [tls (:tls main)]
+          ((requiring-resolve 'plumeria.tls/after-drop!) tls)))
       (catch Throwable e
         (run! unbind! bound)
         (throw e)))
@@ -813,7 +819,7 @@
   stderr). An event has :type (:handler-threw :render-failed :stream-threw
   :file-failed :header-dropped :write-timeout :accept-failed
   :connection-threw :tls-handshake-failed (with :reason; not printed by the
-  default) :tls-reload-failed) and, as they apply, :throwable :request :file :header
+  default) :tls-reload-failed :tls-reload-disabled (with :files, H.17)) and, as they apply, :throwable :request :file :files :header
   (a name; never the value) :remote-addr :backoff-ms. The hook runs on the
   connection's fiber, so like a handler it must not block; one that throws
   is ignored.
