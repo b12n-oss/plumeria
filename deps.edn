@@ -1,4 +1,9 @@
 {:paths ["src" "examples" "test"]
+ ;; Ring 1.11's websocket protocols (F.6): one file of defprotocols, so a
+ ;; handler written for ring.websocket runs on plumeria unchanged
+ :deps {ring/ring-websocket-protocols {:git/url "https://github.com/ring-clojure/ring"
+                                       :git/sha "fd08dd8d905bc8062866cfec938c8cbf65afc7b0"
+                                       :deps/root "ring-websocket-protocols"}}
  :aliases {:test {:extra-paths ["test"]
                   :extra-deps {ring/ring-core {:git/url "https://github.com/ring-clojure/ring"
                                                :git/sha "fd08dd8d905bc8062866cfec938c8cbf65afc7b0"
