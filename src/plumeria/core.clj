@@ -315,7 +315,7 @@
   "A (fn [bytes]) that writes like socket/write! (true/false), WRITE-SLICE
   bytes at a time, with the connection's :write-until stamped for the reaper
   while each slice is written."
-  [client {:keys [write-until]} write-ms]
+  [client {:keys [write-until]} write-ms & [on-sent]]
   (fn [^bytes bytes]
     (let [n (alength bytes)]
       (loop [off 0]
@@ -325,7 +325,8 @@
             (reset! write-until (+ (conn/now-ms) write-ms))
             (if (try (socket/write! client bytes off len)
                      (finally (reset! write-until nil)))
-              (recur (+ off len))
+              (do (when on-sent (on-sent len))        ; only bytes that went out (F.18)
+                  (recur (+ off len)))
               false)))))))
 
 (defn- reap-overdue-writes! [conns opts]
@@ -402,8 +403,8 @@
   [send! meter on-101]
   (fn [^bytes b]
     (let [st (when (nil? (:status @meter)) (status-of b))]
-      (swap! meter (fn [m] (cond-> (update m :bytes + (alength b))
-                             (and st (>= st 101)) (assoc :status st))))
+      ;; the bytes are counted by the writer, slice by slice, as they go out
+      (when (and st (>= st 101)) (swap! meter assoc :status st))
       (let [ok (send! b)]
         (when (= st 101) (on-101))
         ok))))
@@ -573,7 +574,9 @@
            meter  (atom {:bytes 0})
            ;; made before the try, so the finally can send a TLS close_notify
            ;; through it (bounded by :write-ms like any write)
-           send!  (metered (deadline-writer client entry (:write-ms opts)) meter
+           send!  (metered (deadline-writer client entry (:write-ms opts)
+                                            (fn [n] (swap! meter update :bytes + n)))
+                           meter
                            #(flush-log! meter client opts server))
            tls    (::tls opts)
            hs-ok? (volatile! (nil? tls))]
@@ -603,6 +606,9 @@
                    (if (nil? parsed)
                      (write-resp! send! {:status 400 :body "bad request"} "close")
                      (do
+                       ;; set before the framing check, so a rejected request
+                       ;; still logs its request line (F.18)
+                       (swap! meter assoc :req (request-of parsed client opts))
                        (if-let [s (:reject framing)]
                          (write-resp! send!
                                       {:status s :body (reject-text s "bad request")}
@@ -610,7 +616,6 @@
                          (let [clen    (:length framing)
                                head?   (= :head (:request-method parsed))
                                req0    (request-of parsed client opts)
-                               _       (swap! meter assoc :req req0)
                                stream? (when (or (:chunked framing) (pos? clen))
                                          (stream-body? opts req0))]
                            (cond
@@ -947,7 +952,9 @@
   listener answering 301 to https; run-server's handle gains :redirect-port),
   :access-log (F.18: a fn of one entry map, called after each response
   plumeria writes, rejects included; see plumeria.log for the keys and
-  print-log, a one-line formatter; one that throws is ignored), :async? (F.13b: true calls Ring's (handler req respond raise); respond and
+  print-log, which writes common-log lines from one agent; the fn runs on
+  the connection's fiber, so like a handler it must not block; one that
+  throws is ignored), :async? (F.13b: true calls Ring's (handler req respond raise); respond and
   raise may be called from any thread, the first one counts, and a handler
   that calls neither for :async-timeout-ms, default 30000, gets 503 and
   :async-timeout), :run-as (H.17: {:user name-or-uid :group name-or-gid}; after every listener

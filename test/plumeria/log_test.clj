@@ -136,6 +136,53 @@
   (is (= "1.2.3.4 - - [08/Nov/2026:01:02:03 +0000] \"-\" 400 10 \"-\" \"-\""
          (log/common-log-line {:remote-addr "1.2.3.4" :status 400 :bytes 10 :time-ms 1794099723000}))))
 
+
+;; ---- review fixes (F.18 final review) -------------------------------------------
+
+(deftest the-log-line-cannot-be-forged
+  (let [line (log/common-log-line {:remote-addr "1.2.3.4" :request-method :get :uri "/a\\\" X" :protocol "HTTP/1.1"
+                                   :status 200 :bytes 1 :referer "x\\" :user-agent "\u001b[31mevil\u007f"
+                                   :time-ms 0})]
+    (is (str/includes? line "\"GET /a\\\\\\\" X HTTP/1.1\""))
+    (is (str/includes? line "\"x\\\\\""))
+    (is (str/includes? line "\"\\x1b[31mevil\\x7f\""))
+    (is (not-any? #(or (< (int %) 32) (= 127 (int %))) line))))
+
+(deftest print-log-lines-stay-whole
+  (let [w (java.io.StringWriter.)
+        entry (fn [i] {:remote-addr "127.0.0.1" :request-method :get :uri (str "/" (apply str (repeat 60 (char (+ 65 i)))))
+                       :protocol "HTTP/1.1" :status 200 :bytes 1 :time-ms 0})]
+    (binding [*out* w]
+      (let [fs (doall (for [i (range 8)] (future (dotimes [_ 300] (log/print-log (entry i))))))]
+        (run! deref fs)
+        (log/await-log)))
+    (let [lines (str/split-lines (str w))]
+      (is (= 2400 (count lines)))
+      (is (every? #(re-matches #"127\.0\.0\.1 - - \[.*\] \"GET /([A-H])\1{59} HTTP/1\.1\" 200 1 \"-\" \"-\"" %) lines)))))
+
+(deftest a-framing-reject-keeps-its-request-line
+  (let [[h log] (serve app)]
+    (try
+      (let [[s in] (client/open (:port h))]
+        (client/send! s "POST /te HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n")
+        (client/read-response in)
+        (client/close s))
+      (is (wait-for #(seq @log) 2000))
+      (is (= [:post "/te" 400] ((juxt :request-method :uri :status) (first @log))))
+      (finally ((:stop h))))))
+
+(deftest bytes-count-only-what-went-out
+  (let [big (byte-array (* 16 1024 1024))
+        [h log] (serve (fn [_] {:status 200 :body big}) {:write-ms 300})]
+    (try
+      (let [[s in] (client/open (:port h))]
+        (client/send! s "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        (client/read-head in)
+        (client/close s))                                   ; gone after the head
+      (is (wait-for #(seq @log) 5000))
+      (is (< (:bytes (first @log)) (alength big)) (str (:bytes (first @log))))
+      (finally ((:stop h))))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.log-test)]
   (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))
