@@ -2,6 +2,7 @@
   "P2.T2 gate: File, InputStream, byte[] and seq response bodies on the wire."
   (:require [clojure.test :refer [deftest is run-tests]]
             [plumeria.core :as http]
+            [plumeria.write :as write]
             [plumeria.test-client :as client]
             [clojure.string :as str])
   (:import (java.net Socket)))
@@ -14,7 +15,7 @@
 (deftest pump-sends-exactly-n-bytes
   (let [sent (atom [])
         in   (java.io.ByteArrayInputStream. (byte-array (map unchecked-byte (range 200))))]
-    (is (true? (#'http/pump! (collecting-send sent) in 200)))
+    (is (true? (#'write/pump! (collecting-send sent) in 200)))
     (is (= (vec (map unchecked-byte (range 200))) (vec (apply concat @sent))))))
 
 (deftest pump-spans-slices-byte-exact
@@ -23,13 +24,13 @@
   (let [n    (+ (* 2 65536) 1000)
         src  (byte-array (map #(unchecked-byte (mod % 251)) (range n)))
         sent (atom [])]
-    (is (true? (#'http/pump! (collecting-send sent) (java.io.ByteArrayInputStream. src) n)))
+    (is (true? (#'write/pump! (collecting-send sent) (java.io.ByteArrayInputStream. src) n)))
     (is (= 3 (count @sent)))
     (is (= (vec src) (vec (apply concat @sent))))))
 
 (deftest pump-short-stream-is-false
   ;; the file held fewer bytes than the Content-Length already sent
-  (is (false? (#'http/pump! (collecting-send (atom [])) (java.io.ByteArrayInputStream. (byte-array 10)) 20))))
+  (is (false? (#'write/pump! (collecting-send (atom [])) (java.io.ByteArrayInputStream. (byte-array 10)) 20))))
 
 (deftest pump-read-failure-is-false-not-a-throw
   ;; an IOException mid-file (EIO, a vanished NFS mount) must close the
@@ -42,11 +43,11 @@
                                      (do (aset ^bytes b off (byte 65)) 1)
                                      (throw (java.io.IOException. "EIO"))))))
         sent  (atom [])]
-    (is (false? (#'http/pump! (collecting-send sent) in 10)))
+    (is (false? (#'write/pump! (collecting-send sent) in 10)))
     (is (= [[65]] @sent))))                                ; the byte before the failure went out
 
 (deftest pump-stops-when-send-fails
-  (is (false? (#'http/pump! (fn [_] false) (java.io.ByteArrayInputStream. (byte-array 10)) 10))))
+  (is (false? (#'write/pump! (fn [_] false) (java.io.ByteArrayInputStream. (byte-array 10)) 10))))
 (def ^:const FILE-LEN 200001)
 
 (def ^:private tmp-file
