@@ -1,7 +1,7 @@
 (ns plumeria.write
   "Response writing: render a Ring response and send it through a
   connection's send! fn (a (fn [bytes]) answering true/false, see
-  plumeria.core's deadline writer). write-response! picks the writer by body
+  plumeria.connection's deadline writer). write-response! picks the writer by body
   kind: write-resp! for a buffered body, the chunked (or, for HTTP/1.0,
   close-delimited) stream writer for an InputStream, a seq or a :stream fn,
   and the file transfer for a java.io.File or response/file-range, whose
@@ -102,7 +102,7 @@
     (send-head! send! head (head-only? resp head?) #(stream-chunks! send! (:stream resp) chunked? report))
     false))
 
-;; Bytes per write slice (see the write deadline notes in plumeria.core) and per
+;; Bytes per write slice (see the write deadline notes in plumeria.connection) and per
 ;; file read.
 (def ^:const WRITE-SLICE 65536)
 

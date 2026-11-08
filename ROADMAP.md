@@ -496,6 +496,29 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   keep-alive against 68-71k for the JVM references on that run, and
   31.8k / 29.1k against 58-70k on 2026-11-05.
 
+## Code quality
+
+- [x] **`Q.1` · core.clj split by the metrics report.** (done 2026-11-09)
+  `bb metrics` (jolt-metrics v0.2.2) put `src/plumeria/core.clj` at the top
+  of its queue: risk 1.0, 653 source lines, ten queued functions, with
+  `serve-connection` at CC 35, cognitive 115, nesting 9 over 108 lines.
+  First the ten were flattened in place: one request became named steps
+  (read the head, streamed or buffered, read the body, run the handler,
+  answer), each answering a value or a rejection, which is data written in
+  one place; the writers took an option map; the file transfer, the async
+  path, the drain, the accept loop and the stop got named steps. Then the
+  namespace split into `plumeria.write` (163 source lines),
+  `plumeria.connection` (357) and `plumeria.server` (263), with
+  `plumeria.core` (37) left as the public API, unchanged. None of the four
+  has a critical finding; three warnings are left on purpose
+  (`write-resp!`'s fifth parameter, `pump!` and `deadline-writer`'s
+  nesting). Nothing a user can see changed: `reject_test` pins every
+  rejection's wire bytes and the connection's cleanup on an `Error`, added
+  before any code moved. `ab -k` `/plaintext`, six interleaved rounds against
+  `main` on jolt v0.8.24: 0.98 / 1.00 of `main`'s median (c=10 / c=100)
+  after the flattening, 1.04 / 1.09 after the split, inside the host's
+  round-to-round spread either way.
+
 ## Bigger track — the actor kernel (Layer B)
 
 The HTTP server is a plain fiber-per-connection with **no supervisor**. The

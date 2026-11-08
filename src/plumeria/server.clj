@@ -113,7 +113,7 @@
 
 (defn- idle?
   "Whether a connection is waiting for its next request: the window is armed
-  (see arm-window!) and no byte of a request has arrived."
+  (see plumeria.connection's arm-window!) and no byte of a request has arrived."
   [{:keys [window]}]
   (let [w @window] (boolean (and w (nil? (:started-at w))))))
 
