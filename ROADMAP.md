@@ -441,8 +441,10 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   app adds),
   spooling files to temp files as they arrive. RFC 2046 boundaries only (a
   long one made the parser's search cost ~27 s per 512 KiB), limits on files,
-  fields and parts, both arities. Upstream follow-up: the parser's boundary
-  search is naive (~1 s per MB at a 70-char adversarial boundary).
+  fields and parts, both arities. Upstream: the parser's boundary search is
+  naive (~1.1 s per MiB at a 70-char adversarial boundary), filed as
+  jolt-lang/multipart#2 with the fix in #3 (linear, 28 ms per MiB). Once it
+  is released, move the `:test` pin and drop the README's upload caveat.
 - [x] **`F.18` · Request logging and metrics.** (done 2026-11-08)
   `:access-log` (one entry per response written, core's rejects included,
   read off the connection's `send!`), `plumeria.log` (NCSA combined lines,
