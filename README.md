@@ -425,9 +425,19 @@ the handler has answered**, so copy one to keep it (Ring keeps them an hour).
 A malformed body, one missing its closing delimiter, or a boundary over
 RFC 2046's 70 characters is 400; a charset this runtime doesn't know is
 skipped for the next choice. The request body is plumeria's buffered one
-(capped by `:max-body`, 10 MiB) unless the server streams it: for large
-uploads, pass `:stream-body` (true, or a predicate on the request) and the
-parts are read from the socket as they're parsed. Both Ring arities.
+(capped by `:max-body`, 10 MiB) unless the server streams it with
+`:stream-body` (true, or a predicate on the request), and then the parts are
+read from the socket as they're parsed. Both Ring arities.
+
+**Keep upload limits tight on a public server.** jolt-lang/multipart v0.1.1
+searches for the boundary naively, so a client that shapes the body around
+its own 70-character boundary costs about a second of CPU per MiB
+([jolt-lang/multipart#2](https://github.com/jolt-lang/multipart/issues/2)).
+That's around 11 s at the buffered 10 MiB cap, and the 1 GiB
+`:max-stream-body` would allow far more, so leave `:stream-body` off for
+upload routes, or lower `:max-stream-body`, until the fix
+([#3](https://github.com/jolt-lang/multipart/pull/3), linear time) is
+released.
 
 ### WebSocket
 
@@ -700,6 +710,8 @@ predicate on the request map without `:body` such as
 `(fn [req] (= "/upload" (:uri req)))`, and a request it picks gets a `:body`
 `InputStream` that reads from the socket as the handler consumes it, for
 Content-Length and chunked bodies alike, so an upload is never held in memory.
+A multipart upload streamed this way has a CPU caveat on a public server,
+see [Multipart uploads](#multipart-uploads).
 Such a body has its own limits: `:max-stream-body` (default 1 GiB; a larger
 `Content-Length` gets `413` before the handler runs) and `:body-read-ms`
 (default 30 s), how long one read may wait for bytes. The `100 Continue` goes
