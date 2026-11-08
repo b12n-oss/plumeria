@@ -115,7 +115,7 @@
   "The header block for `resp` (`length` as response/render-head takes it), or
   nil once rendering threw: that is reported as :render-failed and the
   500/close fallback goes out instead."
-  [send! resp connection length report]
+  [send! resp length {:keys [connection report]}]
   (try (response/render-head resp connection length)
        (catch Exception e
          (report :render-failed {:throwable e})
@@ -123,12 +123,12 @@
          nil)))
 
 (defn- send-head!
-  "Send the rendered `head`, then, unless the response is headers only, call
-  `body!` (a no-arg fn answering true/false). Answers whether every send
+  "Send the rendered `head`, then, unless the response is `headers-only?`,
+  call `body!` (a no-arg fn answering true/false). Answers whether every send
   succeeded."
-  [send! resp ^String head head? body!]
+  [send! ^String head headers-only? body!]
   (let [sent (send! (.getBytes head "UTF-8"))]
-    (cond (head-only? resp head?) sent
+    (cond headers-only? sent
           (not sent) false
           :else (body!))))
 
@@ -171,9 +171,9 @@
   raw bytes with no terminator, and the caller closes the connection to end
   the body. Such a client can't tell a stream cut short by a throw from a
   complete one; HTTP/1.0 has no way to say so."
-  [send! resp {:keys [connection head? chunked? report]}]
-  (if-let [head (render-head-or-500 send! resp connection (if chunked? :chunked :close) report)]
-    (send-head! send! resp head head? #(stream-chunks! send! (:stream resp) chunked? report))
+  [send! resp {:keys [head? chunked? report] :as opts}]
+  (if-let [head (render-head-or-500 send! resp (if chunked? :chunked :close) opts)]
+    (send-head! send! head (head-only? resp head?) #(stream-chunks! send! (:stream resp) chunked? report))
     false))
 
 ;; Bytes per write slice (see the write deadline notes below) and per file read.
@@ -230,6 +230,15 @@
     (System/arraycopy buf 0 out 0 r)
     out))
 
+(defn- put-read!
+  "Put what a read answered on `ch`: a slice of `buf` (answers whether the
+  consumer took it), or ::short for 0 / {::failed e} for a throwable (false)."
+  [ch buf r]
+  (cond
+    (instance? Throwable r) (do (a/>!! ch {::failed r}) false)
+    (pos? r) (a/>!! ch (slice-of buf r))
+    :else (do (a/>!! ch ::short) false)))
+
 (defn- pump-slices!
   "Put `n` bytes of `in` on `ch`, WRITE-SLICE at a time; a short file puts
   ::short, a read error {::failed e}. Stops when the consumer refuses a put."
@@ -239,10 +248,7 @@
       (when (pos? left)
         (let [r (try (read-slice in buf (min WRITE-SLICE left))
                      (catch java.io.IOException e e))]
-          (cond
-            (instance? Throwable r) (a/>!! ch {::failed r})
-            (pos? r) (when (a/>!! ch (slice-of buf r)) (recur (- left r)))
-            :else (a/>!! ch ::short)))))))
+          (when (put-read! ch buf r) (recur (- left r))))))))
 
 (defn- produce-slices!
   "The producer's body once `in` is open: seek to `offset`, put ::opened, then
@@ -285,7 +291,7 @@
 (defn- open-file!
   "Start the transfer and wait for the file to open: answers the channel, or
   nil after reporting :file-failed (the channel, if any, closed)."
-  [pool f offset n report]
+  [pool [f offset n] report]
   (let [ch    (try (open-slices! pool f offset n)
                    (catch Exception e (report :file-failed {:throwable e :file f}) nil))
         first (when ch (a/<!! ch))]
@@ -298,7 +304,7 @@
 (defn- send-slices!
   "Send the `n` bytes the producer puts on `ch`. Answers true once all went;
   false on a failed send, a short file, or a read error (reported)."
-  [send! ch n report f]
+  [send! ch [f _ n] report]
   (loop [sent 0]
     (if (>= sent n)
       true
@@ -318,13 +324,13 @@
   promised (a short or failed read leaves the response short, so the caller
   must close). A HEAD request or a bodyless status sends the head alone.
   `opts`: {:connection :head? :report :pool}."
-  [send! resp {:keys [connection head? report pool]}]
-  (let [[f offset n] (file-extent (:body resp))]
-    (if-let [ch (open-file! pool f offset n report)]
+  [send! resp {:keys [head? report pool] :as opts}]
+  (let [[_ _ n :as extent] (file-extent (:body resp))]
+    (if-let [ch (open-file! pool extent report)]
       ;; a closed channel refuses the producer's next put, which stops it
       (try
-        (if-let [head (render-head-or-500 send! resp connection n report)]
-          (send-head! send! resp head head? #(send-slices! send! ch n report f))
+        (if-let [head (render-head-or-500 send! resp n opts)]
+          (send-head! send! head (head-only? resp head?) #(send-slices! send! ch extent report))
           false)
         (finally (a/close! ch)))
       (do (write-resp! send! {:status 500 :body "error"} "close") false))))
@@ -432,26 +438,35 @@
   {:requests (atom 0) :websockets (atom 0)
    :responses (atom {:1xx 0 :2xx 0 :3xx 0 :4xx 0 :5xx 0})})
 
+(defn- count-response!
+  "Count a response with `status` into the server's stats."
+  [stats status]
+  (swap! (:requests stats) inc)
+  (swap! (:responses stats) update
+         (case (quot status 100) 1 :1xx 2 :2xx 3 :3xx 4 :4xx :5xx) (fnil inc 0)))
+
+(defn- log-entry
+  "The access-log entry for one response (see plumeria.log for the keys)."
+  [{:keys [status bytes req t0]} client]
+  (cond-> {:request-method (:request-method req) :uri (:uri req)
+           :query-string (:query-string req) :protocol (:protocol req)
+           :status status :bytes bytes
+           :duration-ms (when t0 (- (conn/now-ms) t0))
+           :remote-addr (or (:remote-addr req) (socket/remote-addr client))
+           :user-agent (get-in req [:headers "user-agent"])
+           :referer (get-in req [:headers "referer"])
+           :time-ms (System/currentTimeMillis)}
+    (= 101 status) (assoc :websocket? true)))
+
 (defn- flush-log!
   "Write the entry for the response `meter` saw, if any, and reset it."
   [meter client opts {:keys [stats]}]
-  (let [[{:keys [status bytes req t0]} _] (swap-vals! meter (constantly {:bytes 0}))]
-    (when status
-      (swap! (:requests stats) inc)
-      (swap! (:responses stats) update
-             (case (quot status 100) 1 :1xx 2 :2xx 3 :3xx 4 :4xx :5xx) (fnil inc 0))
+  (let [[seen _] (swap-vals! meter (constantly {:bytes 0}))]
+    (when-let [status (:status seen)]
+      (count-response! stats status)
       (when-let [f (:access-log opts)]
-        (try
-          (f (cond-> {:request-method (:request-method req) :uri (:uri req)
-                      :query-string (:query-string req) :protocol (:protocol req)
-                      :status status :bytes bytes
-                      :duration-ms (when t0 (- (conn/now-ms) t0))
-                      :remote-addr (or (:remote-addr req) (socket/remote-addr client))
-                      :user-agent (get-in req [:headers "user-agent"])
-                      :referer (get-in req [:headers "referer"])
-                      :time-ms (System/currentTimeMillis)}
-               (= 101 status) (assoc :websocket? true)))
-          (catch Throwable _ nil))))))
+        (try (f (log-entry seen client))
+             (catch Throwable _ nil))))))
 
 (defn- metered
   "send! that counts into `meter` and takes the status from a status line."
@@ -479,45 +494,59 @@
           :plumeria/file-pool (::file-pool opts))
    {:ranges (::proxy-ranges opts)}))
 
+(defn- report-dropped-headers!
+  "Report each response header render-bytes will drop (H.11). A bad :headers
+  is render-failed's to report, so a throw here is ignored."
+  [report resp]
+  (doseq [h (try (when (map? resp) (response/dropped-headers (:headers resp)))
+                 (catch Exception _ nil))]
+    (report :header-dropped {:header h})))
+
+(defn- keep-connection?
+  "Whether the connection stays open after `resp` (whose body is of `kind`).
+  `body-keep?` false (a streamed body left unread or failed) forces close."
+  [resp kind chunked? {:keys [parsed connection opts served stopping body-keep?]
+                       :or {body-keep? true}}]
+  (and body-keep?
+       (not (::close? resp))     ; an async timeout (F.13b)
+       (not @stopping)            ; a draining server closes after this response
+       ;; a File has a Content-Length, so it is not "streaming"; a stream
+       ;; without chunked coding ends by closing (F.2b)
+       (or chunked? (not (or (some? (:stream resp)) (= :stream kind))))
+       (keep-alive? parsed connection opts (inc served))))
+
+(defn- write-response!
+  "Write `resp` by its body `kind` with the writer for it. `wopts`:
+  {:connection :head? :chunked? :report :pool}. An InputStream body is closed
+  on every path (HEAD, 204, failure)."
+  [send! resp kind {:keys [connection head? report] :as wopts}]
+  (let [body (:body resp)]
+    (try
+      (cond
+        (:stream resp)   (write-stream! send! resp wopts)
+        (= :stream kind) (write-stream! send! (assoc resp :stream (response/body-writer body)) wopts)
+        (= :file kind)   (write-file! send! resp wopts)
+        :else            (write-resp! send! resp connection head? report))
+      (finally (response/close-body! body)))))
+
 (defn- respond!
   "Write the handler's response `resp` to `req`, and answer whether the
   connection stays open for another request. `body-keep?` false (a streamed
   body left unread or failed) forces Connection: close."
-  [send! req resp {:keys [parsed connection opts served stopping head? body-keep?]
-                   :or {body-keep? true}}]
+  [send! req resp {:keys [parsed opts head?] :as ropts}]
   (if (and (map? resp) (contains? resp :ring.websocket/listener))
     ;; a listener on a streamed request: a body means it isn't a handshake
     (do (write-resp! send! {:status 400 :body "bad request"} "close" head?) false)
-  (let [report  (fn [type m] (report! opts (assoc m :type type :request req)))
-        _       (doseq [h (try (when (map? resp) (response/dropped-headers (:headers resp)))
-                               (catch Exception _ nil))]   ; a bad :headers is render-failed's to report
-                  (report :header-dropped {:header h}))
-        ;; only HTTP/1.1 has chunked coding; any other
-        ;; version gets a stream ended by closing (F.2b)
-        chunked (= "HTTP/1.1" (:protocol parsed))
-        body    (:body resp)
-        kind    (response/body-kind body)
-        ;; a File has a Content-Length, so it is not "streaming"
-        streaming? (or (some? (:stream resp)) (= :stream kind))
-        keep    (and body-keep?
-                     (not (::close? resp))     ; an async timeout (F.13b)
-                     (not @stopping)            ; a draining server closes after this response
-                     (or chunked (not streaming?))
-                     (keep-alive? parsed connection opts (inc served)))
-        conn-v  (if keep "keep-alive" "close")
-        sent-ok (try
-                  (cond
-                    (:stream resp) (write-stream! send! resp {:connection conn-v :head? head?
-                                                              :chunked? chunked :report report})
-                    (= :stream kind) (write-stream! send! (assoc resp :stream (response/body-writer body))
-                                                    {:connection conn-v :head? head?
-                                                     :chunked? chunked :report report})
-                    (= :file kind) (write-file! send! resp {:connection conn-v :head? head? :report report
-                                                            :pool (::file-pool opts)})
-                    :else (write-resp! send! resp conn-v head? report))
-                  ;; an InputStream is closed on every path (HEAD, 204, failure)
-                  (finally (response/close-body! body)))]
-    (and keep sent-ok))))
+    (let [report  (fn [type m] (report! opts (assoc m :type type :request req)))
+          _       (report-dropped-headers! report resp)
+          ;; only HTTP/1.1 has chunked coding
+          chunked (= "HTTP/1.1" (:protocol parsed))
+          kind    (response/body-kind (:body resp))
+          keep    (keep-connection? resp kind chunked ropts)
+          sent-ok (write-response! send! resp kind
+                                   {:connection (if keep "keep-alive" "close") :head? head?
+                                    :chunked? chunked :report report :pool (::file-pool opts)})]
+      (and keep sent-ok))))
 
 ;; ---- async handlers (F.13b) -------------------------------------------------
 (defn- as-ex
@@ -527,19 +556,27 @@
     e
     (ex-info "async handler raised" {:raised e} (when (instance? Throwable e) e))))
 
-(defn- answer-fns
-  "Ring's [respond raise] for one async call, both delivering to `p`. Only the
-  first answer counts; a later one is still accounted for: its body is closed,
-  its error reported."
+(defn- close-late-body!
+  "Close the body of a response that came too late to be written."
+  [resp]
+  (when (map? resp)
+    (try (response/close-body! (:body resp)) (catch Throwable _ nil))))
+
+(defn- respond-fn
+  "Ring's respond for one async call: delivers to `p`; a late response's body
+  is closed."
+  [p]
+  (fn respond [resp]
+    (when-not (deliver p {:resp resp}) (close-late-body! resp))
+    nil))
+
+(defn- raise-fn
+  "Ring's raise for one async call: delivers to `p`; a late error is reported."
   [p req opts]
-  [(fn respond [resp]
-     (when-not (deliver p {:resp resp})
-       (when (map? resp) (try (response/close-body! (:body resp)) (catch Throwable _ nil))))
-     nil)
-   (fn raise [e]
-     (when-not (deliver p {:threw e})
-       (report! opts {:type :handler-threw :throwable (as-ex e) :request req}))
-     nil)])
+  (fn raise [e]
+    (when-not (deliver p {:threw e})
+      (report! opts {:type :handler-threw :throwable (as-ex e) :request req}))
+    nil))
 
 (defn- async-result
   "The response for the first answer `r`: rethrow a raise, 503 past the timeout."
@@ -554,8 +591,10 @@
   "Ring's (handler req respond raise), waiting (parked) for the first of respond
   and raise for at most :async-timeout-ms."
   [handler req opts]
-  (let [p               (promise)
-        [respond raise] (answer-fns p req opts)]
+  ;; only the first answer counts; a later one is still accounted for
+  (let [p       (promise)
+        respond (respond-fn p)
+        raise   (raise-fn p req opts)]
     (try (handler req respond raise)
          (catch Exception e (raise e)))
     (deref p (:async-timeout-ms opts) nil)
@@ -830,7 +869,7 @@
   "Serve `entry`'s client on its own fiber. `entry` ({:client :window
   :write-until}) is the connection's registry entry under `id` in the
   server's :conns; the fiber removes it on the way out."
-  [id entry handler opts server]
+  [id entry {:keys [handler opts server]}]
   (fib/spawn
    (fn []
      (let [{:keys [client window] :as ctx} (connection-ctx entry handler opts server)
@@ -870,17 +909,22 @@
   [{:keys [window]}]
   (let [w @window] (boolean (and w (nil? (:started-at w))))))
 
+(defn- tell-going-away!
+  "Send websocket `w` a 1001 close on a fiber of its own, since a close frame
+  can park behind a peer that isn't reading."
+  [w]
+  (fib/spawn (fn [] (try ((requiring-resolve 'plumeria.websocket/close!) w 1001 "going away")
+                         (catch Throwable _ nil)))))
+
 (defn- tell-websockets!
   "Tell every open websocket not yet in `told` (an atom of ids) that the
-  server is going away (F.6), on a fiber each, since a close frame can park
-  behind a peer that isn't reading."
+  server is going away (F.6)."
   [conns told]
-  (doseq [[id e] @conns]
-    (when-let [w (some-> (:ws e) deref)]
-      (when-not (@told id)
-        (swap! told conj id)
-        (fib/spawn (fn [] (try ((requiring-resolve 'plumeria.websocket/close!) w 1001 "going away")
-                               (catch Throwable _ nil))))))))
+  (doseq [[id e] @conns
+          :let  [w (some-> (:ws e) deref)]
+          :when (and w (not (@told id)))]
+    (swap! told conj id)
+    (tell-going-away! w)))
 
 (defn- close-idle!
   "Close every connection waiting for its next request."
@@ -913,39 +957,51 @@
         (>= (conn/now-ms) deadline) (do (close-all! conns) false)
         :else (do (Thread/sleep 10) (recur))))))
 
+(defn- wrap-client
+  "The connection's client: the TLS wrap of `sock`, or `sock`. nil when the
+  wrap refused it."
+  [sock write-until opts]
+  (if-let [t (::tls opts)]
+    ((:wrap t) sock {:write-until write-until :write-ms (:write-ms opts)})
+    sock))
+
+(defn- register-and-serve!
+  "Register `client` under a fresh id and serve it on its own fiber."
+  [client write-until {:keys [ids server] :as acceptor}]
+  (let [id    (swap! ids inc)
+        entry {:client client :window (atom nil) :write-until write-until
+               :ws (atom nil)}
+        drop! (fn [] (swap! (:conns server) dissoc id)
+                (socket/close! client) (socket/release! client))]
+    ;; register, THEN check :stopping: a drain! that has already
+    ;; seen the registry empty and returned set :stopping first,
+    ;; so a connection accepted around it is closed here rather
+    ;; than served after stop! reported everything drained
+    (swap! (:conns server) assoc id entry)
+    (if @(:stopping server)
+      (drop!)
+      (try (serve-connection id entry acceptor)
+           (catch Exception _ (drop!))))))
+
 (defn- admit!
-  "Take an accepted `client`: refuse it past :max-connections, else register
-  it under a fresh id and serve it on its own fiber."
-  [sock ids handler opts server]
+  "Take an accepted `sock`: refuse it past :max-connections, else register
+  it under a fresh id and serve it on its own fiber. `acceptor`: {:ids
+  :handler :opts :server}."
+  [sock {:keys [opts server] :as acceptor}]
   (cond
     (>= (count @(:conns server)) (:max-connections opts))
     ;; no plaintext 503 on a TLS port: the client would read garbage
     (if (::tls opts) (socket/close! sock) (refuse! sock))
     ;; checked before wrapping too: once stop! has begun, a TLS socket must not
-    ;; take a new SSL (the check after registering below stays for plaintext)
+    ;; take a new SSL (the check after registering stays for plaintext)
     (and (::tls opts) @(:stopping server))
     (socket/close! sock)
     :else
     (let [write-until (atom nil)
-          client (if-let [t (::tls opts)]
-                   ((:wrap t) sock {:write-until write-until :write-ms (:write-ms opts)})
-                   sock)]
-     (if (nil? client)
-      (socket/close! sock)
-     (let [id    (swap! ids inc)
-          entry {:client client :window (atom nil) :write-until write-until
-                 :ws (atom nil)}
-          drop! (fn [] (swap! (:conns server) dissoc id)
-                  (socket/close! client) (socket/release! client))]
-      ;; register, THEN check :stopping: a drain! that has already
-      ;; seen the registry empty and returned set :stopping first,
-      ;; so a connection accepted around it is closed here rather
-      ;; than served after stop! reported everything drained
-      (swap! (:conns server) assoc id entry)
-      (if @(:stopping server)
-        (drop!)
-        (try (serve-connection id entry handler opts server)
-             (catch Exception _ (drop!)))))))))
+          client      (wrap-client sock write-until opts)]
+      (if (nil? client)
+        (socket/close! sock)
+        (register-and-serve! client write-until acceptor)))))
 
 (def ^:private accepting
   "How many accept loops are running (H.17's tests check that none starts
@@ -954,20 +1010,25 @@
 
 (defn accepting-count [] @accepting)
 
+(defn- with-defaults
+  "`opts` with every option default filled in."
+  [opts]
+  (-> (merge {:host HOST :max-head MAX-HEAD :max-body MAX-BODY :idle-ms IDLE-MS
+              :request-ms REQUEST-MS :max-requests MAX-REQUESTS
+              :write-ms WRITE-MS :max-connections MAX-CONNECTIONS
+              :drain-ms DRAIN-MS :on-error default-on-error
+              :stream-body nil :max-stream-body MAX-STREAM-BODY
+              :body-read-ms BODY-READ-MS :trusted-proxies nil
+              :async? false :async-timeout-ms ASYNC-TIMEOUT-MS
+              :file-threads nil} opts)
+      (update :file-threads #(or % (default-file-threads)))))
+
 (defn- bind-one!
   "The first half of a server start: fill in the option defaults, parse
   :trusted-proxies, load :tls, and bind `port` on (:host opts). Accepts
   nothing yet. Answers {:ss :opts :tls}; unbind! undoes it."
   [port opts]
-  (let [opts   (merge {:host HOST :max-head MAX-HEAD :max-body MAX-BODY :idle-ms IDLE-MS
-                       :request-ms REQUEST-MS :max-requests MAX-REQUESTS
-                       :write-ms WRITE-MS :max-connections MAX-CONNECTIONS
-                       :drain-ms DRAIN-MS :on-error default-on-error
-                       :stream-body nil :max-stream-body MAX-STREAM-BODY
-                       :body-read-ms BODY-READ-MS :trusted-proxies nil
-                       :async? false :async-timeout-ms ASYNC-TIMEOUT-MS
-                       :file-threads nil} opts)
-        opts   (update opts :file-threads #(or % (default-file-threads)))
+  (let [opts   (with-defaults opts)
         ;; parsed before binding, so a bad entry throws with no port taken
         opts   (assoc opts ::proxy-ranges (proxy/trusted-ranges (:trusted-proxies opts)))
         ;; certificates are loaded and checked before binding too (F.7); the
@@ -988,62 +1049,122 @@
   (try (socket/close! ss) (catch Throwable _ nil))
   (when tls (try ((:stop tls)) (catch Throwable _ nil))))
 
+(defn- accept-loop!
+  "Accept on `ss` until the listener closes, admitting each connection; out of
+  fds, or a connection aborted before we took it, waits and retries rather
+  than ending the loop (H.14). The pending connection stays in the kernel
+  backlog until an accept succeeds."
+  [ss {:keys [opts] :as acceptor}]
+  (fib/spawn
+   (fn []
+     (try
+       (loop [backoff ACCEPT-BACKOFF-MS]
+         (let [client (socket/accept! ss)]
+           (cond
+             (nil? client) nil               ; the listener closed: stop! ran
+             (= :failed client)
+             (do (report! opts {:type :accept-failed :backoff-ms backoff})
+                 (Thread/sleep backoff)
+                 (recur (min ACCEPT-BACKOFF-MAX-MS (* 2 backoff))))
+             :else
+             (do (admit! client acceptor)
+                 (recur ACCEPT-BACKOFF-MS)))))
+       (finally (swap! accepting dec))))))
+
+(defn- stats-fn
+  "The handle's :stats fn over the server's counters (F.18)."
+  [server]
+  (fn [] {:connections (count @(:conns server))
+          :websockets  @(:websockets (:stats server))
+          :requests    @(:requests (:stats server))
+          :responses   @(:responses (:stats server))}))
+
+(defn- free-tls-when-gone!
+  "drain! closed every socket, but a fiber still in a handshake or a read uses
+  its SSL until its finally releases it; the contexts are freed only once
+  every connection is gone (a handler that outlives the drain leaves them
+  allocated)."
+  [tls server]
+  (let [end (+ (conn/now-ms) STOP-WAIT-MS)]
+    (loop []
+      (when (and (seq @(:conns server)) (< (conn/now-ms) end))
+        (Thread/sleep 5) (recur))))
+  (when (empty? @(:conns server)) ((:stop tls))))
+
+(defn- stop-fn
+  "The handle's (stop!) / (stop! drain-ms) for a listener bind-one! bound."
+  [{:keys [ss opts tls]} server pool]
+  (fn stop!
+    ([] (stop! (:drain-ms opts)))
+    ([drain-ms] (let [drained (drain! ss server drain-ms)]
+                  ;; returns at once; a producer stuck in a read ends
+                  ;; when the read returns and its put is refused
+                  (fib/shutdown! pool)
+                  (when tls (free-tls-when-gone! tls server))
+                  drained))))
+
 (defn- serve-one!
   "The second half: start the disk pool, the reaper and the accept loop on a
   listener bind-one! bound, serving each connection with `handler` on its own
   fiber. Answers the server handle {:port <bound port> :host <interface>
   :stop <stop fn>}; http-listen hands out the :stop alone, run-server the
   whole handle."
-  [{:keys [ss opts tls]} handler]
+  [{:keys [ss opts] :as bound} handler]
   (let [;; made once the port is bound, so a failed bind leaves no threads
         pool   (fib/pool {:name :plumeria-file :size (:file-threads opts)})
         opts   (assoc opts ::file-pool pool)
-        server {:conns (atom {}) :stopping (atom false) :stats (new-stats)}
-        ids    (atom 0)]
+        server {:conns (atom {}) :stopping (atom false) :stats (new-stats)}]
     (start-reaper! server opts)
     (swap! accepting inc)
-    (fib/spawn
-     (fn []
-       (try
-         (loop [backoff ACCEPT-BACKOFF-MS]
-           (let [client (socket/accept! ss)]
-             (cond
-               (nil? client) nil               ; the listener closed: stop! ran
-               ;; out of fds, or a connection aborted before we took it: wait and
-               ;; retry rather than end the loop (H.14). The pending connection
-               ;; stays in the kernel backlog until an accept succeeds.
-               (= :failed client)
-               (do (report! opts {:type :accept-failed :backoff-ms backoff})
-                   (Thread/sleep backoff)
-                   (recur (min ACCEPT-BACKOFF-MAX-MS (* 2 backoff))))
-               :else
-               (do (admit! client ids handler opts server)
-                   (recur ACCEPT-BACKOFF-MS)))))
-         (finally (swap! accepting dec)))))
-    {:port (socket/bound-port ss)
-     :host (:host opts)
-     :stats (fn [] {:connections (count @(:conns server))
-                    :websockets  @(:websockets (:stats server))
-                    :requests    @(:requests (:stats server))
-                    :responses   @(:responses (:stats server))})
-     :stop (fn stop!
-             ([] (stop! (:drain-ms opts)))
-             ([drain-ms] (let [drained (drain! ss server drain-ms)]
-                           ;; returns at once; a producer stuck in a read ends
-                           ;; when the read returns and its put is refused
-                           (fib/shutdown! pool)
-                           (when tls
-                             ;; drain! closed every socket, but a fiber still in
-                             ;; a handshake or a read uses its SSL until its
-                             ;; finally releases it; the contexts are freed only
-                             ;; once every connection is gone (a handler that
-                             ;; outlives the drain leaves them allocated)
-                             (let [end (+ (conn/now-ms) STOP-WAIT-MS)]
-                               (loop []
-                                 (when (and (seq @(:conns server)) (< (conn/now-ms) end))
-                                   (Thread/sleep 5) (recur))))
-                             (when (empty? @(:conns server)) ((:stop tls))))
-                           drained)))}))
+    (accept-loop! ss {:ids (atom 0) :handler handler :opts opts :server server})
+    {:port  (socket/bound-port ss)
+     :host  (:host opts)
+     :stats (stats-fn server)
+     :stop  (stop-fn bound server pool)}))
+
+(defn- bind-listeners!
+  "Bind the server on `port` and, with :redirect-http `rd`, the plain
+  listener; a failed second bind unbinds the first. Answers [main red]."
+  [port opts rd]
+  (let [main (bind-one! port opts)
+        red  (when rd
+               (try (bind-one! (get rd :port 80) (dissoc opts :tls))
+                    (catch Throwable e (unbind! main) (throw e))))]
+    [main red]))
+
+(defn- drop-privileges!
+  "With a :run-as `target`, become it after the last bind (H.17); a throw
+  unbinds every listener in `bound`."
+  [target drop-f main bound]
+  (try
+    (when target
+      (drop-f target)
+      ;; the new user may not be able to read the PEM files: then reload
+      ;; turns itself off, with one :tls-reload-disabled event
+      (when-let [tls (:tls main)]
+        ((requiring-resolve 'plumeria.tls/after-drop!) tls)))
+    (catch Throwable e
+      (run! unbind! bound)
+      (throw e))))
+
+(defn- serve-redirect!
+  "Serve the :redirect-http listener `red` beside the running `main-h`: the
+  handle gains :redirect-port, and its :stop stops the redirect listener,
+  then the TLS server."
+  [main-h red rd opts]
+  (let [red-h (try (serve-one! red (https/redirect-handler
+                                    {:https-port (or (:https-port rd) (:port main-h))}))
+                   (catch Throwable e
+                     ((:stop main-h) 0)
+                     (unbind! red)
+                     (throw e)))]
+    (assoc main-h
+           :redirect-port (:port red-h)
+           :stop (fn stop!
+                   ([] (stop! (get opts :drain-ms DRAIN-MS)))
+                   ([drain-ms] (let [a ((:stop red-h) drain-ms)
+                                     b ((:stop main-h) drain-ms)]
+                                 (and a b)))))))
 
 (defn- start-server!
   "Bind every listener, drop privileges, then serve (H.17). The listeners are
@@ -1054,50 +1175,23 @@
   drop is checked, and only then does any accept loop start. A :run-as that
   can't work (not root, not already the target) throws before any bind. A
   throw at any point after a bind, serving included, closes every listener
-  bound so far and frees the TLS contexts. ::drop-fn is a test seam, not API. The handle gains :redirect-port, and its :stop stops the redirect
-  listener, then the TLS server."
+  bound so far and frees the TLS contexts. ::drop-fn is a test seam, not API."
   [port handler opts]
-  (let [rd     (:redirect-http opts)
-        _      (when (and rd (not (:tls opts)))
-                 (throw (ex-info "plumeria: :redirect-http needs :tls" {})))
-        target (some-> (:run-as opts) privileges/resolve-run-as)
+  (let [rd         (:redirect-http opts)
+        _          (when (and rd (not (:tls opts)))
+                     (throw (ex-info "plumeria: :redirect-http needs :tls" {})))
+        target     (some-> (:run-as opts) privileges/resolve-run-as)
         ;; not root and not already the target: say so before binding, not
         ;; with a bind error on 443 or a moment's bind elsewhere
-        _      (some-> target privileges/assert-can-drop!)
-        drop-f (get opts ::drop-fn privileges/drop!)
-        opts   (dissoc opts :redirect-http :run-as ::drop-fn)
-        main   (bind-one! port opts)
-        red    (when rd
-                 (try (bind-one! (get rd :port 80) (dissoc opts :tls))
-                      (catch Throwable e (unbind! main) (throw e))))
-        bound  (filterv some? [main red])]
-    (try
-      (when target
-        (drop-f target)
-        ;; the new user may not be able to read the PEM files: then reload
-        ;; turns itself off, with one :tls-reload-disabled event
-        (when-let [tls (:tls main)]
-          ((requiring-resolve 'plumeria.tls/after-drop!) tls)))
-      (catch Throwable e
-        (run! unbind! bound)
-        (throw e)))
+        _          (some-> target privileges/assert-can-drop!)
+        drop-f     (get opts ::drop-fn privileges/drop!)
+        opts       (dissoc opts :redirect-http :run-as ::drop-fn)
+        [main red] (bind-listeners! port opts rd)
+        bound      (filterv some? [main red])]
+    (drop-privileges! target drop-f main bound)
     (let [main-h (try (serve-one! main handler)
                       (catch Throwable e (run! unbind! bound) (throw e)))]
-      (if-not red
-        main-h
-        (let [red-h (try (serve-one! red (https/redirect-handler
-                                          {:https-port (or (:https-port rd) (:port main-h))}))
-                         (catch Throwable e
-                           ((:stop main-h) 0)
-                           (unbind! red)
-                           (throw e)))]
-          (assoc main-h
-                 :redirect-port (:port red-h)
-                 :stop (fn stop!
-                         ([] (stop! (get opts :drain-ms DRAIN-MS)))
-                         ([drain-ms] (let [a ((:stop red-h) drain-ms)
-                                           b ((:stop main-h) drain-ms)]
-                                       (and a b))))))))))
+      (if red (serve-redirect! main-h red rd opts) main-h))))
 
 (defn http-listen
   "Listen on `port` and serve each connection with (handler req) on its own
