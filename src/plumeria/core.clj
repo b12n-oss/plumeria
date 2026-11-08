@@ -785,6 +785,29 @@
   [{:keys [window]}]
   (let [w @window] (boolean (and w (nil? (:started-at w))))))
 
+(defn- tell-websockets!
+  "Tell every open websocket not yet in `told` (an atom of ids) that the
+  server is going away (F.6), on a fiber each, since a close frame can park
+  behind a peer that isn't reading."
+  [conns told]
+  (doseq [[id e] @conns]
+    (when-let [w (some-> (:ws e) deref)]
+      (when-not (@told id)
+        (swap! told conj id)
+        (fib/spawn (fn [] (try ((requiring-resolve 'plumeria.websocket/close!) w 1001 "going away")
+                               (catch Throwable _ nil))))))))
+
+(defn- close-idle!
+  "Close every connection waiting for its next request."
+  [conns]
+  (doseq [e (vals @conns)]
+    (when (idle? e) (socket/close! (:client e)))))
+
+(defn- close-all!
+  "Close every remaining connection."
+  [conns]
+  (doseq [e (vals @conns)] (socket/close! (:client e))))
+
 (defn- drain!
   "Stop accepting, close idle connections, and give in-flight requests
   `drain-ms` to finish (each closes after its response, since keep-alive is
@@ -797,22 +820,12 @@
   (let [deadline (+ (conn/now-ms) drain-ms)
         told     (atom #{})]
     (loop []
-      ;; open websockets are told the server is going away (F.6), on a fiber
-      ;; each, since a close frame can park behind a peer that isn't reading;
-      ;; every pass, so one upgraded after the first pass is told too
-      (doseq [[id e] @conns]
-        (when-let [w (some-> (:ws e) deref)]
-          (when-not (@told id)
-            (swap! told conj id)
-            (fib/spawn (fn [] (try ((requiring-resolve 'plumeria.websocket/close!) w 1001 "going away")
-                                   (catch Throwable _ nil)))))))
-      (doseq [e (vals @conns)]
-        (when (idle? e) (socket/close! (:client e))))
+      ;; every pass, so a websocket upgraded after the first pass is told too
+      (tell-websockets! conns told)
+      (close-idle! conns)
       (cond
         (empty? @conns) true
-        (>= (conn/now-ms) deadline)
-        (do (doseq [e (vals @conns)] (socket/close! (:client e)))
-            false)
+        (>= (conn/now-ms) deadline) (do (close-all! conns) false)
         :else (do (Thread/sleep 10) (recur))))))
 
 (defn- admit!
