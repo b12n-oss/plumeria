@@ -105,47 +105,76 @@
                      (response/render-bytes {:status 500 :body "error"} "close" false)))]
      (and (send! wire) @ok?))))
 
+(defn- head-only?
+  "Whether `resp` is written as its header block alone: the answer to a HEAD
+  request, or a status that has no body."
+  [resp head?]
+  (or head? (response/bodyless-status? (or (:status resp) 200))))
+
+(defn- render-head-or-500
+  "The header block for `resp` (`length` as response/render-head takes it), or
+  nil once rendering threw: that is reported as :render-failed and the
+  500/close fallback goes out instead."
+  [send! resp connection length report]
+  (try (response/render-head resp connection length)
+       (catch Exception e
+         (report :render-failed {:throwable e})
+         (write-resp! send! {:status 500 :body "error"} "close")
+         nil)))
+
+(defn- send-head!
+  "Send the rendered `head`, then, unless the response is headers only, call
+  `body!` (a no-arg fn answering true/false). Answers whether every send
+  succeeded."
+  [send! resp ^String head head? body!]
+  (let [sent (send! (.getBytes head "UTF-8"))]
+    (cond (head-only? resp head?) sent
+          (not sent) false
+          :else (body!))))
+
+(defn- unchunked-frame
+  "An HTTP/1.0 stream write: the raw bytes, or nil for an empty write."
+  [data]
+  (let [b (response/data->bytes data)] (when (pos? (alength b)) b)))
+
+(defn- stream-chunks!
+  "Run `stream-fn` with a write! closure that frames each call (a chunk, or
+  raw bytes when not `chunked?`) and sends it, then the chunked terminator.
+  Answers true only if every send succeeded and the stream didn't throw."
+  [send! stream-fn chunked? report]
+  (let [ok?    (atom true)
+        frame  (if chunked? response/chunk unchunked-frame)
+        write! (fn [data]
+                 (when-let [framed (frame data)]
+                   (when-not (send! framed)
+                     (reset! ok? false)
+                     (throw (ex-info "stream write failed" {})))))]
+    ;; a failed send already cleared ok? before throwing; anything else
+    ;; thrown is the stream's own failure
+    (try (stream-fn write!)
+         (catch Exception e
+           (when @ok? (report :stream-threw {:throwable e}))
+           (reset! ok? false)))
+    ;; `and` short-circuits: chunk-end is never attempted once ok? is false.
+    ;; An unchunked (HTTP/1.0) stream has no terminator; the close ends it.
+    (and @ok? (or (not chunked?) (send! response/chunk-end)))))
+
 (defn- write-stream!
   "Write a streaming response: the header block, then (:stream resp) driven
   via a write! closure that chunk-encodes each call, then the terminator.
   Returns true only if every step succeeded — same true/false contract as
   write-resp!, consumed identically by the keep-alive gate in serve-connection.
   A HEAD request or a bodyless status writes the header block alone and never
-  runs the stream fn.
+  runs the stream fn. `opts`: {:connection :head? :chunked? :report}.
 
-  With `chunked?` false (an HTTP/1.0 client, F.2b) each write! goes out as
+  With :chunked? false (an HTTP/1.0 client, F.2b) each write! goes out as
   raw bytes with no terminator, and the caller closes the connection to end
   the body. Such a client can't tell a stream cut short by a throw from a
   complete one; HTTP/1.0 has no way to say so."
-  [send! resp connection head? chunked? report]
-  (let [head (try (response/render-head resp connection (if chunked? :chunked :close))
-                  (catch Exception e (report :render-failed {:throwable e}) ::render-failed))]
-    (cond
-      (= head ::render-failed)
-      (do (write-resp! send! {:status 500 :body "error"} "close") false)
-      (or head? (response/bodyless-status? (or (:status resp) 200)))
-      (send! (.getBytes head "UTF-8"))
-      :else
-      (if-not (send! (.getBytes head "UTF-8"))
-        false
-        (let [ok?    (atom true)
-              frame  (if chunked?
-                       response/chunk
-                       (fn [data] (let [b (response/data->bytes data)] (when (pos? (alength b)) b))))
-              write! (fn [data]
-                       (when-let [framed (frame data)]
-                         (when-not (send! framed)
-                           (reset! ok? false)
-                           (throw (ex-info "stream write failed" {})))))]
-          ;; a failed send already cleared ok? before throwing; anything else
-          ;; thrown is the stream's own failure
-          (try ((:stream resp) write!)
-               (catch Exception e
-                 (when @ok? (report :stream-threw {:throwable e}))
-                 (reset! ok? false)))
-          ;; `and` short-circuits: chunk-end is never attempted once ok? is false.
-          ;; An unchunked (HTTP/1.0) stream has no terminator; the close ends it.
-          (and @ok? (or (not chunked?) (send! response/chunk-end))))))))
+  [send! resp {:keys [connection head? chunked? report]}]
+  (if-let [head (render-head-or-500 send! resp connection (if chunked? :chunked :close) report)]
+    (send-head! send! resp head head? #(stream-chunks! send! (:stream resp) chunked? report))
+    false))
 
 ;; Bytes per write slice (see the write deadline notes below) and per file read.
 (def ^:private ^:const WRITE-SLICE 65536)
@@ -194,6 +223,41 @@
   [^java.io.InputStream in ^bytes buf n]
   (.read in buf 0 (int n)))
 
+(defn- slice-of
+  "The first `r` bytes of `buf`, as an array of their own."
+  ^bytes [^bytes buf r]
+  (let [out (byte-array r)]
+    (System/arraycopy buf 0 out 0 r)
+    out))
+
+(defn- pump-slices!
+  "Put `n` bytes of `in` on `ch`, WRITE-SLICE at a time; a short file puts
+  ::short, a read error {::failed e}. Stops when the consumer refuses a put."
+  [ch ^java.io.InputStream in n]
+  (let [buf (byte-array WRITE-SLICE)]
+    (loop [left n]
+      (when (pos? left)
+        (let [r (try (read-slice in buf (min WRITE-SLICE left))
+                     (catch java.io.IOException e e))]
+          (cond
+            (instance? Throwable r) (a/>!! ch {::failed r})
+            (pos? r) (when (a/>!! ch (slice-of buf r)) (recur (- left r)))
+            :else (a/>!! ch ::short)))))))
+
+(defn- produce-slices!
+  "The producer's body once `in` is open: seek to `offset`, put ::opened, then
+  the slices. Closes `in` and the channel on every path."
+  [ch ^java.io.InputStream in offset n]
+  (swap! open-files inc)
+  (try
+    (when (pos? offset) (.skip in (long offset)))
+    (when (a/>!! ch ::opened) (pump-slices! ch in n))
+    (catch Exception e (a/>!! ch {::failed e}))
+    (finally
+      (try (.close in) (catch Exception _ nil))
+      (swap! open-files dec)
+      (a/close! ch))))
+
 (defn- open-slices!
   "Start reading `n` bytes of `f` from `offset` on `pool`; answers a channel.
   Its first value is ::opened or {::failed throwable}; then byte arrays (each
@@ -207,72 +271,63 @@
        (let [in (try (java.io.FileInputStream. f) (catch Exception e e))]
          (if (instance? Throwable in)
            (do (a/>!! ch {::failed in}) (a/close! ch))
-           (do
-             (swap! open-files inc)
-             (try
-               (when (pos? offset) (.skip ^java.io.InputStream in (long offset)))
-               (when (a/>!! ch ::opened)
-                 (let [buf (byte-array WRITE-SLICE)]
-                   (loop [left n]
-                     (when (pos? left)
-                       (let [r (try (read-slice in buf (min WRITE-SLICE left))
-                                    (catch java.io.IOException e e))]
-                         (cond
-                           (instance? Throwable r) (a/>!! ch {::failed r})
-                           (pos? r) (let [out (byte-array r)]
-                                      (System/arraycopy buf 0 out 0 r)
-                                      (when (a/>!! ch out) (recur (- left r))))
-                           :else (a/>!! ch ::short)))))))
-               (catch Exception e (a/>!! ch {::failed e}))
-               (finally
-                 (try (.close ^java.io.InputStream in) (catch Exception _ nil))
-                 (swap! open-files dec)
-                 (a/close! ch)))))))
+           (produce-slices! ch in offset n))))
      {:pool pool})
     ch))
+
+(defn- file-extent
+  "[file offset n] for a File or response/file-range body."
+  [body]
+  (if (response/file-range? body)
+    [(:file body) (:offset body) (:length body)]
+    [body 0 (.length ^java.io.File body)]))
+
+(defn- open-file!
+  "Start the transfer and wait for the file to open: answers the channel, or
+  nil after reporting :file-failed (the channel, if any, closed)."
+  [pool f offset n report]
+  (let [ch    (try (open-slices! pool f offset n)
+                   (catch Exception e (report :file-failed {:throwable e :file f}) nil))
+        first (when ch (a/<!! ch))]
+    (if (= ::opened first)
+      ch
+      (do (when (map? first) (report :file-failed {:throwable (::failed first) :file f}))
+          (when ch (a/close! ch))
+          nil))))
+
+(defn- send-slices!
+  "Send the `n` bytes the producer puts on `ch`. Answers true once all went;
+  false on a failed send, a short file, or a read error (reported)."
+  [send! ch n report f]
+  (loop [sent 0]
+    (if (>= sent n)
+      true
+      (let [v (a/<!! ch)]
+        (cond
+          (bytes? v) (and (send! v) (recur (+ sent (alength ^bytes v))))
+          (map? v)   (do (report :file-failed {:throwable (::failed v) :file f}) false)
+          :else      false)))))
 
 (defn- write-file!
   "Write a response whose :body is a java.io.File or a response/file-range:
   the header block with the byte count as Content-Length (a File's length, or
   the range's :length), then those bytes (from the range's :offset), read on
-  `pool` (see open-slices!) and written through `send!`. A file that can't be
-  opened gets the 500/close fallback and answers false. Answers true only if
-  every send succeeded and the file held and could read every byte promised (a
-  short or failed read leaves the response short, so the caller must close). A
-  HEAD request or a bodyless status sends the head alone."
-  [send! resp connection head? report pool]
-  (let [body (:body resp)
-        ^java.io.File f (if (response/file-range? body) (:file body) body)
-        [offset n] (if (response/file-range? body) [(:offset body) (:length body)] [0 (.length f)])
-        ch    (try (open-slices! pool f offset n)
-                   (catch Exception e (report :file-failed {:throwable e :file f}) nil))
-        first (when ch (a/<!! ch))]
-    (if (not= ::opened first)
-      (do (when (map? first) (report :file-failed {:throwable (::failed first) :file f}))
-          (when ch (a/close! ch))
-          (write-resp! send! {:status 500 :body "error"} "close")
-          false)
+  (:pool opts) (see open-slices!) and written through `send!`. A file that
+  can't be opened gets the 500/close fallback and answers false. Answers true
+  only if every send succeeded and the file held and could read every byte
+  promised (a short or failed read leaves the response short, so the caller
+  must close). A HEAD request or a bodyless status sends the head alone.
+  `opts`: {:connection :head? :report :pool}."
+  [send! resp {:keys [connection head? report pool]}]
+  (let [[f offset n] (file-extent (:body resp))]
+    (if-let [ch (open-file! pool f offset n report)]
+      ;; a closed channel refuses the producer's next put, which stops it
       (try
-        (let [head (try (response/render-head resp connection n)
-                        (catch Exception e (report :render-failed {:throwable e}) ::render-failed))]
-          (cond
-            (= head ::render-failed)
-            (do (write-resp! send! {:status 500 :body "error"} "close") false)
-            (or head? (response/bodyless-status? (or (:status resp) 200)))
-            (send! (.getBytes ^String head "UTF-8"))
-            (not (send! (.getBytes ^String head "UTF-8")))
-            false
-            :else
-            (loop [sent 0]
-              (if (>= sent n)
-                true
-                (let [v (a/<!! ch)]
-                  (cond
-                    (bytes? v) (and (send! v) (recur (+ sent (alength ^bytes v))))
-                    (map? v)   (do (report :file-failed {:throwable (::failed v) :file f}) false)
-                    :else      false))))))
-        ;; a closed channel refuses the producer's next put, which stops it
-        (finally (a/close! ch))))))
+        (if-let [head (render-head-or-500 send! resp connection n report)]
+          (send-head! send! resp head head? #(send-slices! send! ch n report f))
+          false)
+        (finally (a/close! ch)))
+      (do (write-resp! send! {:status 500 :body "error"} "close") false))))
 
 (defn- keep-alive?
   "Whether the connection may persist: HTTP/1.1 defaults keep unless Connection
@@ -452,10 +507,13 @@
         conn-v  (if keep "keep-alive" "close")
         sent-ok (try
                   (cond
-                    (:stream resp) (write-stream! send! resp conn-v head? chunked report)
+                    (:stream resp) (write-stream! send! resp {:connection conn-v :head? head?
+                                                              :chunked? chunked :report report})
                     (= :stream kind) (write-stream! send! (assoc resp :stream (response/body-writer body))
-                                                    conn-v head? chunked report)
-                    (= :file kind) (write-file! send! resp conn-v head? report (::file-pool opts))
+                                                    {:connection conn-v :head? head?
+                                                     :chunked? chunked :report report})
+                    (= :file kind) (write-file! send! resp {:connection conn-v :head? head? :report report
+                                                            :pool (::file-pool opts)})
                     :else (write-resp! send! resp conn-v head? report))
                   ;; an InputStream is closed on every path (HEAD, 204, failure)
                   (finally (response/close-body! body)))]
