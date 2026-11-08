@@ -92,9 +92,9 @@
 
 (defn- boundary
   "The boundary, when it is one RFC 2046 5.1.1 allows: 1 to 70 of its
-  characters, not ending in a space. A longer one is refused, since the
-  parser's search costs about one comparison per boundary byte at every byte
-  of the body (a 4000-byte boundary took 27.7 s over 512 KiB)."
+  characters, not ending in a space. A longer one is refused. (Before
+  jolt-lang/multipart v0.1.2 the parser's search was also naive, and a
+  4000-byte boundary took 27.7 s over 512 KiB; v0.1.2's is linear.)"
   [content-type]
   (let [[_ opts] (mp/parse-options-header (str content-type))
         b (get opts "boundary")]
