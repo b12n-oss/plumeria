@@ -13,6 +13,7 @@
 ;;   bb emfile-check    the server keeps accepting after running out of fds (H.14)
 ;;   bb drop-check      as root (sudo): :run-as drops to nobody and can't get root back (H.17)
 ;;   bb bench           ab matrix vs minimal Undertow/Jetty (benchmark/README.md)
+;;   bb metrics         jolt-metrics report: refactoring queue, hotspots (report only)
 ;;   bb serve           run the demo hello server on :18090 (Ctrl-C to stop)
 ;;   bb eval "(+ 1 2)"  evaluate a Jolt form
 ;;   bb repl            start a Jolt REPL with this project on the path
@@ -162,6 +163,24 @@
                                        jolt "run" (str project-dir "/benchmark/micro.clj"))]
              (System/exit exit)))}
 
+  ;; ─────────────────────────────── Quality ─────────────────────────────────
+
+  ;; Report only: findings never fail these. metrics.cli exits non-zero
+  ;; only on bad usage or a missing directory, and that exit passes through.
+  metrics
+  {:doc "jolt-metrics report over the repo (Markdown; findings never fail it). Extra args go to metrics.cli: an output file, --top N, --no-git, --exclude GLOB"
+   :task (do (check-jolt!)
+             (let [{:keys [exit]} (apply shell {:extra-env jolt-env :continue true}
+                                         jolt "-M:metrics" "." *command-line-args*)]
+               (System/exit exit)))}
+
+  metrics:edn
+  {:doc "jolt-metrics findings as EDN (findings never fail it). Extra args as for metrics"
+   :task (do (check-jolt!)
+             (let [{:keys [exit]} (apply shell {:extra-env jolt-env :continue true}
+                                         jolt "-M:metrics" "." "--format" "edn" *command-line-args*)]
+               (System/exit exit)))}
+
   ;; ─────────────────────────────── Run / dev ───────────────────────────────
 
   serve
@@ -192,6 +211,7 @@
                groups [["Verify"     ["doctor"]]
                        ["Test"       ["test"]]
                        ["HTTP"       ["smoke" "leak-check" "emfile-check" "drop-check" "bench" "bench-micro" "serve"]]
+                       ["Quality"    ["metrics" "metrics:edn"]]
                        ["Dev"        ["eval" "repl"]]
                        ["Info"       ["info"]]]]
            (doseq [[title names] groups]

@@ -622,12 +622,23 @@ bb leak-check    # 200-request RSS-stability spot-check
 bb emfile-check  # still accepting after running out of fds (H.14)
 bb bench         # ab matrix vs minimal Undertow/Jetty (and ring-chez-adapter with RCA=…); benchmark/README.md
 bb bench-micro   # the request parser and renderer, microseconds per call
+bb metrics       # jolt-metrics: refactoring queue, hotspots, cleanup (report only)
 bb serve         # run the demo server on :18090
 bb tasks         # list everything       (bb info -> grouped cheat-sheet)
 ```
 
 The tasks use `jolt` from your PATH. Set `JOLT=/path/to/jolt` to use another
 one, such as a source checkout's `bin/jolt`.
+
+`bb metrics` runs [jolt-metrics](https://github.com/jlt-commons/jolt-metrics)
+over the repo and prints its Markdown report: a refactoring queue worst first,
+git hotspots, unused requires and functions nothing mentions, then per-file
+numbers and coupling. `bb metrics:edn` gives every finding as data. Extra
+arguments go to its CLI (an output file, `--top N`, `--no-git`, `--exclude
+GLOB`). Findings never fail it; only bad usage does. `.jolt-metrics.edn` counts
+`test`, `script`, `benchmark` and `examples` as test code (measured, never
+queued) and leaves out the JVM reference servers, tool caches and `docs`. The
+`:metrics` alias in `deps.edn` pins the library's version.
 
 <details><summary>…or the raw <code>jolt</code> commands (no bb)</summary>
 

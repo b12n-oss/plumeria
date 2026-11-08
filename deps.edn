@@ -17,4 +17,9 @@
                                                 :git/sha "1b2bdf11bcd057720141124e5f33c6f3e2a46790"}
                                ;; java.util.Locale for ring's cookies and sessions (F.16)
                                io.github.jolt-lang/time {:git/url "https://github.com/jolt-lang/time.git"
-                                                         :git/sha "2c58d9c709a25d80608757c3026f4c656a994ef1"}}}}}
+                                                         :git/sha "2c58d9c709a25d80608757c3026f4c656a994ef1"}}}
+           ;; Code metrics report (bb metrics): jolt-metrics' CLI. Report only.
+           :metrics {:extra-deps {io.github.jlt-commons/jolt-metrics
+                                  {:git/url "https://github.com/jlt-commons/jolt-metrics"
+                                   :git/tag "v0.2.2" :git/sha "8568d4c"}}
+                     :main-opts ["-m" "metrics.cli"]}}}
