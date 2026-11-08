@@ -60,6 +60,30 @@
   (check "GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\n" 408 "request timeout" false)
   (check "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" 400 "bad request" false))
 
+(def ^:private erroring
+  (http/run-server (fn [_] (throw (Error. "not an Exception")))
+                   {:port 0 :stream-body true :on-error (fn [_] nil)}))
+
+(defn- wait-until [pred ms]
+  (loop [left ms]
+    (cond (pred) true
+          (neg? left) false
+          :else (do (Thread/sleep 20) (recur (- left 20))))))
+
+(deftest a-throwing-step-still-closes-the-connection
+  ;; an Error passes every `catch Exception` on the way, so only the
+  ;; connection's finally stands between it and a leaked socket
+  (let [s  (client/connect "127.0.0.1" (:port erroring))
+        t0 (System/currentTimeMillis)]
+    (client/set-recv-timeout! s 2000)
+    (client/send! s "POST /s HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc")
+    (client/recv-all s)
+    (is (< (- (System/currentTimeMillis) t0) 2000) "the server closed the connection")
+    (client/close s)
+    (is (wait-until #(zero? (:connections (http/server-stats erroring))) 1000)
+        "the registry entry is gone")))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.reject-test)]
   (http/stop-server server 0)
+  (http/stop-server erroring 0)
   (System/exit (if (pos? (+ fail error)) 1 0)))

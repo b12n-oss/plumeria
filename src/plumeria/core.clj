@@ -606,164 +606,249 @@
       (and continue? (not started?)) false
       :else (conn/drain! body {:limit STREAM-DRAIN-LIMIT}))))
 
+;; ---- one request, as steps -----------------------------------------------
+;; A step answers a value to go on with, or a rejection: {::reject resp
+;; ::head? h}, written with Connection: close, or :silent (close, write
+;; nothing). A rejection at the head stage is written without head?, since
+;; the method isn't known yet; one at the body stage with it.
+
+(defn- reject [resp head?] {::reject resp ::head? head?})
+
+(defn- rejected? [x]
+  (or (= :silent x) (and (map? x) (contains? x ::reject))))
+
+(defn- reject!
+  "Write rejection `r` (nothing for :silent). Answers nil: the connection closes."
+  [send! r]
+  (when (map? r) (write-resp! send! (::reject r) "close" (::head? r)))
+  nil)
+
+(defn- respond-opts
+  "respond!'s options for `request` on the connection `ctx`."
+  [{:keys [opts stopping]} {:keys [parsed connection served head?]}]
+  {:parsed parsed, :connection connection, :opts opts,
+   :served served, :stopping stopping, :head? head?})
+
+(defn- streamed-outcome
+  "Run the handler on a streamed body (F.12): answers {:resp r} or {:threw e},
+  plus :body (conn/body-stream's), :req and :continue?."
+  [{:keys [window rdr send! handler opts]} {:keys [parsed framing req0]}]
+  (let [continue? (parse/expects-continue? parsed)
+        ;; :started-at marks the request as in flight, so the stop fn's
+        ;; drain doesn't take it for an idle connection
+        _         (reset! window {:read-ms (:body-read-ms opts) :started-at (conn/now-ms)})
+        body      (conn/body-stream rdr framing
+                                    {:max-body (:max-stream-body opts),
+                                     :on-first-read #(when continue? (send! continue-bytes))})
+        req       (assoc req0 :body (:stream body))
+        outcome   (try {:resp (invoke-handler handler req opts)}
+                       (catch Exception e {:threw e})
+                       (finally (conn/finish! body)))]
+    (assoc outcome :body body :req req :continue? continue?)))
+
+(defn- streamed-reply
+  "Answer a streamed request's `outcome`. Answers whether the connection stays open."
+  [{:keys [send! window opts] :as ctx} {:keys [head?] :as request}
+   {:keys [body req continue? threw resp]}]
+  (let [failure (:failure @(:state body))]
+    (cond
+      (and threw (= failure :eof)) false                 ; the peer is gone
+      (and threw failure) (reject! send! (reject (failure-responses failure) head?))
+      :else
+      (let [resp  (if threw
+                    (do (report! opts {:type :handler-threw :throwable threw :request req})
+                        {:status 500 :body "error"})
+                    resp)
+            ;; a timed-out async handler may still be reading the body on
+            ;; its own thread: closing, not draining, keeps the reader single
+            keep? (and (not (::close? resp)) (body-keep? body continue?))]
+        (disarm-window! window)
+        (respond! send! req resp (assoc (respond-opts ctx request) :body-keep? keep?))))))
+
 (defn- serve-streamed!
   "Run the handler on a streamed body (F.12) and write its response. Answers
   whether the connection stays open."
-  [send! handler req framing {:keys [window rdr parsed opts head?] :as ctx}]
+  [{:keys [send! opts] :as ctx} {:keys [framing head?] :as request}]
   (let [clen (:length framing)]
     (if (and clen (> clen (:max-stream-body opts)))
-      (do (write-resp! send! (:too-large failure-responses) "close" head?) false)
-      (let [continue? (parse/expects-continue? parsed)
-            ;; :started-at marks the request as in flight, so the stop fn's
-            ;; drain doesn't take it for an idle connection
-            _         (reset! window {:read-ms (:body-read-ms opts) :started-at (conn/now-ms)})
-            body      (conn/body-stream rdr framing
-                                        {:max-body (:max-stream-body opts),
-                                         :on-first-read #(when continue? (send! continue-bytes))})
-            req       (assoc req :body (:stream body))
-            outcome   (try {:resp (invoke-handler handler req opts)}
-                           (catch Exception e {:threw e})
-                           (finally (conn/finish! body)))
-            failure   (:failure @(:state body))]
+      (reject! send! (reject (:too-large failure-responses) head?))
+      (streamed-reply ctx request (streamed-outcome ctx request)))))
+
+(def ^:private head-failures
+  {:bad-terminator {:status 400 :body "bad request"}
+   :too-large      {:status 431 :body "request header fields too large"}})
+
+(defn- head-rejection
+  "The rejection for a read-head! keyword: :eof closes silently, :timeout is
+  408 once a request has started (an idle connection closes silently)."
+  [head window]
+  (case head
+    :eof :silent
+    :timeout (if (request-started? window) (reject (:timeout failure-responses) false) :silent)
+    (reject (head-failures head) false)))
+
+(defn- analyzed-request
+  "The request from parse/analyze's answer, or a rejection. The access log's
+  :req is set before the framing check, so a rejected request still logs its
+  request line (F.18)."
+  [{parsed :request framing :framing connection :connection} {:keys [meter client opts]}]
+  (if (nil? parsed)
+    (reject {:status 400 :body "bad request"} false)
+    (let [req0 (request-of parsed client opts)]
+      (swap! meter assoc :req req0)
+      (if-let [s (:reject framing)]
+        (reject {:status s :body (reject-text s "bad request")} false)
+        {:parsed parsed :framing framing :connection connection :req0 req0
+         :head? (= :head (:request-method parsed))}))))
+
+(defn- read-request
+  "Read and analyze the next request head: answers the request
+  {:parsed :framing :connection :req0 :head?} or a rejection."
+  [{:keys [rdr window meter opts] :as ctx}]
+  (let [head (conn/read-head! rdr (:max-head opts))]
+    (swap! meter assoc :t0 (or (:started-at @window) (conn/now-ms)))
+    (if (keyword? head)
+      (head-rejection head window)
+      ;; one pass over the head (P.3)
+      (analyzed-request (parse/analyze (String. ^bytes head "UTF-8")) ctx))))
+
+(defn- send-continue?
+  "Whether a buffered body gets its 100 Continue: asked for, and the body will
+  be read. A chunked body's size isn't known up front, so it always does (F.1)."
+  [parsed framing opts]
+  (let [clen (:length framing)]
+    (and (parse/expects-continue? parsed)
+         (or (:chunked framing)
+             (and (pos? clen) (<= clen (:max-body opts)))))))
+
+(defn- read-buffered-body
+  "Read a request's whole body: answers its bytes, or a rejection."
+  [{:keys [rdr window send! opts]} {:keys [parsed framing head?]}]
+  (when (send-continue? parsed framing opts) (send! continue-bytes))
+  (let [clen (:length framing)
+        ;; the body shares the request deadline: no re-arm
+        body (cond
+               (:chunked framing) (conn/read-chunked! rdr (:max-body opts))
+               (pos? clen) (conn/read-body! rdr clen (:max-body opts))
+               :else (byte-array 0))]
+    (disarm-window! window)          ; the request is in; the handler isn't timed
+    (cond
+      (= body :eof) :silent
+      (keyword? body) (reject (failure-responses body) head?)
+      :else body)))
+
+(defn- run-handler
+  "The handler's response to `req`; a throw is reported and answered 500."
+  [{:keys [handler opts]} req]
+  (try (invoke-handler handler req opts)
+       (catch Exception e
+         (report! opts {:type :handler-threw :throwable e :request req})
+         {:status 500 :body "error"})))
+
+(defn- upgrade!
+  "F.6: 101 and the socket takes the connection (or 400/426 for a request that
+  isn't a handshake); either way it closes after."
+  [{:keys [rdr send! client window entry opts stopping server]} req resp]
+  (let [open (:websockets (:stats server))]
+    (try
+      (swap! open inc)
+      ((requiring-resolve 'plumeria.websocket/upgrade!)
+       req resp
+       {:rdr rdr :send! send! :client client :window window
+        :ws-atom (:ws entry) :opts opts :stopping stopping
+        :report (fn [e] (report! opts {:type :websocket-threw :throwable e :request req}))})
+      (finally (swap! open dec)))))
+
+(defn- answer!
+  "Run the handler on `req` and answer it. Answers whether the connection stays open."
+  [ctx request req]
+  (let [resp (run-handler ctx req)]
+    (if (and (map? resp) (contains? resp :ring.websocket/listener))
+      (do (upgrade! ctx req resp) false)
+      (respond! (:send! ctx) req resp (respond-opts ctx request)))))
+
+(defn- serve-buffered!
+  "Read the whole body, then answer. Answers whether the connection stays open."
+  [ctx request]
+  (let [body (read-buffered-body ctx request)]
+    (if (rejected? body)
+      (reject! (:send! ctx) body)
+      (answer! ctx request (assoc (:req0 request) :body (java.io.ByteArrayInputStream. ^bytes body))))))
+
+(defn- serve-request!
+  "Serve one request on the connection `ctx`. Answers whether the connection
+  stays open for another."
+  [{:keys [send! opts] :as ctx} served]
+  (let [request (read-request ctx)]
+    (if (rejected? request)
+      (reject! send! request)
+      (let [{:keys [framing req0 head?]} request
+            request (assoc request :served served)
+            stream? (when (or (:chunked framing) (pos? (:length framing)))
+                      (stream-body? opts req0))]
         (cond
-          (and (:threw outcome) (= failure :eof)) false        ; the peer is gone
-          (and (:threw outcome) failure)
-          (do (write-resp! send! (failure-responses failure) "close" head?) false)
-          :else
-          (let [resp  (if-let [e (:threw outcome)]
-                        (do (report! opts {:type :handler-threw :throwable e :request req})
-                            {:status 500 :body "error"})
-                        (:resp outcome))
-                ;; a timed-out async handler may still be reading the body on
-                ;; its own thread: closing, not draining, keeps the reader single
-                keep? (and (not (::close? resp)) (body-keep? body continue?))]
-            (disarm-window! window)
-            (respond! send! req resp (assoc ctx :body-keep? keep?))))))))
+          (= stream? ::threw) (reject! send! (reject {:status 500 :body "error"} head?))
+          stream? (serve-streamed! ctx request)
+          :else (serve-buffered! ctx request))))))
+
+(defn- connection-ctx
+  "The per-connection context the request steps share."
+  [entry handler opts {:keys [stopping] :as server}]
+  (let [{:keys [client window]} entry
+        meter (atom {:bytes 0})
+        ;; made before the try, so the finally can send a TLS close_notify
+        ;; through it (bounded by :write-ms like any write)
+        send! (metered (deadline-writer client entry (:write-ms opts)
+                                        (fn [n] (swap! meter update :bytes + n)))
+                       meter
+                       #(flush-log! meter client opts server))]
+    {:client client :entry entry :window window :send! send! :meter meter
+     :handler handler :opts opts :server server :stopping stopping}))
+
+(defn- serve-requests!
+  "The keep-alive loop: one request after another until one says close."
+  [{:keys [meter client window rdr opts server] :as ctx}]
+  (loop [served 0]
+    (flush-log! meter client opts server)
+    (arm-window! window rdr opts)
+    (when (serve-request! ctx served)
+      (recur (inc served)))))
+
+(defn- end-connection!
+  "On every exit path: log the last response, say goodbye on a TLS connection
+  that finished its handshake, close, free the SSL here on its own fiber, and
+  leave the registry."
+  [{:keys [client send! meter opts server]} id hs-ok?]
+  (flush-log! meter client opts server)
+  (when hs-ok?
+    (when-let [b (socket/goodbye client)] (send! b)))
+  (socket/close! client)
+  (socket/release! client)
+  (swap! (:conns server) dissoc id))
 
 (defn- serve-connection
   "Serve `entry`'s client on its own fiber. `entry` ({:client :window
   :write-until}) is the connection's registry entry under `id` in the
   server's :conns; the fiber removes it on the way out."
-  [id entry handler opts {:keys [conns stopping] :as server}]
+  [id entry handler opts server]
   (fib/spawn
    (fn []
-     (let [{:keys [client window]} entry
-           meter  (atom {:bytes 0})
-           ;; made before the try, so the finally can send a TLS close_notify
-           ;; through it (bounded by :write-ms like any write)
-           send!  (metered (deadline-writer client entry (:write-ms opts)
-                                            (fn [n] (swap! meter update :bytes + n)))
-                           meter
-                           #(flush-log! meter client opts server))
+     (let [{:keys [client window] :as ctx} (connection-ctx entry handler opts server)
            tls    (::tls opts)
            hs-ok? (volatile! (nil? tls))]
        (try
          (if-let [reason (when tls ((:handshake tls) client))]
            (report! opts {:type :tls-handshake-failed :reason reason
                           :remote-addr (socket/remote-addr client)})
-          (let [rdr (conn/from-client client window)]
-           (vreset! hs-ok? true)
-           (loop [served 0]
-             (flush-log! meter client opts server)
-             (arm-window! window rdr opts)
-             (let [head (conn/read-head! rdr (:max-head opts))
-                   _    (swap! meter assoc :t0 (or (:started-at @window) (conn/now-ms)))]
-               (cond
-                 (= head :eof) nil                           ; peer closed
-                 (= head :timeout)                           ; a window ran out
-                 (when (request-started? window)             ; idle: close silently
-                   (write-resp! send! {:status 408 :body (reject-text 408)} "close"))
-                 (= head :bad-terminator)
-                 (write-resp! send! {:status 400 :body "bad request"} "close")
-                 (= head :too-large)
-                 (write-resp! send! {:status 431 :body "request header fields too large"} "close")
-                 :else
-                 (let [{parsed :request framing :framing connection :connection}
-                       (parse/analyze (String. head "UTF-8"))]   ; one pass over the head (P.3)
-                   (if (nil? parsed)
-                     (write-resp! send! {:status 400 :body "bad request"} "close")
-                     (do
-                       ;; set before the framing check, so a rejected request
-                       ;; still logs its request line (F.18)
-                       (swap! meter assoc :req (request-of parsed client opts))
-                       (if-let [s (:reject framing)]
-                         (write-resp! send!
-                                      {:status s :body (reject-text s "bad request")}
-                                      "close")
-                         (let [clen    (:length framing)
-                               head?   (= :head (:request-method parsed))
-                               req0    (request-of parsed client opts)
-                               stream? (when (or (:chunked framing) (pos? clen))
-                                         (stream-body? opts req0))]
-                           (cond
-                             (= stream? ::threw)
-                             (write-resp! send! {:status 500 :body "error"} "close" head?)
-                             stream?
-                             (when (serve-streamed! send! handler req0 framing
-                                                    {:window window, :rdr rdr, :parsed parsed,
-                                                     :connection connection, :opts opts, :served served,
-                                                     :stopping stopping, :head? head?})
-                               (recur (inc served)))
-                             :else
-                             (let [;; a chunked body's size isn't known up front, so
-                                   ;; it always gets the 100 (F.1)
-                                   _    (when (and (parse/expects-continue? parsed)
-                                                   (or (:chunked framing)
-                                                       (and (pos? clen) (<= clen (:max-body opts)))))
-                                          (send! continue-bytes))
-                                   ;; the body shares the request deadline: no re-arm
-                                   body (cond
-                                          (:chunked framing) (conn/read-chunked! rdr (:max-body opts))
-                                          (pos? clen) (conn/read-body! rdr clen (:max-body opts))
-                                          :else (byte-array 0))]
-                               (disarm-window! window)          ; the request is in; the handler isn't timed
-                               (cond
-                                 (= body :eof) nil
-                                 (= body :timeout)
-                                 (write-resp! send! {:status 408 :body (reject-text 408)} "close" head?)
-                                 (= body :too-large)
-                                 (write-resp! send! {:status 413 :body "payload too large"} "close" head?)
-                                 (= body :bad)
-                                 (write-resp! send! {:status 400 :body "bad request"} "close" head?)
-                                 (= body :trailers-too-large)
-                                 (write-resp! send! {:status 431 :body "request header fields too large"} "close" head?)
-                                 :else
-                                 (let [req    (assoc req0 :body (java.io.ByteArrayInputStream. body))
-                                       resp   (try (invoke-handler handler req opts)
-                                                   (catch Exception e
-                                                     (report! opts {:type :handler-threw :throwable e :request req})
-                                                     {:status 500 :body "error"}))]
-                                   (if (and (map? resp) (contains? resp :ring.websocket/listener))
-                                     ;; F.6: 101 and the socket takes the connection
-                                     ;; (or 400/426 for a request that isn't a handshake);
-                                     ;; either way it closes after
-                                     (try
-                                      (swap! (:websockets (:stats server)) inc)
-                                     ((requiring-resolve 'plumeria.websocket/upgrade!)
-                                      req resp
-                                      {:rdr rdr :send! send! :client client :window window
-                                       :ws-atom (:ws entry) :opts opts :stopping stopping
-                                       :report (fn [e] (report! opts {:type :websocket-threw
-                                                                       :throwable e :request req}))})
-                                      (finally (swap! (:websockets (:stats server)) dec)))
-                                     (when (respond! send! req resp
-                                                     {:parsed parsed, :connection connection, :opts opts,
-                                                      :served served, :stopping stopping, :head? head?})
-                                       (recur (inc served))))))))))))))))))
+           (let [rdr (conn/from-client client window)]
+             (vreset! hs-ok? true)
+             (serve-requests! (assoc ctx :rdr rdr))))
          (catch Exception e
            (report! opts {:type :connection-threw :throwable e
                           :remote-addr (socket/remote-addr client)}))
-         (finally
-           (flush-log! meter client opts server)
-           ;; close on EVERY exit path, including an unanticipated throw from the
-           ;; handler loop, so no path leaks the connection's socket. A TLS
-           ;; connection says goodbye first (only after a handshake), then frees
-           ;; its SSL here, on its own fiber.
-           (when @hs-ok?
-             (when-let [b (socket/goodbye client)] (send! b)))
-           (socket/close! client)
-           (socket/release! client)
-           (swap! conns dissoc id)))))))
+         ;; close on EVERY exit path, including an unanticipated throw from the
+         ;; handler loop, so no path leaks the connection's socket
+         (finally (end-connection! ctx id @hs-ok?)))))))
 
 ;; ---- connection cap and graceful stop (H.13) -------------------------------
 (defn- refuse!
