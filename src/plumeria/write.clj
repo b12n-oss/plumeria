@@ -89,9 +89,15 @@
   raw bytes when not `chunked?`) and sends it, then the chunked terminator.
   Answers true only if every send succeeded and the stream didn't throw. With
   a `pool` (A.3: the request's :handler-pool) all of it runs there, the
-  connection fiber parked until it ends; `send!` is safe from any fiber."
+  connection fiber parked until it ends; `send!` is safe from any fiber. A
+  pool that can't take it (shut down) is a failed stream: :stream-threw."
   [send! stream-fn chunked? report pool]
-  (hp/run pool #(stream-chunks-here! send! stream-fn chunked? report)))
+  (if pool
+    ;; stream-chunks-here! catches every Exception itself, so one here came
+    ;; from the spawn
+    (try (hp/run pool #(stream-chunks-here! send! stream-fn chunked? report))
+         (catch Exception e (report :stream-threw {:throwable e}) false))
+    (stream-chunks-here! send! stream-fn chunked? report)))
 
 (defn- write-stream!
   "Write a streaming response: the header block, then (:stream resp) driven

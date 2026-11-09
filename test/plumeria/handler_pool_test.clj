@@ -225,6 +225,20 @@
          (is (identical? e (:throwable (first @evs))))
          (finally ((:stop h))))))
 
+(deftest async-error-on-the-pool-still-closes
+  ;; review Important 1: an Error escaping the async call must close the
+  ;; connection at once, as it does inline, not wait for the timeout
+  (let [[h evs] (serve-async (fn [_ _ _] (throw (AssertionError. "assert")))
+                             {:handler-pool {:size 1} :async-timeout-ms 3000})
+        s  (client/connect "127.0.0.1" (:port h))
+        t0 (System/currentTimeMillis)]
+    (try (client/set-recv-timeout! s 5000)
+         (client/send! s "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+         (is (= "" (client/recv-all s)) "no response bytes")
+         (is (< (ms-since t0) 1000) "closed without waiting for :async-timeout-ms")
+         (is (not-any? (comp #{:async-timeout} :type) @evs))
+         (finally (client/close s) ((:stop h))))))
+
 (deftest async-timeout-with-a-stuck-pool-handler
   ;; the call pins the pool for 1000 ms and never answers: the timeout still fires
   (let [[h evs] (serve-async (fn [_ _ _] (pin! 1000)) {:handler-pool {:size 1} :async-timeout-ms 300})
@@ -325,6 +339,20 @@
          (is (wait-until #(some (comp #{:stream-threw} :type) @evs) 1000))
          (finally ((:stop h))))))
 
+(deftest a-pool-shut-before-the-body-is-stream-threw
+  ;; review Important 2: the picked handler shuts the app pool, so the body
+  ;; can't be spawned there: :stream-threw, and the connection closes
+  (let [p (fib/pool {:size 1})
+        [h evs] (serve-reporting (fn [_] (fib/shutdown! p) {:status 200 :stream (fn [w] (w "x"))})
+                                 {:handler-pool p})]
+    (try (let [[head b] (get-chunked! (:port h) "/")]
+           (is (re-find #"^http/1.1 200" head))
+           (is (nil? b) "the body never ends: the connection closes"))
+         (is (wait-until #(seq @evs) 1000))
+         (is (= [:stream-threw "pool is shut down"]
+                [(:type (first @evs)) (some-> (:throwable (first @evs)) ex-message)]))
+         (finally ((:stop h))))))
+
 (deftest head-never-runs-the-stream-fn
   (let [ran (atom false)
         h (http/run-server (fn [_] {:status 200 :stream (fn [w] (reset! ran true) (w "x"))})
@@ -339,23 +367,25 @@
 (defn- tls-pair [n] {:cert (str tls-dir n "-cert.pem") :key (str tls-dir n "-key.pem")})
 
 (deftest tls-stream-from-the-pool
-  (let [chunk (apply str (repeat 20000 "z"))
-        h (http/run-server (fn [_] {:status 200 :stream (fn [w] (dotimes [_ 3] (w chunk)))})
+  (let [chunk (apply str (repeat 20000 "z")) where (atom :unset)
+        h (http/run-server (fn [_] {:status 200 :stream (fn [w] (reset! where (here)) (dotimes [_ 3] (w chunk)))})
                            {:port 0 :tls {:certs [(tls-pair "a")] :handshake-ms 2000} :handler-pool {:size 1}})
         [c in] (client/tls-open (:port h) "a.test")]
     (try (client/tls-send! c "GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n")
          (is (re-find #"^http/1.1 200" (client/read-head in)))
          (is (= 60000 (count (read-chunked in))))
+         (is (= :plumeria-handler (some-> @where fib/pool-name)) "written from the pool fiber")
          (finally (client/tls-close c) ((:stop h))))))
 
 (deftest access-log-counts-a-pool-stream
-  (let [log (atom [])
-        h (http/run-server (fn [_] {:status 200 :stream (fn [w] (w "hello"))})
+  (let [log (atom []) where (atom :unset)
+        h (http/run-server (fn [_] {:status 200 :stream (fn [w] (reset! where (here)) (w "hello"))})
                            {:port 0 :handler-pool {:size 1} :access-log #(swap! log conj %)})]
     (try (is (= "hello" (second (get-chunked! (:port h) "/"))))
          (is (wait-until #(seq @log) 1000))
          (is (= 200 (:status (first @log))))
          (is (> (:bytes (first @log)) 5) "the head and the body")
+         (is (= :plumeria-handler (some-> @where fib/pool-name)) "the body ran on the pool")
          (finally ((:stop h))))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.handler-pool-test)]

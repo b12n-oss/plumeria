@@ -242,6 +242,7 @@
   "The response for the first answer `r`: rethrow a raise, 503 past the timeout."
   [r req opts]
   (cond
+    (contains? r :fatal) (throw (:fatal r))
     (contains? r :threw) (throw (as-ex (:threw r)))
     (:timed-out r) (do (report! opts {:type :async-timeout :request req})
                        {:status 503 :body "service unavailable" :plumeria.core/close? true})
@@ -256,8 +257,11 @@
   (let [p       (promise)
         respond (respond-fn p)
         raise   (raise-fn p req opts)]
+    ;; on a pool nobody joins the call, so an Error from it is handed back
+    ;; here (as :fatal) and rethrown, which closes the connection as inline
     (hp/spawn! pool #(try (handler req respond raise)
-                          (catch Exception e (raise e))))
+                          (catch Exception e (raise e))
+                          (catch Throwable t (deliver p {:fatal t}))))
     (deref p (:async-timeout-ms opts) nil)
     (deliver p {:timed-out true})                ; first wins: a late answer is ignored
     (async-result @p req opts)))
@@ -266,7 +270,8 @@
   "Call `handler` on `req`: (handler req) normally, or with :async? Ring's
   (handler req respond raise), waiting (parked) for the first of respond and
   raise for at most :async-timeout-ms. A raise, or a throw from the call
-  itself, is rethrown here so both modes report and answer it the same way.
+  itself (an Exception raised, an Error rethrown as it is, also from a
+  pool), is rethrown here so both modes report and answer it the same way.
   Past the timeout it answers 503 with :plumeria.core/close? (the connection closes) and
   reports :async-timeout; a later respond or raise is ignored. With a `pool`
   (A.3) the call runs there and this fiber parks until it ends."
