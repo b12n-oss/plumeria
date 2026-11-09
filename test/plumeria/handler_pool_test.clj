@@ -198,5 +198,42 @@
     (is (some? (fib/join c 3000 nil)) "the client finishes once the call returns")
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"shut down" (fib/spawn (fn [] 1) {:pool p})))))
 
+;; ---- Task 3: async handlers -------------------------------------------------
+
+(defn- serve-async [handler opts]
+  (serve-reporting handler (merge {:async? true} opts)))
+
+(deftest async-respond-from-the-pool
+  (let [p (fib/pool {:size 1}) where (atom :unset)
+        [h _] (serve-async (fn [_ respond _] (reset! where (here)) (respond {:status 200 :body "a"}))
+                           {:handler-pool p})]
+    (try (let [r (get! (:port h) "/")] (is (= [200 "a"] [(:status r) (body r)])))
+         (is (identical? p @where))
+         (finally ((:stop h)) (fib/shutdown! p)))))
+
+(deftest async-raise-from-the-pool
+  (let [[h evs] (serve-async (fn [_ _ raise] (raise (ex-info "r" {}))) {:handler-pool {:size 1}})]
+    (try (is (= 500 (:status (get! (:port h) "/"))))
+         (is (wait-until #(seq @evs) 1000))
+         (is (= :handler-threw (:type (first @evs))))
+         (finally ((:stop h))))))
+
+(deftest async-throw-from-the-call
+  (let [e (ex-info "call" {})
+        [h evs] (serve-async (fn [_ _ _] (throw e)) {:handler-pool {:size 1}})]
+    (try (is (= 500 (:status (get! (:port h) "/"))))
+         (is (wait-until #(seq @evs) 1000))
+         (is (identical? e (:throwable (first @evs))))
+         (finally ((:stop h))))))
+
+(deftest async-timeout-with-a-stuck-pool-handler
+  ;; the call pins the pool for 1000 ms and never answers: the timeout still fires
+  (let [[h evs] (serve-async (fn [_ _ _] (pin! 1000)) {:handler-pool {:size 1} :async-timeout-ms 300})
+        t0 (System/currentTimeMillis)]
+    (try (is (= 503 (:status (get! (:port h) "/"))))
+         (is (< (ms-since t0) 900) "the 503 didn't wait for the pinned call")
+         (is (wait-until #(some (comp #{:async-timeout} :type) @evs) 1000))
+         (finally ((:stop h))))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.handler-pool-test)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

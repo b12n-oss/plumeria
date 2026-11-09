@@ -249,14 +249,15 @@
 
 (defn- invoke-async
   "Ring's (handler req respond raise), waiting (parked) for the first of respond
-  and raise for at most :async-timeout-ms."
-  [handler req opts]
+  and raise for at most :async-timeout-ms. With a `pool` (A.3) the call is
+  started there and not waited for: the timeout still bounds the wait."
+  [handler req opts pool]
   ;; only the first answer counts; a later one is still accounted for
   (let [p       (promise)
         respond (respond-fn p)
         raise   (raise-fn p req opts)]
-    (try (handler req respond raise)
-         (catch Exception e (raise e)))
+    (hp/spawn! pool #(try (handler req respond raise)
+                          (catch Exception e (raise e))))
     (deref p (:async-timeout-ms opts) nil)
     (deliver p {:timed-out true})                ; first wins: a late answer is ignored
     (async-result @p req opts)))
@@ -271,7 +272,7 @@
   (A.3) the call runs there and this fiber parks until it ends."
   [handler req opts pool]
   (if (:async? opts)
-    (invoke-async handler req opts)
+    (invoke-async handler req opts pool)
     (if pool (hp/run pool #(handler req)) (handler req))))
 
 ;; ---- streamed request bodies (F.12) ----------------------------------------
