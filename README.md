@@ -193,7 +193,7 @@ it next to ring-core:
 
 ```clojure
 io.github.jolt-lang/time {:git/url "https://github.com/jolt-lang/time.git"
-                          :git/sha "2c58d9c709a25d80608757c3026f4c656a994ef1"}
+                          :git/sha "b6d64a9ea4a71c6d40f66d0c3c9c4fff28f1bf8c"}
 ```
 
 With it, both work against a real server (`ring_compat_test`): `:cookies` is
