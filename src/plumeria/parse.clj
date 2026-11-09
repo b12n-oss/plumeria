@@ -3,7 +3,7 @@
   parse-head parses the head alone (for framing, which reads Content-Length
   before the body arrives); request parses a full request string. Both answer
   the Ring request keys (:request-method :uri :query-string :protocol :headers,
-  plus :body for request); the socket-derived keys are added by plumeria.core."
+  plus :body for request); the socket-derived keys are added by plumeria.connection."
   (:require [clojure.string :as str]))
 
 (def ^:private tchar-specials (set "!#$%&'*+-.^_`|~"))

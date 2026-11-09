@@ -184,7 +184,7 @@
   A HEAD request with no HEAD route falls back to the GET route, tier by
   tier: an explicit HEAD route wins over a GET route in the same tier, and a
   GET route in a higher tier wins over a HEAD route in a lower one (the
-  handler still sees :request-method :head; plumeria.core drops the body). When no
+  handler still sees :request-method :head; plumeria.write drops the body). When no
   route answers, the methods with a route matching the path decide
   the answer: none is 404; otherwise OPTIONS gets 204 and any other method
   405, both with an Allow header listing those methods plus OPTIONS, and

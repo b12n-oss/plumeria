@@ -4,7 +4,7 @@
   it is given satisfies ring.websocket.protocols/Socket and AsyncSocket, so
   ring.websocket's send, ping, pong, close and open? work on it.
 
-  plumeria.core loads this namespace on the first upgrade only. The codec
+  plumeria.connection loads this namespace on the first upgrade only. The codec
   (frame encoding, the 64-bit length rule, the frame and message caps, UTF-8
   validation) is adapted in part from jolt-lang/ring-chez-adapter's
   websocket.clj (EPL-2.0), itself ported from Igropyr. Jolt has no

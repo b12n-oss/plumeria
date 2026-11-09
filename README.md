@@ -83,7 +83,7 @@ flowchart TD
     https["plumeria.https<br/>redirect-handler (:redirect-http), wrap-hsts"]
     websocket["plumeria.websocket<br/>RFC 6455 for Ring 1.11 listeners (F.6)"]
     multipart["plumeria.multipart<br/>wrap-multipart-params over jolt-lang/multipart (F.17)"]
-    core["plumeria.core<br/>http-listen: a fiber per connection, keep-alive loop + idle window, request deadline + size limits"]
+    core["plumeria.core<br/>http-listen / run-server, the public API over plumeria.server (bind, accept loop, stop),<br/>plumeria.connection (a fiber per connection, keep-alive loop, idle window, request deadline, size limits)<br/>and plumeria.write (responses, files on the disk pool)"]
 
     socket --> conn --> core
     parse --> core
@@ -106,7 +106,7 @@ request's first byte (see the hardening notes below).
 
 **Streaming responses** — HTTP/1.1 chunked transfer-encoding on the response side.
 A handler returns `{:status 200 :stream (fn [write!] ...)}` instead of `:body`;
-`core/write-stream!` writes the chunked-transfer-encoded header block, drives
+`plumeria.write`'s stream writer writes the chunked-transfer-encoded header block, drives
 `write!` (chunk-encoded via `response/chunk`), then the terminator. Keep-alive
 is preserved. An HTTP/1.0 client has no chunked coding, so it gets the raw
 bytes with `Connection: close`, and the body ends when the connection closes.
@@ -640,7 +640,7 @@ jolt -m routed-server      # routing + JSON demo; curl http://127.0.0.1:18090/js
 # test suite (absolute paths + JOLT_PWD, so a source-mode bin/jolt, which
 # cd's into its checkout, still finds this project; `bb test` does all of
 # this, including the -A:test flag ring_compat needs)
-for t in socket parse request response conn json router proxy keepalive framing chunked stream-body stream body sse lifecycle error gzip file files static tls https privileges websocket async log; do
+for t in socket parse request response conn json router proxy keepalive framing reject chunked stream-body stream body sse lifecycle error gzip file files static tls https privileges websocket async log; do
   JOLT_PWD="$PWD" JOLT_QUIET=1 jolt run "$PWD/test/plumeria/${t}_test.clj"
 done
 # ring_compat and multipart pull test-alias git deps (ring-core,

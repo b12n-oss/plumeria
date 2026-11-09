@@ -4,7 +4,7 @@
   so every wait parks the connection's fiber, and the OpenSSL calls themselves
   are CPU-only (AGENTS.md invariant 1).
 
-  Loaded only when a server is given `:tls` (plumeria.core reaches it with
+  Loaded only when a server is given `:tls` (plumeria.server reaches it with
   requiring-resolve), so a plaintext-only program never loads libssl.
 
   The memory-BIO shape and the OpenSSL pinning are adapted from
@@ -460,7 +460,7 @@
   "A server-mode TlsConn over accepted socket `sock`, on the registry's first
   context (handshake! moves it to the SNI pick), or nil when SSL_new fails.
   `:write-until` (an atom) and `:write-ms` bound its TLS-layer writes the way
-  plumeria.core's deadline writer bounds a response."
+  plumeria.connection's deadline writer bounds a response."
   ([sock reg] (accept sock reg {}))
   ([sock reg {:keys [write-until write-ms]}]
    (let [ssl (SSL-new (:ctx (first @reg)))]
@@ -578,7 +578,7 @@
 
 (defn server
   "Load and validate every pair in `:certs` (before any port is bound) and
-  answer the handle plumeria.core keeps:
+  answer the handle plumeria.server keeps:
   {:registry :wrap (fn [sock] conn-or-nil) :handshake (fn [conn] reason-or-nil)
    :handshake-ms n :retired :reload-off :stop (fn [])}. `on-error` takes one :on-error
   event (reload failures). A fiber checks the files every :reload-ms until

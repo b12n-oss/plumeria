@@ -8,10 +8,10 @@
   for an HTTP/1.0 client, whose body ends when the connection closes) or a
   File (Content-Length from its size) — paired with chunk (wire-encode one chunk of a
   chunked-transfer body) and chunk-end (the terminating zero-length chunk) for
-  a handler that writes its body incrementally via plumeria.core's
+  a handler that writes its body incrementally via plumeria.write's
   :stream mechanism. Both render and render-head take the framework-chosen
   Connection value (\"close\" or \"keep-alive\", passed in by the caller —
-  plumeria.core decides keep-alive vs close per HTTP/1.1 rules); header
+  plumeria.connection decides keep-alive vs close per HTTP/1.1 rules); header
   names are lower-cased (valid — HTTP header names are case-insensitive), a
   header whose name isn't a token or whose value holds CR, LF or NUL is dropped
   (no response splitting), and framework framing headers

@@ -110,7 +110,7 @@
 
 (deftest reads-run-on-the-disk-pool
   (let [seen (atom [])]
-    (with-redefs [plumeria.core/read-slice
+    (with-redefs [plumeria.write/read-slice
                   (fn [^java.io.InputStream in ^bytes buf n]
                     (swap! seen conj (fibers/pool-name (fibers/pool-of (fibers/current-fiber))))
                     (.read in buf 0 (int n)))]
@@ -178,7 +178,7 @@
         srv    (http/run-server (fn [_] {:status 200 :body big-f})
                                 {:port 0 :idle-ms 5000 :on-error #(swap! events conj (:type %))})
         before (http/open-file-transfers)]
-    (with-redefs [plumeria.core/read-slice
+    (with-redefs [plumeria.write/read-slice
                   (fn [^java.io.InputStream in ^bytes buf n]
                     (if (= 2 (swap! calls inc))
                       (throw (java.io.IOException. "EIO"))
