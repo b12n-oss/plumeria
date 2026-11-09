@@ -50,7 +50,7 @@ doesn't cover yet: open an issue.
 ## Requirements
 
 - **Jolt 0.8.15 or newer**, for `jolt.socket`, `jolt.fibers` and read timeouts on
-  a fiber. Tested on 0.8.24. Plain HTTP needs nothing else: no libuv, no native
+  a fiber. Tested on 0.8.25. Plain HTTP needs nothing else: no libuv, no native
   libraries.
 - **OpenSSL 3**, only for HTTPS (`:tls`). On macOS that's Homebrew's `openssl@3`
   (`/opt/homebrew/opt/openssl@3/lib` or `/usr/local/opt/openssl@3/lib`), never the
