@@ -9,7 +9,8 @@
   fiber. Every writer answers true only if the whole response went out, so
   the caller can decide keep-alive. No server state here: errors go to the
   `report` fn the caller passes."
-  (:require [plumeria.response :as response]
+  (:require [plumeria.handler-pool :as hp]
+            [plumeria.response :as response]
             [clojure.core.async :as a]
             [jolt.fibers :as fib]))
 
@@ -63,10 +64,8 @@
   [data]
   (let [b (response/data->bytes data)] (when (pos? (alength b)) b)))
 
-(defn- stream-chunks!
-  "Run `stream-fn` with a write! closure that frames each call (a chunk, or
-  raw bytes when not `chunked?`) and sends it, then the chunked terminator.
-  Answers true only if every send succeeded and the stream didn't throw."
+(defn- stream-chunks-here!
+  "stream-chunks!'s body, on the calling fiber."
   [send! stream-fn chunked? report]
   (let [ok?    (atom true)
         frame  (if chunked? response/chunk unchunked-frame)
@@ -85,21 +84,31 @@
     ;; An unchunked (HTTP/1.0) stream has no terminator; the close ends it.
     (and @ok? (or (not chunked?) (send! response/chunk-end)))))
 
+(defn- stream-chunks!
+  "Run `stream-fn` with a write! closure that frames each call (a chunk, or
+  raw bytes when not `chunked?`) and sends it, then the chunked terminator.
+  Answers true only if every send succeeded and the stream didn't throw. With
+  a `pool` (A.3: the request's :handler-pool) all of it runs there, the
+  connection fiber parked until it ends; `send!` is safe from any fiber."
+  [send! stream-fn chunked? report pool]
+  (hp/run pool #(stream-chunks-here! send! stream-fn chunked? report)))
+
 (defn- write-stream!
   "Write a streaming response: the header block, then (:stream resp) driven
   via a write! closure that chunk-encodes each call, then the terminator.
   Returns true only if every step succeeded — same true/false contract as
   write-resp!, consumed identically by the keep-alive gate in plumeria.connection.
   A HEAD request or a bodyless status writes the header block alone and never
-  runs the stream fn. `opts`: {:connection :head? :chunked? :report}.
+  runs the stream fn. `opts`: {:connection :head? :chunked? :report
+  :handler-pool}.
 
   With :chunked? false (an HTTP/1.0 client, F.2b) each write! goes out as
   raw bytes with no terminator, and the caller closes the connection to end
   the body. Such a client can't tell a stream cut short by a throw from a
   complete one; HTTP/1.0 has no way to say so."
-  [send! resp {:keys [head? chunked? report] :as opts}]
+  [send! resp {:keys [head? chunked? report handler-pool] :as opts}]
   (if-let [head (render-head-or-500 send! resp (if chunked? :chunked :close) opts)]
-    (send-head! send! head (head-only? resp head?) #(stream-chunks! send! (:stream resp) chunked? report))
+    (send-head! send! head (head-only? resp head?) #(stream-chunks! send! (:stream resp) chunked? report handler-pool))
     false))
 
 ;; Bytes per write slice (see the write deadline notes in plumeria.connection) and per
@@ -264,7 +273,7 @@
 
 (defn write-response!
   "Write `resp` by its body `kind` with the writer for it. `wopts`:
-  {:connection :head? :chunked? :report :pool}. An InputStream body is closed
+  {:connection :head? :chunked? :report :pool :handler-pool}. An InputStream body is closed
   on every path (HEAD, 204, failure)."
   [send! resp kind {:keys [connection head? report] :as wopts}]
   (let [body (:body resp)]

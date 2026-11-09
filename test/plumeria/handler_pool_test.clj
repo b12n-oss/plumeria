@@ -1,7 +1,8 @@
 (ns plumeria.handler-pool-test
   "A.3: :handler-pool runs picked handlers and their response bodies on a
   jolt.fibers pool."
-  (:require [clojure.test :refer [deftest is testing run-tests]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing run-tests]]
             [jolt.ffi :as ffi]
             [jolt.fibers :as fib]
             [plumeria.core :as http]
@@ -233,6 +234,130 @@
     (try (is (= 503 (:status (get! (:port h) "/"))))
          (is (< (ms-since t0) 900) "the 503 didn't wait for the pinned call")
          (is (wait-until #(some (comp #{:async-timeout} :type) @evs) 1000))
+         (finally ((:stop h))))))
+
+;; ---- Task 4: response bodies on the pool ------------------------------------
+
+(defn- read-chunked
+  "A chunked body from `in`, as a String (the head already read); nil when
+  the stream ends before the terminating chunk."
+  [in]
+  (let [out (java.io.ByteArrayOutputStream.)]
+    (loop []
+      (when-let [line (client/read-line-bytes in)]
+        (let [n (Long/parseLong (str/trim (first (str/split line #";"))) 16)]
+          (if (zero? n)
+            (do (client/read-line-bytes in) (String. (.toByteArray out) "UTF-8"))
+            (let [b (client/read-n in n)]
+              (.write out ^bytes b 0 (alength ^bytes b))
+              (when (= n (alength ^bytes b))
+                (client/read-line-bytes in)
+                (recur)))))))))
+
+(defn- get-chunked! [port path]
+  (let [[s in] (client/open port)]
+    (try (client/send! s (str "GET " path " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+         (let [head (client/read-head in)] [head (read-chunked in)])
+         (finally (client/close s)))))
+
+(deftest stream-fn-runs-on-the-pool
+  (let [p (fib/pool {:size 1}) where (atom :unset)
+        h (http/run-server (fn [_] {:status 200 :stream (fn [w] (reset! where (here)) (w "ab") (w "cd"))})
+                           {:port 0 :handler-pool p})]
+    (try (is (= "abcd" (second (get-chunked! (:port h) "/"))))
+         (is (identical? p @where))
+         (finally ((:stop h)) (fib/shutdown! p)))))
+
+(defn- recording-stream
+  "An InputStream that records the pool it is read on, pins 50 ms on its
+  first read, then serves `text`."
+  [where ^String text]
+  (let [in (java.io.ByteArrayInputStream. (.getBytes text "UTF-8")) first? (atom true)
+        note! (fn [] (reset! where (here)) (when (compare-and-set! first? true false) (pin! 50)))]
+    (proxy [java.io.InputStream] []
+      (read
+        ([] (note!) (.read in))
+        ([b] (note!) (.read in ^bytes b))
+        ([b off len] (note!) (.read in ^bytes b (int off) (int len))))
+      (close [] (.close in)))))
+
+(deftest inputstream-body-read-on-the-pool
+  (let [p (fib/pool {:size 1}) where (atom :unset)
+        h (http/run-server (fn [_] {:status 200 :body (recording-stream where "xyz")}) {:port 0 :handler-pool p})]
+    (try (is (= "xyz" (second (get-chunked! (:port h) "/"))))
+         (is (identical? p @where))
+         (finally ((:stop h)) (fib/shutdown! p)))))
+
+(deftest seq-body-on-the-pool
+  (let [p (fib/pool {:size 1}) where (atom :unset)
+        h (http/run-server (fn [_] {:status 200 :body (map (fn [x] (reset! where (here)) x) ["a" "b"])})
+                           {:port 0 :handler-pool p})]
+    (try (is (= "ab" (second (get-chunked! (:port h) "/"))))
+         (is (identical? p @where))
+         (finally ((:stop h)) (fib/shutdown! p)))))
+
+(deftest unpicked-bodies-stay-inline
+  (let [where (atom :unset)
+        h (http/run-server (fn [_] {:status 200 :stream (fn [w] (reset! where (here)) (w "x"))})
+                           {:port 0 :handler-pool {:size 1 :when slow?}})]
+    (try (is (= "x" (second (get-chunked! (:port h) "/fast"))))
+         (is (nil? @where))
+         (finally ((:stop h))))))
+
+(deftest a-pinned-stream-doesnt-stall-other-requests
+  (let [h (http/run-server (fn [req] (if (slow? req)
+                                       {:status 200 :stream (fn [w] (w "a") (pin! 1500) (w "b"))}
+                                       {:status 200 :body "fast"}))
+                           {:port 0 :handler-pool {:size 1 :when slow?}})]
+    (try
+      (let [slow (fib/spawn #(get-chunked! (:port h) "/slow"))
+            _    (Thread/sleep 100)
+            t0   (System/currentTimeMillis)]
+        (is (= "fast" (body (get! (:port h) "/fast"))))
+        (is (< (ms-since t0) 500))
+        (is (= "ab" (second (fib/join slow)))))
+      (finally ((:stop h))))))
+
+(deftest stream-throw-on-the-pool
+  (let [[h evs] (serve-reporting (fn [_] {:status 200 :stream (fn [w] (w "a") (throw (ex-info "mid" {})))})
+                                 {:handler-pool {:size 1}})]
+    (try (let [[head b] (get-chunked! (:port h) "/")]
+           (is (re-find #"^http/1.1 200" head))
+           (is (nil? b) "no terminating chunk"))
+         (is (wait-until #(some (comp #{:stream-threw} :type) @evs) 1000))
+         (finally ((:stop h))))))
+
+(deftest head-never-runs-the-stream-fn
+  (let [ran (atom false)
+        h (http/run-server (fn [_] {:status 200 :stream (fn [w] (reset! ran true) (w "x"))})
+                           {:port 0 :handler-pool {:size 1}})
+        [s in] (client/open (:port h))]
+    (try (client/send! s "HEAD / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+         (is (= 200 (:status (client/read-response in true))))
+         (is (false? @ran))
+         (finally (client/close s) ((:stop h))))))
+
+(def tls-dir (str (or (System/getenv "JOLT_PWD") (System/getProperty "user.dir")) "/test/resources/tls/"))
+(defn- tls-pair [n] {:cert (str tls-dir n "-cert.pem") :key (str tls-dir n "-key.pem")})
+
+(deftest tls-stream-from-the-pool
+  (let [chunk (apply str (repeat 20000 "z"))
+        h (http/run-server (fn [_] {:status 200 :stream (fn [w] (dotimes [_ 3] (w chunk)))})
+                           {:port 0 :tls {:certs [(tls-pair "a")] :handshake-ms 2000} :handler-pool {:size 1}})
+        [c in] (client/tls-open (:port h) "a.test")]
+    (try (client/tls-send! c "GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n")
+         (is (re-find #"^http/1.1 200" (client/read-head in)))
+         (is (= 60000 (count (read-chunked in))))
+         (finally (client/tls-close c) ((:stop h))))))
+
+(deftest access-log-counts-a-pool-stream
+  (let [log (atom [])
+        h (http/run-server (fn [_] {:status 200 :stream (fn [w] (w "hello"))})
+                           {:port 0 :handler-pool {:size 1} :access-log #(swap! log conj %)})]
+    (try (is (= "hello" (second (get-chunked! (:port h) "/"))))
+         (is (wait-until #(seq @log) 1000))
+         (is (= 200 (:status (first @log))))
+         (is (> (:bytes (first @log)) 5) "the head and the body")
          (finally ((:stop h))))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.handler-pool-test)]
