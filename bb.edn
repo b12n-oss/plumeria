@@ -14,6 +14,7 @@
 ;;   bb drop-check      as root (sudo): :run-as drops to nobody and can't get root back (H.17)
 ;;   bb bench           ab matrix vs minimal Undertow/Jetty (benchmark/README.md)
 ;;   bb metrics         jolt-metrics report: refactoring queue, hotspots (report only)
+;;   bb metrics:json    / metrics:html  the same as JSON, or as target/metrics.html
 ;;   bb serve           run the demo hello server on :18090 (Ctrl-C to stop)
 ;;   bb eval "(+ 1 2)"  evaluate a Jolt form
 ;;   bb repl            start a Jolt REPL with this project on the path
@@ -168,7 +169,7 @@
   ;; Report only: findings never fail these. metrics.cli exits non-zero
   ;; only on bad usage or a missing directory, and that exit passes through.
   metrics
-  {:doc "jolt-metrics report over the repo (Markdown; findings never fail it). Extra args go to metrics.cli: an output file, --top N, --no-git, --exclude GLOB"
+  {:doc "jolt-metrics report over the repo (Markdown; findings never fail it). Extra args go to metrics.cli: an output file (its extension picks the format), --top N, --no-git, --exclude GLOB"
    :task (do (check-jolt!)
              (let [{:keys [exit]} (apply shell {:extra-env jolt-env :continue true}
                                          jolt "-M:metrics" "." *command-line-args*)]
@@ -179,6 +180,24 @@
    :task (do (check-jolt!)
              (let [{:keys [exit]} (apply shell {:extra-env jolt-env :continue true}
                                          jolt "-M:metrics" "." "--format" "edn" *command-line-args*)]
+               (System/exit exit)))}
+
+  metrics:json
+  {:doc "jolt-metrics' lean JSON report, for tools (findings never fail it). Extra args as for metrics"
+   :task (do (check-jolt!)
+             (let [{:keys [exit]} (apply shell {:extra-env jolt-env :continue true}
+                                         jolt "-M:metrics" "." "--format" "json" *command-line-args*)]
+               (System/exit exit)))}
+
+  metrics:html
+  {:doc "jolt-metrics as one self-contained HTML page, target/metrics.html unless a file comes first (findings never fail it). Extra args as for metrics"
+   :task (do (check-jolt!)
+             (let [args *command-line-args*
+                   out? (and (seq args) (not (str/starts-with? (first args) "-")))
+                   args (if out? args (cons "target/metrics.html" args))
+                   _    (some-> (fs/parent (first args)) fs/create-dirs)
+                   {:keys [exit]} (apply shell {:extra-env jolt-env :continue true}
+                                         jolt "-M:metrics" "." "--format" "html" args)]
                (System/exit exit)))}
 
   ;; ─────────────────────────────── Run / dev ───────────────────────────────
@@ -207,11 +226,11 @@
   {:doc "Grouped cheat-sheet of the bb tasks (easier to scan than the flat `bb tasks`)."
    :task (let [tasks  (:tasks (clojure.edn/read-string (slurp "bb.edn")))
                brief  (fn [t] (str (:doc (get tasks (symbol t)))))
-               line   (fn [t] (println (format "  bb %-11s %s" t (brief t))))
+               line   (fn [t] (println (format "  bb %-12s %s" t (brief t))))
                groups [["Verify"     ["doctor"]]
                        ["Test"       ["test"]]
                        ["HTTP"       ["smoke" "leak-check" "emfile-check" "drop-check" "bench" "bench-micro" "serve"]]
-                       ["Quality"    ["metrics" "metrics:edn"]]
+                       ["Quality"    ["metrics" "metrics:edn" "metrics:json" "metrics:html"]]
                        ["Dev"        ["eval" "repl"]]
                        ["Info"       ["info"]]]]
            (doseq [[title names] groups]
