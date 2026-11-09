@@ -50,15 +50,13 @@
     (fib/shutdown! p)))
 
 (deftest a-bad-option-throws-before-binding
-  ;; the port is still free afterwards: binding it again works
-  (let [h0   (http/run-server (fn [_] {:status 200}) {:port 0})
-        port (:port h0)]
-    ((:stop h0))
-    (is (thrown? clojure.lang.ExceptionInfo
-                 (http/run-server (fn [_] {:status 200}) {:port port :handler-pool {:size 0}})))
-    (let [h (http/run-server (fn [_] {:status 200}) {:port port})]
-      (is (= port (:port h)))
-      ((:stop h)))))
+  ;; the port is held by a running server: a bind would fail with a
+  ;; BindException, so the :handler-pool message proves the check came first
+  (let [h0 (http/run-server (fn [_] {:status 200}) {:port 0})]
+    (try (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^plumeria: :handler-pool"
+                               (http/run-server (fn [_] {:status 200})
+                                                {:port (:port h0) :handler-pool {:size 0}})))
+         (finally ((:stop h0))))))
 
 (deftest an-owned-pool-is-shut-down-by-stop
   ;; the run-server handle carries the started pool as :handler-pool (nil when off)
