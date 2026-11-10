@@ -319,7 +319,7 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   adds a plain listener answering 301, and `plumeria.https/wrap-hsts` the HSTS
   header. OpenSSL's atexit cleanup is skipped (it raced exiting threads, about 5
   exits in 18 of the tests). Keep-alive over TLS ran at 0.76-0.85 of plaintext
-  on loopback; new connections at 299/s, see `P.4`. jolt upstream: a fiber
+  on loopback; new connections: see `P.4` (ab's 299/s was ab's limit). jolt upstream: a fiber
   should not be preempted inside a foreign callback (not filed yet).
 - [ ] **`F.19` · Automatic certificates (ACME).** Obtain and renew Let's Encrypt
   certificates in-process (HTTP-01 on the `:redirect-http` listener), feeding
@@ -335,11 +335,16 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   it off with one `:tls-reload-disabled` event. `bb drop-check` (as root) is
   the real gate; `bb test` covers everything around the switch. The systemd
   alternative (`CAP_NET_BIND_SERVICE`) is in the README.
-- [ ] **`P.4` · TLS handshake cost.** ab at c=10 got 299 new HTTPS connections a
-  second (p50 31 ms); one sequential `openssl s_time` client got about 490 (TLS
-  1.2), with the server spending about 0.9 ms of CPU each. The 31 ms median
-  isn't explained. Probe the per-handshake allocations (two 17 KB native
-  buffers and one heap buffer each) and whether a write stalls on Nagle.
+- [x] **`P.4` · TLS handshake cost.** (done 2026-11-10, no code change) ab at
+  c=10 got 299 new HTTPS connections a second (p50 31 ms), and that was ab's
+  limit. Timing `tls/handshake!`'s phases: `SSL_do_handshake` about 0.11 ms a
+  call (two per handshake); at c=1 the long wait (2.1 ms p50) is the read after
+  the server's flight, i.e. ab's turn; at c=10 every read waits 5 to 8 ms, ten
+  connections queueing in one client. Ten parallel `openssl s_time -new`
+  clients got 2,883 to 4,319/s against ab's 275 to 393 on the same server, at
+  about 0.86 ms of server CPU per connection (~2.5 of 10 cores at 2,931/s).
+  `TLS=1 bb bench` now ends with that s_time cell. The allocation and Nagle
+  probes weren't needed.
 - [x] **`F.9` · `Expect: 100-continue`.** (done 2026-10-12) A client that sends
   it holds its body until the server answers `100 Continue`; curl sends it on
   large POSTs and waits 1 s before giving up, so a 2 MB curl POST took 1.11 s.

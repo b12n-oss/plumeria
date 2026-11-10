@@ -755,9 +755,11 @@ and nothing limits the transfer rate. `benchmark/README.md` has the table.
 
 Over HTTPS (TLS 1.2, an ECDSA P-256 certificate), keep-alive `/plaintext` ran
 at 0.85 of the same run's plain rate with 10 clients and 0.76 with 100. New
-connections are the slow part: 299 handshakes a second from ab with 10 clients,
-which isn't explained yet and is a follow-up. A browser reuses its connection,
-so most traffic rides the keep-alive numbers.
+connections cost about 0.86 ms of server CPU each, handshake and request
+together. Ten parallel `openssl s_time` clients opened 2,900 to 4,300 new
+connections a second; ab tops out near 300 a second because its single
+client is the limit, which `benchmark/README.md` shows. A browser reuses its
+connection, so most traffic rides the keep-alive numbers.
 
 ## Not yet (deferred to follow-on work)
 

@@ -10,7 +10,8 @@
 #   JSON=1 benchmark/run.sh                 # add a /json pass
 #   BIG=1 benchmark/run.sh                  # add the 32 MB GET and POST cells (plumeria)
 #   GZIP=1 benchmark/run.sh                 # add the wrap-gzip ka cells (plumeria)
-#   TLS=1 benchmark/run.sh                  # add HTTPS cells (plumeria, ab -f TLS1.2)
+#   TLS=1 benchmark/run.sh                  # add HTTPS cells (plumeria, ab -f TLS1.2, and
+#                                           # parallel openssl s_time; OPENSSL=path to pick one)
 #   STATIC=1 benchmark/run.sh               # add the wrap-static cells (plumeria;
 #                                           # PLUMERIA_FILE_THREADS=n sets :file-threads)
 #   SETTLE=0 benchmark/run.sh               # don't wait for TIME_WAIT between cells
@@ -23,7 +24,7 @@
 # server set and the BIG cells are plumeria's.
 #
 # Requires: ab (ApacheBench), curl, timeout, lsof, the Clojure CLI (for the JVM
-# references), jolt. Results print to stdout; server logs go to mktemp files
+# references), jolt; TLS=1 also needs OpenSSL 3's openssl. Results print to stdout; server logs go to mktemp files
 # named on startup.
 
 set -euo pipefail
@@ -368,6 +369,36 @@ fi
 # (compression per request). ka only, since plain is the connect ceiling.
 # HTTPS cells (plumeria): keep-alive /plaintext over TLS next to the same
 # run's plaintext cell, and new connections (no -k: one handshake per request)
+# ab is one single-threaded client, and its TLS new-connection rate tops out
+# near 300/s on its own side (P.4: the server waits on ab between handshake
+# flights). This cell runs PROCS parallel `openssl s_time -new` clients for
+# STIME_SECS each, one new TLS 1.2 connection plus a GET /plaintext per
+# connection, and prints their summed rate.
+OPENSSL="${OPENSSL:-}"
+if [ -z "$OPENSSL" ]; then
+  for o in /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+    if [ -x "$o" ]; then OPENSSL="$o"; break; fi
+  done
+  OPENSSL="${OPENSSL:-openssl}"
+fi
+stime_new() { # label port procs
+  local label="$1" port="$2" procs="$3" secs="${STIME_SECS:-8}" out pids=() p
+  out="$(mktemp -d)"
+  for i in $(seq 1 "$procs"); do
+    "$OPENSSL" s_time -connect "127.0.0.1:$port" -new -time "$secs" -tls1_2 -www /plaintext \
+      >"$out/$i" 2>&1 &
+    pids+=("$!")
+  done
+  # only the clients: a bare wait would also wait on the servers started above
+  for p in "${pids[@]}"; do wait "$p" || true; done
+  awk -v label="$label" -v procs="$procs" -v secs="$secs" '
+    / real seconds,/ { n += $1; ok++; if ($7 + 0 == 0) empty++ }
+    END {
+      if (ok != procs || empty) { printf "%-18s s_time x%d FAILED (%d of %d reported, %d read nothing)\n", label, procs, ok, procs, empty; exit }
+      printf "%-18s s_time x%d new  %8.1f conn/s  (%d connections in %ds)\n", label, procs, n / secs, n, secs
+    }' "$out"/*
+  rm -rf "$out"
+}
 if [ -n "${TLS:-}" ] && wants plumeria; then
   # bench_server prints this once the HTTPS listener is bound (wait_up's
   # plain-http probe can't speak to it)
@@ -380,6 +411,7 @@ if [ -n "${TLS:-}" ] && wants plumeria; then
     AB_SCHEME=https run_ab "plumeria https" "$PLUMERIA_TLS_PORT" ka "$c"
   done
   AB_SCHEME=https run_ab "plumeria https" "$PLUMERIA_TLS_PORT" plain 10
+  stime_new "plumeria https" "$PLUMERIA_TLS_PORT" 10
 fi
 
 GZ_AE="Accept-Encoding: gzip"
