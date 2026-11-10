@@ -344,3 +344,29 @@ the server used about 0.9 ms of CPU per new connection, which doesn't
 account for ab's 31 ms median. That gap isn't explained yet. Handshake cost
 is a follow-up, since a browser reuses its connection and most traffic rides
 the keep-alive rows.
+
+### Handler pools (`PLUMERIA_HANDLER_POOL=n`, plumeria only)
+
+`examples/bench_server.clj` reads `PLUMERIA_HANDLER_POOL`: set to a number, it
+starts with `:handler-pool {:size n}`, so every request's handler runs on a
+pool of `n` carriers and the connection fiber parks until it answers. The A/B
+runs three servers at once: `main` at `51eee65`, the A.3 branch with the
+option off, and the branch with `PLUMERIA_HANDLER_POOL=10` (one per core).
+Keep-alive `/plaintext`, `ab -k -n 10000`, six rounds with the server order
+rotated each round, after a 5,000-request warm-up of each.
+
+2026-11-10, jolt v0.8.25, 10 cores, load 7.9 at the start. Medians, with the
+ratio to `main`:
+
+| cell | main | off | ratio | pool on every request | ratio |
+|---|---:|---:|---:|---:|---:|
+| ka c=10 | 29.9k | 30.4k | 1.02 | 24.2k | 0.81 |
+| ka c=100 | 25.8k | 29.9k | 1.16 | 24.3k | 0.94 |
+
+The option off costs nothing this host can measure. An earlier three-round
+run in a fixed order (always `main` first) put the off column at 0.91 / 0.81,
+which the rotated run didn't reproduce, so that gap was the order. With every
+request on the pool, c=10 loses about 8 µs a request (41 against 33 µs), in
+line with a spawn plus a join, measured alone at 10 to 12 µs. For a handler
+that blocks in C for milliseconds that is noise, and `:when` keeps it off the
+requests that don't need the pool.

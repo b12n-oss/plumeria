@@ -12,6 +12,7 @@
   as does an async timeout's :plumeria.core/close?."
   (:require [plumeria.socket :as socket]
             [plumeria.conn :as conn]
+            [plumeria.handler-pool :as hp]
             [plumeria.parse :as parse]
             [plumeria.proxy :as proxy]
             [plumeria.response :as response]
@@ -191,7 +192,7 @@
   "Write the handler's response `resp` to `req`, and answer whether the
   connection stays open for another request. `body-keep?` false (a streamed
   body left unread or failed) forces Connection: close."
-  [send! req resp {:keys [parsed opts head?] :as ropts}]
+  [send! req resp {:keys [parsed opts head? handler-pool] :as ropts}]
   (if (and (map? resp) (contains? resp :ring.websocket/listener))
     ;; a listener on a streamed request: a body means it isn't a handshake
     (do (write/write-resp! send! {:status 400 :body "bad request"} "close" head?) false)
@@ -203,7 +204,8 @@
           keep    (keep-connection? resp kind chunked ropts)
           sent-ok (write/write-response! send! resp kind
                                    {:connection (if keep "keep-alive" "close") :head? head?
-                                    :chunked? chunked :report report :pool (:plumeria.core/file-pool opts)})]
+                                    :chunked? chunked :report report :pool (:plumeria.core/file-pool opts)
+                                    :handler-pool handler-pool})]
       (and keep sent-ok))))
 
 ;; ---- async handlers (F.13b) -------------------------------------------------
@@ -240,6 +242,7 @@
   "The response for the first answer `r`: rethrow a raise, 503 past the timeout."
   [r req opts]
   (cond
+    (contains? r :fatal) (throw (:fatal r))
     (contains? r :threw) (throw (as-ex (:threw r)))
     (:timed-out r) (do (report! opts {:type :async-timeout :request req})
                        {:status 503 :body "service unavailable" :plumeria.core/close? true})
@@ -247,14 +250,18 @@
 
 (defn- invoke-async
   "Ring's (handler req respond raise), waiting (parked) for the first of respond
-  and raise for at most :async-timeout-ms."
-  [handler req opts]
+  and raise for at most :async-timeout-ms. With a `pool` (A.3) the call is
+  started there and not waited for: the timeout still bounds the wait."
+  [handler req opts pool]
   ;; only the first answer counts; a later one is still accounted for
   (let [p       (promise)
         respond (respond-fn p)
         raise   (raise-fn p req opts)]
-    (try (handler req respond raise)
-         (catch Exception e (raise e)))
+    ;; on a pool nobody joins the call, so an Error from it is handed back
+    ;; here (as :fatal) and rethrown, which closes the connection as inline
+    (hp/spawn! pool #(try (handler req respond raise)
+                          (catch Exception e (raise e))
+                          (catch Throwable t (deliver p {:fatal t}))))
     (deref p (:async-timeout-ms opts) nil)
     (deliver p {:timed-out true})                ; first wins: a late answer is ignored
     (async-result @p req opts)))
@@ -263,13 +270,15 @@
   "Call `handler` on `req`: (handler req) normally, or with :async? Ring's
   (handler req respond raise), waiting (parked) for the first of respond and
   raise for at most :async-timeout-ms. A raise, or a throw from the call
-  itself, is rethrown here so both modes report and answer it the same way.
+  itself (an Exception raised, an Error rethrown as it is, also from a
+  pool), is rethrown here so both modes report and answer it the same way.
   Past the timeout it answers 503 with :plumeria.core/close? (the connection closes) and
-  reports :async-timeout; a later respond or raise is ignored."
-  [handler req opts]
+  reports :async-timeout; a later respond or raise is ignored. With a `pool`
+  (A.3) the call runs there and this fiber parks until it ends."
+  [handler req opts pool]
   (if (:async? opts)
-    (invoke-async handler req opts)
-    (handler req)))
+    (invoke-async handler req opts pool)
+    (if pool (hp/run pool #(handler req)) (handler req))))
 
 ;; ---- streamed request bodies (F.12) ----------------------------------------
 (defn- stream-body?
@@ -338,15 +347,17 @@
                                     {:max-body (:max-stream-body opts),
                                      :on-first-read #(when continue? (send! continue-bytes))})
         req       (assoc req0 :body (:stream body))
-        outcome   (try {:resp (invoke-handler handler req opts)}
+        pool      (volatile! nil)
+        outcome   (try (vreset! pool (hp/pick (:plumeria.core/handler-pool opts) req))
+                       {:resp (invoke-handler handler req opts @pool)}
                        (catch Exception e {:threw e})
                        (finally (conn/finish! body)))]
-    (assoc outcome :body body :req req :continue? continue?)))
+    (assoc outcome :body body :req req :continue? continue? :pool @pool)))
 
 (defn- streamed-reply
   "Answer a streamed request's `outcome`. Answers whether the connection stays open."
   [{:keys [send! window opts] :as ctx} {:keys [head?] :as request}
-   {:keys [body req continue? threw resp]}]
+   {:keys [body req continue? threw resp pool]}]
   (let [failure (:failure @(:state body))]
     (cond
       (and threw (= failure :eof)) false                 ; the peer is gone
@@ -360,7 +371,7 @@
             ;; its own thread: closing, not draining, keeps the reader single
             keep? (and (not (:plumeria.core/close? resp)) (body-keep? body continue?))]
         (disarm-window! window)
-        (respond! send! req resp (assoc (respond-opts ctx request) :body-keep? keep?))))))
+        (respond! send! req resp (assoc (respond-opts ctx request) :body-keep? keep? :handler-pool pool))))))
 
 (defn- serve-streamed!
   "Run the handler on a streamed body (F.12) and write its response. Answers
@@ -435,12 +446,15 @@
       :else body)))
 
 (defn- run-handler
-  "The handler's response to `req`; a throw is reported and answered 500."
+  "{:resp r :pool p}: the handler's response to `req` and the :handler-pool
+  pool it ran on (nil inline). A throw, from the handler or from picking the
+  pool, is reported and answered 500 with no pool."
   [{:keys [handler opts]} req]
-  (try (invoke-handler handler req opts)
+  (try (let [pool (hp/pick (:plumeria.core/handler-pool opts) req)]
+         {:resp (invoke-handler handler req opts pool) :pool pool})
        (catch Exception e
          (report! opts {:type :handler-threw :throwable e :request req})
-         {:status 500 :body "error"})))
+         {:resp {:status 500 :body "error"} :pool nil})))
 
 (defn- upgrade!
   "F.6: 101 and the socket takes the connection (or 400/426 for a request that
@@ -459,10 +473,10 @@
 (defn- answer!
   "Run the handler on `req` and answer it. Answers whether the connection stays open."
   [ctx request req]
-  (let [resp (run-handler ctx req)]
+  (let [{:keys [resp pool]} (run-handler ctx req)]
     (if (and (map? resp) (contains? resp :ring.websocket/listener))
       (do (upgrade! ctx req resp) false)
-      (respond! (:send! ctx) req resp (respond-opts ctx request)))))
+      (respond! (:send! ctx) req resp (assoc (respond-opts ctx request) :handler-pool pool)))))
 
 (defn- serve-buffered!
   "Read the whole body, then answer. Answers whether the connection stays open."

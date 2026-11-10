@@ -21,7 +21,7 @@ failure hook). Details are in each entry below.
    (done), `F.6` WebSocket (done), `F.13` a Ring adapter entry point
    (done), `F.13b` async handlers (done), `F.14` gzip (done), `F.15` static files with caching and
    ranges (done), `F.16` cookies (done), `F.17` multipart (done).
-3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools, `F.7` TLS
+3. Bigger tracks: `A.1`/`A.2` supervision with `A.3` handler pools (done), `F.7` TLS
    (done; `H.17` dropping root done; `F.19` ACME follows), `F.18` request logging
    and metrics (done).
 
@@ -531,11 +531,23 @@ added, so the track is unblocked.
 - [ ] **`A.1` · Actor kernel** — gen-server, mailboxes, links / monitors.
 - [ ] **`A.2` · Supervised worker pool** for the HTTP server (fault tolerance) — depends
   on `A.1`. This is what would make the server production-grade under handler crashes.
-- [ ] **`A.3` · Handler pools.** A `:handler-pool` option that runs handlers on
-  a `jolt.fibers/pool` (jolt 0.8.21) of their own, so a handler that blocks in a
-  foreign call stalls only that pool, not the connection fibers. The same pools
-  could move `File` body reads off the connection fiber and retire invariant
-  1's one exception.
+- [x] **`A.3` · Handler pools.** (done 2026-11-10) `:handler-pool` takes a
+  `jolt.fibers` pool or `{:pool p | :size n :when pred}`, checked before
+  anything binds. A picked request's handler runs on the pool and the
+  connection fiber parks until it answers. Its response body (a `:stream`
+  fn, an `InputStream`, a lazy seq) and a `:stream-body` request body run
+  there too, and so does an async handler. Unpicked requests stay inline. A
+  `:size` pool belongs to the server and is shut down by the stop fn; a
+  passed pool outlives it. On one carrier a handler pinned in `usleep` for
+  1.5 s held a second request for over a second without the pool and under
+  500 ms with it (`handler_pool_stall_test`). A probe found what the pool
+  can't fix: a C call bound without `{:blocking true}` makes Chez's collector
+  wait for it, so an allocating thread anywhere waited 1.44 s behind it (40 ms
+  with `:blocking`); the README says so. `ab -k` `/plaintext`, six rotated
+  rounds against `main` on jolt v0.8.25: off 1.02 / 1.16 (c=10 / c=100), within
+  noise, and every request on the pool 0.81 / 0.94, about 8 µs per picked
+  request. `File` bodies stay on the disk pool (`:file-threads`), so invariant
+  1's metadata exception stands.
 
 ## Sources
 

@@ -11,6 +11,7 @@
   (:require [plumeria.socket :as socket]
             [plumeria.conn :as conn]
             [plumeria.connection :as connection]
+            [plumeria.handler-pool :as hp]
             [plumeria.https :as https]
             [plumeria.privileges :as privileges]
             [plumeria.proxy :as proxy]
@@ -311,6 +312,7 @@
                   ;; returns at once; a producer stuck in a read ends
                   ;; when the read returns and its put is refused
                   (fib/shutdown! pool)
+                  (hp/stop! (:plumeria.core/handler-pool opts))
                   (when tls (free-tls-when-gone! tls server))
                   drained))))
 
@@ -323,7 +325,9 @@
   [{:keys [ss opts] :as bound} handler]
   (let [;; made once the port is bound, so a failed bind leaves no threads
         pool   (fib/pool {:name :plumeria-file :size (:file-threads opts)})
-        opts   (assoc opts :plumeria.core/file-pool pool)
+        hpool  (hp/start (:plumeria.core/handler-pool opts))
+        opts   (assoc opts :plumeria.core/file-pool pool :plumeria.core/handler-pool hpool)
+        bound  (assoc bound :opts opts)
         server {:conns (atom {}) :stopping (atom false) :stats (connection/new-stats)}]
     (start-reaper! server opts)
     (swap! accepting inc)
@@ -331,6 +335,7 @@
     {:port  (socket/bound-port ss)
      :host  (:host opts)
      :stats (stats-fn server)
+     :handler-pool (:pool hpool)
      :stop  (stop-fn bound server pool)}))
 
 (defn- bind-listeners!
@@ -339,7 +344,7 @@
   [port opts rd]
   (let [main (bind-one! port opts)
         red  (when rd
-               (try (bind-one! (get rd :port 80) (dissoc opts :tls))
+               (try (bind-one! (get rd :port 80) (dissoc opts :tls :plumeria.core/handler-pool))
                     (catch Throwable e (unbind! main) (throw e))))]
     [main red]))
 
@@ -396,7 +401,10 @@
         ;; with a bind error on 443 or a moment's bind elsewhere
         _          (some-> target privileges/assert-can-drop!)
         drop-f     (get opts :plumeria.core/drop-fn privileges/drop!)
-        opts       (dissoc opts :redirect-http :run-as :plumeria.core/drop-fn)
+        ;; A.3: checked before anything binds; the pool itself starts in serve-one!
+        opts       (-> opts
+                       (assoc :plumeria.core/handler-pool (hp/parse (:handler-pool opts)))
+                       (dissoc :handler-pool :redirect-http :run-as :plumeria.core/drop-fn))
         [main red] (bind-listeners! port opts rd)
         bound      (filterv some? [main red])]
     (drop-privileges! target drop-f main bound)
