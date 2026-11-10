@@ -317,7 +317,10 @@ measured 42-45k in the same rounds. 32 MB GET and POST cells unchanged
 certificate `a.test`, ECDSA P-256) and adds keep-alive `/plaintext` cells over
 TLS 1.2 (`ab -k -f TLS1.2`), each next to a plaintext keep-alive cell from the
 same run, plus one new-connection cell (no `-k`), which is one handshake per
-request.
+request. The last line is ten parallel `openssl s_time -new` clients (8 s
+each, TLS 1.2, one `GET /plaintext` per connection; `OPENSSL=` picks the
+binary, Homebrew's `openssl@3` by default), since ab's own client is the limit
+on that cell (below).
 
 2026-11-06, jolt v0.8.24, OpenSSL 3 (Homebrew), 10 cores, `ab -n 20000`, one
 run. Load was 6.9 at the start and 10.9 at the end (1 min), above the usual
@@ -337,13 +340,34 @@ run each, which this host's spread can't separate. Handshakes are still about
 
 Once a connection is open, TLS costs 15 to 25% of keep-alive throughput over
 loopback, where nothing but CPU separates the two. New connections are the
-expensive part. ab managed 299 handshakes per second at c=10 (p50 31 ms),
-and a single sequential `openssl s_time -new` client did better than that:
-about 490 per second over TLS 1.2 and 300 over TLS 1.3. During the s_time run
-the server used about 0.9 ms of CPU per new connection, which doesn't
-account for ab's 31 ms median. That gap isn't explained yet. Handshake cost
-is a follow-up, since a browser reuses its connection and most traffic rides
-the keep-alive rows.
+expensive part, but the ~300 a second in the new-connection row is ab's
+limit, not the server's (`P.4`, 2026-11-10). ab is a single-threaded client,
+and timing each phase of `tls/handshake!` showed the server waiting on it:
+
+- OpenSSL's `SSL_do_handshake` took about 0.11 ms a call, two calls per
+  handshake.
+- With one ab client, the one long wait (2.1 ms p50) is the read right after
+  the server sends its flight, while ab does its side of the handshake.
+- With ten, each of the three reads per connection waited 5 to 8 ms at p50,
+  which is ten connections queueing inside one client process. ab used about
+  22% of a core meanwhile, so why it's that slow is ab's question.
+
+A client that runs in parallel gets an order of magnitude more through the
+same server. Same host, jolt v0.8.25, TLS 1.2, one `/plaintext`
+request per connection:
+
+| client | new connections/s | load |
+|---|---:|---|
+| `ab -c 10 -f TLS1.2` (no `-k`) | 275 to 393 | 6 to 13 |
+| one `openssl s_time -new` | 341 to 516 | 6 to 13 |
+| ten `openssl s_time -new` at once | 2,883 to 4,319 | 6 to 13 |
+
+In the ten-process run that measured 2,931/s, the server's CPU went up 22.7 s
+for 26,381 connections, about 0.86 ms per connection (handshake and request)
+and about 2.5 of the 10 cores, so the server still wasn't the limit; the
+clients shared those cores. Plain HTTP new connections peak around 3,000/s
+on this host under ab, which puts TLS in the same range. Browsers reuse
+connections anyway, so most traffic rides the keep-alive rows.
 
 ### Handler pools (`PLUMERIA_HANDLER_POOL=n`, plumeria only)
 
