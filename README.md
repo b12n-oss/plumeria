@@ -382,6 +382,70 @@ middleware.
 A 1-argument route handler under the async router fails with an arity
 error, answered 500.
 
+### Handler pools
+
+A handler that calls into C and waits there (a database driver, an image
+library, `sleep(3)` through FFI) holds the OS thread it runs on. Connections
+are fibers spread over a few carrier threads, and a fiber stays on its
+carrier for life, so every connection queued behind that carrier waits too.
+`:handler-pool` moves picked handlers off the connection fibers onto a
+`jolt.fibers` pool of their own:
+
+```clojure
+;; every handler on a pool of 8 carriers, made and shut down by the server
+(http/run-server app {:port 18090 :handler-pool {:size 8}})
+
+;; only the requests the predicate picks
+(http/run-server app {:port 18090
+                      :handler-pool {:size 8 :when #(str/starts-with? (:uri %) "/report")}})
+
+;; a pool the app made and owns; the server never shuts it down
+(def reports (fib/pool {:name :reports :size 4}))
+(http/run-server app {:port 18090 :handler-pool reports})
+(http/run-server app {:port 18090 :handler-pool {:pool reports :when report?}})
+```
+
+The value is a pool, or a map with exactly one of `:pool` or `:size` (a
+positive integer) and an optional `:when`. `:when` gets the request the handler
+will get and answers truthy to run it on the pool; a var works, and a throw
+from it is answered 500 like a handler's. Leaving it out, or `true`, picks every
+request. A bad value throws `ex-info` before anything binds. A `:size` pool is
+named `:plumeria-handler` and shut down by the stop fn after the drain; a
+`:pool` you pass outlives the server. `run-server`'s handle has the pool as
+`:handler-pool` (`nil` when off).
+
+For a picked request the handler runs on the pool and the connection fiber
+parks until it answers. The response body runs there too: a `:stream` fn, an
+`InputStream` body and a lazy seq are produced on the pool and written by the
+connection fiber. A `:stream-body` request body is read from the pool, so its
+`100 Continue` goes out from there. Async handlers (`:async? true`) are called
+on the pool, and the connection waits for `respond` as before. Throws are
+answered the same as without a pool (500 and `:handler-threw`, an `Error`
+closes the connection), dynamic bindings reach the handler, and a pool that
+was shut down answers 500. `File` bodies already go to the disk pool
+(`:file-threads`) and are unchanged.
+
+Size it like a thread pool: about as many carriers as calls you expect to be
+blocked at once. A pool carrier stuck in a call still holds every fiber queued
+on it, so a pool that's too small queues picked requests behind each other,
+though the unpicked ones keep going. Two things the pool can't fix:
+
+- **Bind blocking C calls with `{:blocking true}`.** Without it
+  (`(ffi/defcfn c-sleep "usleep" [:uint32] :int)`), Chez's collector waits for
+  the call to return before it can run, so any thread that allocates stalls
+  until then, pool or not. Measured on jolt 0.8.25: an allocating fiber waited
+  1.44 s behind a 1.5 s `usleep` on a pool carrier, and 40 ms once the binding
+  had `{:blocking true}`.
+- **Stop can't interrupt a stuck call.** The drain waits up to its timeout for
+  a handler to answer, then the stop fn answers `false`, like any connection
+  that won't finish.
+
+Cost, measured on jolt 0.8.25 with every request on the pool (keep-alive
+`/plaintext`, `ab -k`, six rotated rounds against `main`): 0.81 of `main` at
+c=10 and 0.94 at c=100, about 8 µs per picked request. With the option off
+the server ran at 1.02 / 1.16 of `main`, within this host's noise
+([benchmark/README.md](benchmark/README.md#handler-pools-plumeria_handler_pooln-plumeria-only)).
+
 ### Multipart uploads
 
 Ring's `wrap-multipart-params` needs Apache commons-fileupload, which doesn't
@@ -697,7 +761,9 @@ so most traffic rides the keep-alive numbers.
 
 ## Not yet (deferred to follow-on work)
 
-A supervised worker pool and automatic certificates (ACME).
+A supervised worker pool and automatic certificates (ACME). Handler pools
+(`:handler-pool`, above) keep a blocking handler off the connection fibers,
+but nothing restarts a handler that crashes.
 
 Chunked request bodies are supported. A `Transfer-Encoding: chunked` body is
 decoded whole into `:body`, and its trailers are checked and dropped. A
