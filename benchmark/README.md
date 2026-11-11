@@ -197,9 +197,13 @@ What it says:
 
   A fiber per connection costs what a thread does. plumeria's extra 100 us
   is user time (134 us against the bare loop's 37 us; system time is about
-  45 us for both), and it follows allocation: 38 KB per request against
-  11 KB, with the collector taking 9-19% of the time against under 1%.
-  `P.5` in the ROADMAP tracks the cuts.
+  45 us for both) in its own request path, and it shows at c=1 too (139-149
+  us against 45-48 us), so it isn't contention between carriers. Timing each
+  step with thread CPU time spread it over a dozen of them, a few us each:
+  parsing the head, rendering the response, the read buffer's copies, the
+  meter. Allocation is part of it (38 KB per request against 11 KB, the
+  collector at 9-19% of the time against under 1%). `P.5` in the ROADMAP
+  tracks the cuts.
 
 ## Findings (M-series Mac, jolt v0.8.24, JDK 25, colocated, `ab -n 10000`, 2026-11-07)
 

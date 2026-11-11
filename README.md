@@ -737,8 +737,8 @@ it read 19-26k and 20-28k, level with v0.8.25 in the same rounds, while
 ring-chez-adapter v0.9.1's `:threads` strategy read 49-76k at c=10.
 The gap isn't fibers: a bare `jolt.socket` loop costs about 70 us of server
 CPU per request with a fiber per connection and about the same with a
-thread, while plumeria costs about 170 us, most of it from allocating 38 KB
-per request (`P.5`). Fewer fiber carriers didn't help plumeria (4 matched 10, and
+thread, while plumeria cost about 170 us, spent in its own request path
+(`P.5`, which has cut it to about 150 us so far). Fewer fiber carriers didn't help plumeria (4 matched 10, and
 2 halved it). That machine caps new connections at about 3k/s for every
 server, so the non-keep-alive cells there measure the host, not the servers.
 A 32 MB GET takes about 0.03 s over loopback, and so does a streamed 32 MB

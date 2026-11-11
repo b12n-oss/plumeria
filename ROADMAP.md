@@ -476,7 +476,7 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   streamed POST (F.12) and the buffered POST (P.2) separately. The ports are
   fixed (8080-8083) so the cells match ring-chez's; the runner refuses a port
   that already has a listener and kills only the listeners it started.
-- [ ] **`P.5` · Keep-alive: allocation per request.** (2026-11-11) On jolt
+- [ ] **`P.5` · Keep-alive: plumeria's own request path.** (2026-11-11) On jolt
   v0.8.26, rotated rounds at load 8-15: plumeria 19-26k / 20-28k req/s
   (c=10 / c=100), ring-chez-adapter v0.9.1 `:threads` 49-76k at c=10, and
   ring-chez `:fibers` with `:handler-on-fiber` (plumeria's shape) 13-40k /
@@ -485,13 +485,23 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   per request; measuring server CPU per request refuted that. A bare
   `jolt.socket` loop costs 67-70 us with a fiber per connection and 62-86 us
   with a thread, ring-chez `:threads` 61-67 us, plumeria 167-173 us. The
-  extra is user time, and it follows allocation: 38 KB per request against
-  the bare loop's 11 KB, the collector at 9-19% of the time against under
-  1%, and a nursery the adaptive policy grows to 75 MB against 16 MB. At c=1,
-  `parse/analyze` allocates 10.5 KB for a ~90-byte head, `respond!` about
-  10 KB beyond `render-bytes`, `request-of` 4.9 KB and `read-head!` about
-  4 KB beyond its socket read. Next: cut those one at a time, measuring
-  bytes, CPU per request and collector time after each.
+  extra is user time in plumeria's own steps, at c=1 as well (139-149 us
+  against 45-48 us), so it isn't carrier contention. Allocation is part of
+  it: 38 KB per request against the bare loop's 11 KB, the collector at
+  9-19% of the time against under 1%. First cuts (2026-11-11): `analyze`
+  walks the head once by index (9.1 -> 3.2 KB, 14 -> 6 us), the port and
+  peer are read once per connection, `server-name` without a regex,
+  `read!` asks `available()` only after a full read, and `head-terminator`
+  is hinted and gated (5.2 -> 1.0 us). Together: 38 -> 28.5 KB per request,
+  and in rotated rounds at load 11-15, CPU per request 171-197 -> 136-158 us
+  at c=10 (23-28k -> 31-36k req/s) and 139-149 -> 107-112 us at c=1. Left,
+  timed in the server with thread CPU time: `analyze` 13 us, `render-bytes`
+  plus `dropped-headers` (two walks of the same headers) 12 us,
+  `read-head!`'s copies about 8 us, the meter and deadline writer about
+  7 us, `flush-log!`'s shared stats atoms 4 us. jolt's own socket read and
+  write take about 37 us of it, which the bare loop pays too. A jolt trap
+  found on the way: `==` allocates (15 KB per 115-byte scan), and `^:const`
+  values aren't folded into `=`.
 - [x] **`P.3` · The keep-alive request path.** (first pass done 2026-11-04)
   The `P.1` benchmark put plumeria at 22.7k / 18.2k req/s on keep-alive
   against a bare `jolt.socket` + fibers loop at 42-50k on the same host, so
