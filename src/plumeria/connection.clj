@@ -156,14 +156,15 @@
 (defn- request-of
   "The Ring request map's head: the parse-head keys plus the socket-derived
   ones, rewritten from proxy headers when the peer is a trusted proxy (F.11).
-  :body is the caller's."
-  [parsed client opts]
+  :body is the caller's. The port and peer are the connection's, read once
+  in connection-ctx (P.5: 1.2 KB per request read each time)."
+  [parsed {:keys [server-port remote-addr opts]}]
   (proxy/forwarded-request
    (assoc parsed
           :scheme      (if (:plumeria.core/tls opts) :https :http)
-          :server-port (socket/local-port client)
+          :server-port server-port
           :server-name (parse/server-name (get-in parsed [:headers "host"]))
-          :remote-addr (socket/remote-addr client)
+          :remote-addr remote-addr
           :plumeria/file-pool (:plumeria.core/file-pool opts))
    {:ranges (:plumeria.core/proxy-ranges opts)}))
 
@@ -399,10 +400,10 @@
   "The request from parse/analyze's answer, or a rejection. The access log's
   :req is set before the framing check, so a rejected request still logs its
   request line (F.18)."
-  [{parsed :request framing :framing connection :connection} {:keys [meter client opts]}]
+  [{parsed :request framing :framing connection :connection} {:keys [meter] :as ctx}]
   (if (nil? parsed)
     (reject {:status 400 :body "bad request"} false)
-    (let [req0 (request-of parsed client opts)]
+    (let [req0 (request-of parsed ctx)]
       (swap! meter assoc :req req0)
       (if-let [s (:reject framing)]
         (reject {:status s :body (reject-text s "bad request")} false)
@@ -514,7 +515,8 @@
                        meter
                        #(flush-log! meter client opts server))]
     {:client client :entry entry :window window :send! send! :meter meter
-     :handler handler :opts opts :server server :stopping stopping}))
+     :handler handler :opts opts :server server :stopping stopping
+     :server-port (socket/local-port client) :remote-addr (socket/remote-addr client)}))
 
 (defn- serve-requests!
   "The keep-alive loop: one request after another until one says close."

@@ -83,6 +83,19 @@
               (let [got (answer g h)]
                 (when (not= want got) (is (= want got) (pr-str i h)))))))))))
 
+(def ^:private host-parts
+  ["example.com" "127.0.0.1" "[::1]" "[::1" "::1" "a" "" " " "\t" ":" "::" ":80"
+   "8080" ":8080" ":x" "x:" "]" "[" "\u00e9" "\n" "\u000b" "a:b" "0" "9" ":9" "443" ":65535"])
+
+(deftest server-name-matches-the-reference
+  (let [r (rng 42)]
+    (is (= (ref/server-name nil) (parse/server-name nil)))
+    (dotimes [i 20000]
+      (let [h (apply str (repeatedly (inc (r 4)) #(pick r host-parts)))
+            want (answer ref/server-name h)
+            got (answer parse/server-name h)]
+        (when (not= want got) (is (= want got) (pr-str i h)))))))
+
 (deftest head-of-only-crlfs-has-no-request
   ;; the reference threw here (str/split left no first line); a missing
   ;; request line is a nil :request, which the connection answers 400

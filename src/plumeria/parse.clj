@@ -102,7 +102,16 @@
     (cond
       (str/blank? h) "localhost"
       (str/starts-with? h "[") (if-let [i (str/index-of h "]")] (subs h 0 (inc i)) h)
-      :else (str/replace h (re-pattern ":[0-9]*$") ""))))
+      ;; drop a trailing :digits (the old `:[0-9]*$`), by index: the regex
+      ;; allocated 1.4 KB per request (P.5)
+      :else (let [^String h h
+                  i (.lastIndexOf h ":")]
+              (if (and (>= i 0)
+                       (loop [j (inc i)]
+                         (or (= j (.length h))
+                             (and (<= 48 (int (.charAt h j)) 57) (recur (inc j))))))
+                (subs h 0 i)
+                h)))))
 
 (defn parse-head
   "Parse the request head STRING (request line + headers; no body, no trailing
