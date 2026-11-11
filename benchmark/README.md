@@ -181,12 +181,25 @@ What it says:
   `examples/bench_server.clj`.
 - **jolt v0.8.26 changes nothing measurable.** Its changelog has no runtime
   performance entry, and the v0.8.25 and v0.8.26 rows overlap.
-- **The gap is threads against fibers.** ring-chez `:fibers` with the handler
-  on the connection fiber has the same shape as plumeria, and it lands in
-  plumeria's range (and below it in one round). `:threads`, where a blocking
-  read holds a thread per connection, is 2 to 3 times faster. That points at
-  the cost of waking a fiber (the poller, then its carrier) rather than at
-  plumeria's request path. `P.5` in the ROADMAP tracks it.
+- **The gap is plumeria's request path, not fibers.** This section first
+  said threads against fibers, because ring-chez `:fibers` with the handler
+  on the connection fiber landed in plumeria's range. Server CPU per request
+  says otherwise (`ps` CPU time over 40,000 keep-alive requests at c=10, three
+  rotated rounds, load 20-22):
+
+  | server | CPU per request |
+  |---|---:|
+  | bare `jolt.socket` loop, a fiber per connection | 67-70 us |
+  | bare `jolt.socket` loop, a thread per connection | 62-86 us |
+  | ring-chez `:threads` | 61-67 us |
+  | ring-chez `:fibers` + `:handler-on-fiber` | 98-105 us |
+  | plumeria | 167-173 us |
+
+  A fiber per connection costs what a thread does. plumeria's extra 100 us
+  is user time (134 us against the bare loop's 37 us; system time is about
+  45 us for both), and it follows allocation: 38 KB per request against
+  11 KB, with the collector taking 9-19% of the time against under 1%.
+  `P.5` in the ROADMAP tracks the cuts.
 
 ## Findings (M-series Mac, jolt v0.8.24, JDK 25, colocated, `ab -n 10000`, 2026-11-07)
 
