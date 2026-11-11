@@ -25,25 +25,33 @@
   LF·CRLF, LFLF (dirty). Returns [idx term-len clean?]. Stopping at the FIRST blank
   line (not the first CRLFCRLF) prevents a bare-LF blank line from smuggling a
   request hidden after it before a later CRLFCRLF."
-  [ba start]
+  [^bytes ba ^long start]
+  ;; P.5: this runs over every head byte of every request. ^bytes makes aget
+  ;; the direct read; literal 13/10, because jolt doesn't fold the ^:const CR
+  ;; and LF into = (3.9 us against 2.0 us for ab's 115-byte head); and one
+  ;; (> b 13) skips every byte that can't start a terminator (1.0 us; 5.2 us
+  ;; before all three). A byte over 127 reads negative and takes the full
+  ;; check, which is merely slower.
   (let [n (alength ba)]
     (loop [i start]
       (if (> i (- n 2))
         nil
         (let [b (aget ba i)]
-          (cond
-            (and (= b CR) (< (+ i 3) n)
-                 (= (aget ba (+ i 1)) LF) (= (aget ba (+ i 2)) CR) (= (aget ba (+ i 3)) LF))
-            [i 4 true]                                  ; CRLFCRLF
-            (and (= b CR) (< (+ i 2) n)
-                 (= (aget ba (+ i 1)) LF) (= (aget ba (+ i 2)) LF))
-            [i 3 false]                                 ; CRLF·LF
-            (and (= b LF) (< (+ i 2) n)
-                 (= (aget ba (+ i 1)) CR) (= (aget ba (+ i 2)) LF))
-            [i 3 false]                                 ; LF·CRLF
-            (and (= b LF) (= (aget ba (+ i 1)) LF))
-            [i 2 false]                                 ; LFLF
-            :else (recur (inc i))))))))
+          (if (> b 13)
+            (recur (inc i))
+            (cond
+              (and (= b 13) (< (+ i 3) n)
+                   (= (aget ba (+ i 1)) 10) (= (aget ba (+ i 2)) 13) (= (aget ba (+ i 3)) 10))
+              [i 4 true]                                  ; CRLFCRLF
+              (and (= b 13) (< (+ i 2) n)
+                   (= (aget ba (+ i 1)) 10) (= (aget ba (+ i 2)) 10))
+              [i 3 false]                                 ; CRLF·LF
+              (and (= b 10) (< (+ i 2) n)
+                   (= (aget ba (+ i 1)) 13) (= (aget ba (+ i 2)) 10))
+              [i 3 false]                                 ; LF·CRLF
+              (and (= b 10) (= (aget ba (+ i 1)) 10))
+              [i 2 false]                                 ; LFLF
+              :else (recur (inc i)))))))))
 
 (defn- slice [ba start end]
   (let [out (byte-array (- end start))]
