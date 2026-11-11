@@ -66,10 +66,46 @@
                (let [c (int (.charAt v i))]
                  (and (or (>= c 32) (= c 9)) (not= c 127) (recur (inc i)))))))))
 
+(declare dropped-headers-slow)
+
+(defn- ascii-token? [^String s]
+  (let [n (.length s)]
+    (and (pos? n)
+         (loop [i 0]
+           (or (= i n)
+               (let [c (.charAt s i)]
+                 (and (< (int c) 128) (parse/tchar? c) (recur (inc i)))))))))
+
+(defn- safe-value? [^String v]
+  (let [n (.length v)]
+    (loop [i 0]
+      (or (= i n)
+          (let [c (int (.charAt v i))]
+            (and (or (>= c 32) (= c 9)) (not= c 127) (recur (inc i))))))))
+
+(defn- surely-safe?
+  "True when header `k` `v` is certainly kept whole: an ASCII token name (its
+  lower-casing is a token too) and every value line safe, checked in place.
+  False means look closer (a non-ASCII name can lower-case into a token)."
+  [k v]
+  (and (ascii-token? (if (keyword? k) (name k) (str k)))
+       (if (sequential? v)
+         (every? (fn [x] (safe-value? (str x))) v)
+         (safe-value? (str v)))))
+
 (defn dropped-headers
   "Lower-cased names of the headers in a handler's `headers` that render drops
   at least one line of, because safe-header? refuses it (H.11). Names only: a
   refused value may hold anything, CR and LF included."
+  [headers]
+  ;; every response runs this; checking in place first skips the lower-casing
+  ;; and the pairs when every header is plainly safe (P.5)
+  (if (every? (fn [[k v]] (surely-safe? k v)) headers)
+    []
+    (dropped-headers-slow headers)))
+
+(defn- dropped-headers-slow
+  "dropped-headers for headers surely-safe? couldn't vouch for."
   [headers]
   (let [unsafe (fn [[k v]]
                  (let [lc (str/lower-case (if (keyword? k) (name k) (str k)))]
@@ -232,6 +268,8 @@
   else (nil, String, byte[], numbers, maps)."
   [body]
   (cond
+    ;; the common bodies first: instance? costs ~0.25 us each in jolt (P.5)
+    (or (nil? body) (string? body) (bytes? body)) :buffered
     (instance? java.io.File body)        :file
     (instance? FileRange body)           :file
     (instance? java.io.InputStream body) :stream
@@ -247,7 +285,8 @@
   "Close `body` if it is an InputStream; a no-op for anything else. Never
   throws. Answers nil."
   [body]
-  (when (instance? java.io.InputStream body)
+  (when (and (not (or (nil? body) (string? body) (bytes? body)))
+             (instance? java.io.InputStream body))
     (try (.close ^java.io.InputStream body) (catch Exception _ nil)))
   nil)
 
