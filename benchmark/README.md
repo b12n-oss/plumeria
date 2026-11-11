@@ -133,6 +133,61 @@ read the `ka` cells, which reuse their connections. The full trace, including
 why a cell run straight after a `plain` one measures low until the entries
 expire, is in ring-chez-adapter's `benchmark/README.md`.
 
+## Findings, 2026-11-11 (jolt v0.8.26, ring-chez-adapter v0.9.1)
+
+ring-chez-adapter went from v0.8.0 to v0.9.1 since the table below. Its
+changelog names the work: typed copies with `read-into!` and `write-array`
+(#56), no more zeroing a 64 KB buffer per request and framing decided in one
+pass (#58), less repeated work on the response path and a `:handler-on-fiber`
+option (#61), and a carrier-count section in its README (#64).
+
+The host was busy: the 1-minute load was 12.9 at the start of the matrix run and 9.8 at the end (15 in between),
+from another session's jolt build, and the JVM keep-alive cells read 33-47k (32.6k to 46.6k)
+against their usual 58-69k. So this run is one snapshot, and the rotated
+comparison after it is the better evidence. plumeria at `main` after P.4
+(`fd0ff0a`) plus the 0.8.26 pin.
+
+| server | plain c=10 | ka c=10 | plain c=100 | ka c=100 |
+|---|---:|---:|---:|---:|
+| undertow | 3.2k | 34.6k | 3.1k | 46.6k |
+| jetty | 2.9k | 36.5k | 3.3k | 32.6k |
+| plumeria | 2.3k | 18.0k | 3.1k | 12.2k |
+| ring-chez `:threads` | 2.6k | 75.4k | 3.0k | 0.9k |
+
+**Rotated keep-alive comparison.** Six servers up at once, `ab -k -n 20000
+/plaintext`, three rounds with the order rotated each round, so the load hit
+every server about equally. The load went from 7.9 to 15.4 during it, so
+these are ranges over the three rounds:
+
+| server | ka c=10 | ka c=100 |
+|---|---:|---:|
+| plumeria, jolt v0.8.26, 10 carriers (default) | 19.2-26.4k | 19.7-28.4k |
+| plumeria, jolt v0.8.25, 10 carriers | 22.8-29.7k | 18.8-30.5k |
+| plumeria, jolt v0.8.26, 4 carriers | 21.7-23.3k | 20.3-22.0k |
+| plumeria, jolt v0.8.26, 2 carriers | 13.2-13.5k | 12.9-13.6k |
+| ring-chez `:threads` | 48.7-75.9k | 1.7k (37-39 failed) |
+| ring-chez `:fibers`, `:handler-on-fiber` | 13.1-40.3k | 26.1-28.0k |
+
+What it says:
+
+- **ring-chez `:threads` is now the fastest server on this host at c=10.**
+  75.4k in the matrix run beat both JVM references in the same run, and it
+  read 48.7-75.9k rotated. Its c=100 cell is still the pathology described
+  below (0.9-1.7k, with reconnects and failed requests).
+- **ring-chez's carrier advice doesn't carry over to plumeria.** Its README
+  shows `:fibers` with `:handler-on-fiber` going from 38k to 40k req/s on 4
+  carriers instead of 10. plumeria on 4 carriers was no faster than on 10
+  here, and on 2 it was about half. `PLUMERIA_CARRIERS=n` sets the count in
+  `examples/bench_server.clj`.
+- **jolt v0.8.26 changes nothing measurable.** Its changelog has no runtime
+  performance entry, and the v0.8.25 and v0.8.26 rows overlap.
+- **The gap is threads against fibers.** ring-chez `:fibers` with the handler
+  on the connection fiber has the same shape as plumeria, and it lands in
+  plumeria's range (and below it in one round). `:threads`, where a blocking
+  read holds a thread per connection, is 2 to 3 times faster. That points at
+  the cost of waking a fiber (the poller, then its carrier) rather than at
+  plumeria's request path. `P.5` in the ROADMAP tracks it.
+
 ## Findings (M-series Mac, jolt v0.8.24, JDK 25, colocated, `ab -n 10000`, 2026-11-07)
 
 One run per cell, after the TIME_WAIT entries from the cell before had

@@ -21,6 +21,7 @@
   mounted at /static over that directory; PLUMERIA_FILE_THREADS sets
   :file-threads (the disk pool's size)."
   (:require [clojure.string :as str]
+            [jolt.fibers :as fib]
             [plumeria.core :as http]
             [plumeria.gzip :as gzip]
             [plumeria.static :as static]))
@@ -80,6 +81,10 @@
      :body "not found"}))
 
 (defn -main [& _]
+  ;; PLUMERIA_CARRIERS=n: the fiber carrier count, read once at the first
+  ;; spawn, so it is set before the server starts any fiber
+  (when-let [n (some-> (System/getenv "PLUMERIA_CARRIERS") not-empty Long/parseLong)]
+    (fib/set-carrier-count! n))
   (let [port   (Long/parseLong (or (System/getenv "PORT") "8081"))
         dir    (System/getenv "PLUMERIA_STATIC_DIR")
         ft     (some-> (System/getenv "PLUMERIA_FILE_THREADS") Long/parseLong)
@@ -96,7 +101,7 @@
                                      ;; 10 MiB default cap is raised for the 32 MB cell
                                      :stream-body (fn [req] (= "/upload" (:uri req)))
                                      :max-body (* 64 1024 1024)})]
-    (println "listening on 127.0.0.1:" (:port server))
+    (println "listening on 127.0.0.1:" (:port server) "carriers:" (fib/carrier-count))
     ;; PLUMERIA_TLS_DIR (F.7): a second server, HTTPS only, on PLUMERIA_TLS_PORT
     ;; (default 8444; 0 for any free port) with that dir's a-cert.pem/a-key.pem
     (when-let [tls-dir (System/getenv "PLUMERIA_TLS_DIR")]

@@ -476,6 +476,19 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
   streamed POST (F.12) and the buffered POST (P.2) separately. The ports are
   fixed (8080-8083) so the cells match ring-chez's; the runner refuses a port
   that already has a listener and kills only the listeners it started.
+- [ ] **`P.5` · Keep-alive: fibers against threads.** (2026-11-11) On jolt
+  v0.8.26, rotated rounds at load 8-15: plumeria 19-26k / 20-28k req/s
+  (c=10 / c=100), ring-chez-adapter v0.9.1 `:threads` 49-76k at c=10, and
+  ring-chez `:fibers` with `:handler-on-fiber` (plumeria's shape) 13-40k /
+  26-28k. Fewer carriers didn't help plumeria (4 carriers 22-23k, 2 carriers
+  13k), unlike ring-chez's `:fibers`. The `P.3` floor for a bare
+  `jolt.socket` + fibers loop was 42-50k, so plumeria's request path still
+  costs something, but the larger gap is waking a fiber per request (poller,
+  then carrier) against a thread blocked in `recv`. Next: re-measure the bare
+  fiber floor and a bare thread-per-connection loop on the same rounds, then
+  profile one keep-alive request under each; whether a thread strategy
+  belongs in plumeria at all is a design question (invariant 1 is built on
+  fibers).
 - [x] **`P.3` · The keep-alive request path.** (first pass done 2026-11-04)
   The `P.1` benchmark put plumeria at 22.7k / 18.2k req/s on keep-alive
   against a bare `jolt.socket` + fibers loop at 42-50k on the same host, so
