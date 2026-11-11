@@ -50,7 +50,7 @@ doesn't cover yet: open an issue.
 ## Requirements
 
 - **Jolt 0.8.15 or newer**, for `jolt.socket`, `jolt.fibers` and read timeouts on
-  a fiber. Tested on 0.8.25. Plain HTTP needs nothing else: no libuv, no native
+  a fiber. Tested on 0.8.26. Plain HTTP needs nothing else: no libuv, no native
   libraries.
 - **OpenSSL 3**, only for HTTPS (`:tls`). On macOS that's Homebrew's `openssl@3`
   (`/opt/homebrew/opt/openssl@3/lib` or `/usr/local/opt/openssl@3/lib`), never the
@@ -722,7 +722,8 @@ done
 
 `bb bench` runs `ab` against plumeria and minimal Undertow and Jetty servers,
 all on the same bare handler (`benchmark/README.md` has the method and the
-caveats). On one M-series Mac, keep-alive, one run (2026-11-07, jolt v0.8.24):
+caveats). On one M-series Mac, keep-alive, one run on a quiet host
+(2026-11-07, jolt v0.8.24):
 
 | | c=10 | c=100 |
 |---|---:|---:|
@@ -731,7 +732,13 @@ caveats). On one M-series Mac, keep-alive, one run (2026-11-07, jolt v0.8.24):
 | plumeria | 27.0k req/s | 26.4k req/s |
 
 plumeria's keep-alive cell ranged 27-31k (c=10) and 25-32k (c=100) over six
-runs that night. That machine caps new connections at about 3k/s for every
+runs that night. On jolt v0.8.26 (2026-11-11, a busier host, rotated rounds)
+it read 19-26k and 20-28k, level with v0.8.25 in the same rounds, while
+ring-chez-adapter v0.9.1's `:threads` strategy read 49-76k at c=10.
+ring-chez's `:fibers` strategy, which runs the handler on the connection
+fiber as plumeria does, landed in plumeria's range, so the gap is threads
+against fibers. Fewer fiber carriers didn't help plumeria (4 matched 10, and
+2 halved it). That machine caps new connections at about 3k/s for every
 server, so the non-keep-alive cells there measure the host, not the servers.
 A 32 MB GET takes about 0.03 s over loopback, and so does a streamed 32 MB
 POST (0.04-0.06 s read whole), now that jolt v0.8.24 ships the socket read
