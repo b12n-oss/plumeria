@@ -59,14 +59,23 @@
      (try (-read! s timeout-ms buf) (catch Exception _ :eof))
      (try
        (.setSoTimeout s (int (max 0 timeout-ms)))
-       ;; jolt's InputStream.read(b off len) allocates `len` bytes of native
-       ;; memory per call (64 KB of heap and ~8 us for the whole buffer, on
-       ;; every request; P.3). Ask for what has arrived, at least READ-MIN so
-       ;; the read can park, at most the buffer: a large body still moves in
-       ;; big reads once its bytes are waiting.
+       ;; jolt keeps one native receive buffer per socket, grown to the
+       ;; largest read asked for, so a read asks for READ-MIN, not the whole
+       ;; buffer (P.3). Only a read that filled it asks what else has arrived
+       ;; (available() costs 1.3 KB and 2 us in jolt, and a request head
+       ;; rarely needs it; P.5), so a large body still moves in big reads.
        (let [in   (.getInputStream s)
-             want (min (alength buf) (max READ-MIN (.available in)))
-             n    (.read in buf 0 (int want))]
+             cap  (alength buf)
+             n    (.read in buf 0 (int (min cap READ-MIN)))
+             n    (if (and (= n READ-MIN) (< n cap))
+                    (let [more (min (- cap n) (.available in))]
+                      (if (pos? more)
+                        ;; data is waiting, so this read doesn't wait; a failure
+                        ;; here still answers the bytes already read
+                        (let [m (try (.read in buf (int n) (int more)) (catch Exception _ -1))]
+                          (if (pos? m) (+ n m) n))
+                        n))
+                    n)]
          ;; System/arraycopy, not Arrays/copyOf: on jolt 0.8.20, warmed up,
          ;; copyOf costs about 1.2 ms per 64 KB and byte-array + arraycopy
          ;; about 4 us (2026-10-09; cold, the first calls run far slower).
