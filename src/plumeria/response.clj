@@ -22,6 +22,9 @@
   The json helper encodes a value via plumeria.json and sets
   Content-Type: application/json; the sse helper wraps :stream to frame
   Server-Sent Events (Content-Type: text/event-stream)."
+  ;; chunk is this ns's chunk encoder; jolt >= 0.8.26 warns when a def
+  ;; shadows a referred clojure.core var, as the JVM does
+  (:refer-clojure :exclude [chunk])
   (:require [clojure.string :as str]
             [plumeria.json :as json]
             [plumeria.parse :as parse]))
