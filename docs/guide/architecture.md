@@ -10,33 +10,36 @@ when the socket is ready.
 
 ```mermaid
 flowchart TD
-    socket["plumeria.socket<br/>listen! / accept! / read! / write! / close!<br/>over jolt.socket (java.net.Socket / ServerSocket)"]
-    conn["plumeria.conn<br/>buffered reader: read-head! / read-body! / read-chunked!<br/>body-stream (a streamed body)<br/>(complete-request framing, leftover bytes kept)"]
-    parse["plumeria.parse<br/>analyze: the request head in one pass<br/>(Ring keys + body framing + Connection tokens)"]
+    socket["plumeria.socket<br/>listen! / accept! / read! / write! / close! over jolt.socket"]
+    conn["plumeria.conn<br/>buffered reader: read-head! / read-body! / read-chunked! / body-stream"]
+    parse["plumeria.parse<br/>analyze: the request head in one pass"]
     proxy["plumeria.proxy<br/>:trusted-proxies, Forwarded / X-Forwarded-*"]
-    json["plumeria.json<br/>minimal JSON encode/decode"]
-    response["plumeria.response<br/>HTTP/1.1 response renderer (+ json helper)"]
-    router["plumeria.router<br/>routes-as-data dispatch + path params + *catch-all, 404/405 on miss"]
-    gzip["plumeria.gzip<br/>wrap-gzip: Ring middleware, gzip for buffered and streamed bodies"]
-    core["plumeria.core<br/>http-listen / run-server: accept loop + a fiber per connection"]
+    response["plumeria.response<br/>response renderer, body-kind"]
+    write["plumeria.write<br/>response writers, files on the disk pool"]
+    connection["plumeria.connection<br/>a fiber per connection: keep-alive loop, windows, meter"]
+    server["plumeria.server<br/>bind, privilege drop, accept loop, reaper, drain"]
+    core["plumeria.core<br/>run-server / http-listen: the public API"]
+    tls["plumeria.tls<br/>OpenSSL 3 over memory BIOs (only with :tls)"]
+    websocket["plumeria.websocket<br/>RFC 6455 (loaded on the first upgrade)"]
+    mw["middleware: router, gzip, static, files,<br/>https, multipart, log, json"]
 
-    socket --> conn --> core
-    parse --> core
-    parse --> proxy --> core
-    json --> response --> core
-    router -.->|handler| core
-    response --> gzip -.->|wraps the handler| core
+    socket --> conn --> connection
+    parse --> proxy --> connection
+    response --> write --> connection
+    connection --> server --> core
+    socket --> tls -.-> connection
+    conn --> websocket -.-> connection
+    mw -.->|wraps the handler| core
 ```
 
-Each layer only touches the one below it. Only `socket` touches `java.net`;
-`core` orchestrates `conn` (framing), `parse`, and `response`, and serves any
-handler, including one built by `router`. `gzip` sits outside the server: it
-is middleware around the handler, and it turns each body into one of the same
-kind (bytes, an `InputStream`, a `:stream` fn), so `core` writes and closes a
-compressed body exactly as it would the original. Every compressor it opens
-holds native zlib memory and is ended on every path: at the end of the body,
-on a throw, on a client that hangs up, and when `core` closes an `InputStream`
-body it never read (a HEAD).
+Only `socket` touches `java.net`. `conn` turns the stream of reads into one
+complete request at a time, keeping leftover bytes for the next one, and
+`parse` reads the head. `connection` runs each connection's loop over those,
+`write` puts responses on the wire, and `server` owns the listener and the
+registry of open connections. `core` is the public API on top. The
+middleware namespaces sit outside the server: each wraps the handler and
+answers an ordinary response map, so the server writes and closes a
+compressed or static body exactly as it would any other.
 
 ## Concurrency model
 
@@ -51,7 +54,7 @@ fn's drain all read.
 Jolt runs fibers on a pool of **carrier** OS threads, one per CPU core by
 default (`jolt.fibers/carrier-count`). A fiber stays on the carrier it started
 on, and the scheduler preempts it on a timer so a busy fiber can't starve the
-others on its carrier. Different carriers run truly in parallel, so two
+others on its carrier. Different carriers run in parallel, so two
 connections can be handled at the same instant on different cores.
 
 What makes a socket call cheap is `jolt.socket`. Its sockets are non-blocking
@@ -72,7 +75,7 @@ Two consequences follow, and both are rules for anyone changing this code:
 
 ## Request lifecycle (keep-alive)
 
-`plumeria.core/serve-connection` runs a per-connection **loop**, not a
+`plumeria.connection/serve-connection` runs a per-connection **loop**, not a
 single request: `plumeria.conn/read-head!` (a complete request head, up
 to the terminating CRLFCRLF) → `plumeria.parse/analyze`, one pass over the
 head that answers `{:request :framing :connection}`: the Ring keys
@@ -85,11 +88,10 @@ non-`tchar` header field-name (or empty) → `400`, a bare `CR`/`LF` anywhere in
 the head → `400`, a `Transfer-Encoding` other than a lone `chunked` → `400` (or
 `501` for another coding before `chunked`), invalid/duplicate `Content-Length`
 → `400`, else a byte length or chunked; header values are trimmed of SP/HTAB
-only; header lines are split on the first colon by a shared
-`parse-header-line`, so a no-OWS `Content-Length:5` parses correctly) → (if a
+only, and a no-OWS `Content-Length:5` parses correctly) → (if a
 body) `conn/read-body!`, or `conn/read-chunked!` for a chunked body (decoded
 whole, trailers checked and dropped; a malformed body is `400`, oversized
-`413`, oversized trailers `431`) → `core` adds the socket-derived keys (`:scheme`,
+`413`, oversized trailers `431`) → `connection` adds the socket-derived keys (`:scheme`,
 `:server-port`, `:server-name`, `:remote-addr`; when the peer is in
 `:trusted-proxies`, `plumeria.proxy/forwarded-request` rewrites them from the
 `Forwarded` or `X-Forwarded-*` headers, taking the rightmost untrusted hop as the
@@ -101,13 +103,13 @@ its length as `Content-Length`, an `InputStream` or a sequential collection is
 written as chunks (or close-delimited for HTTP/1.0), and everything else is
 rendered whole by `render-bytes`. A `:stream` fn in the response map takes the
 chunked path too. An `InputStream` body is closed in a `finally`, whichever way
-the response ended. Framing — turning the stream of `socket/read!` chunks into
-"one complete request, keep the leftover bytes for the next one" — lives
-entirely in `conn`, not in `core`.
+the response ended. Framing, turning the stream of `socket/read!` chunks into
+"one complete request, keep the leftover bytes for the next one", lives
+entirely in `conn`.
 
-Each connection reads through one 64 KB buffer of its own, and each read asks
-the socket for what has arrived (`available()`, at least 4 KB) and answers a
-fresh array of exactly that. jolt's `InputStream.read` allocates the length it
+Each connection reads through one 64 KB buffer of its own. A read asks for
+4 KB, and only when that fills does it ask the socket what else has arrived
+(`available()`); it answers a fresh array of exactly what it read. jolt's `InputStream.read` allocates the length it
 is asked for on every call (jolt-lang/jolt#1500), so asking for the whole
 64 KB cost 64 KB of garbage per request.
 
@@ -117,7 +119,7 @@ persist. A streaming (`:stream`) response to an HTTP/1.0 request always
 closes, since HTTP/1.0 has no chunked coding: the bytes go out unframed and the
 close marks the end of the body. A connection is also capped at `:max-requests` (default 1000), and the
 response that reaches the cap closes it. Request-size limits
-(`:max-head` / `:max-body`) bound the request itself — a head with no
+(`:max-head` / `:max-body`) bound the request itself: a head with no
 terminator inside `:max-head`, or a body past `:max-body`, gets a
 `431`/`413` and the loop ends with `Connection: close`. An HTTP/1.1 request
 with `Expect: 100-continue` gets an interim `100 Continue` just before its body
@@ -195,28 +197,8 @@ empty or `:drain-ms` runs out. At that point it closes whatever is left.
 
 ### Errors
 
-When something fails that the client didn't cause, the server still answers
-the way it always did (a `500`, or a closed connection), and it also hands an
-event map to `:on-error`:
-
-| `:type` | When |
-|---|---|
-| `:handler-threw` | the handler threw; the client got a `500` |
-| `:render-failed` | the response map couldn't be rendered (`500`) |
-| `:stream-threw` | a `:stream` fn, seq or `InputStream` body threw partway |
-| `:file-failed` | a `File` body couldn't be opened or read |
-| `:header-dropped` | a response header was refused as unsafe (H.11) |
-| `:write-timeout` | the reaper closed a write that ran past `:write-ms` |
-| `:accept-failed` | an accept failed and the loop is backing off (H.14) |
-| `:connection-threw` | something unexpected ended a connection's loop |
-
-Events carry `:throwable`, `:request`, `:file`, `:header`, `:remote-addr` or
-`:backoff-ms` as they apply. `:header` is the name only, since a refused value
-can hold anything. Malformed requests, size limits, timeouts and peers that
-hang up are routine, so they aren't reported. The default,
-`plumeria.core/default-on-error`, prints one line to stderr; `(fn [_])` turns
-reporting off. The hook runs on the connection's fiber, so it must not block,
-and a hook that throws is ignored.
+Failures the client didn't cause go to the `:on-error` hook as event maps;
+[logging.md](logging.md) lists them.
 
 ## What went away with libuv
 
@@ -246,10 +228,10 @@ echo round trips on fibers, a read timing out to `:eof`, `:eof` on a closed
 peer, `accept!` after close, `write!` to a closed socket, reads through a reused
 buffer answering fresh arrays, and a small read allocating only for what
 arrived. The wire tests
-(`keepalive`, `framing`, `stream`, `sse`) start a real `http-listen` and drive it
+(`keepalive`, `framing`, `stream`, `sse`, `lifecycle`, `reject` and more) start a real `http-listen` and drive it
 with `plumeria.test-client`, a small `java.net.Socket` client that sends raw
 request bytes and reads raw response bytes, so a test sees exactly what went
 on the wire. The client deliberately uses `jolt.socket` too: a raw-FFI socket
 client in the same process as a `jolt.socket` server broke the exchange
-(2026-10-08, not yet root-caused). See [getting-started.md](getting-started.md)
+(2026-10-08, not yet root-caused). See [contributing.md](contributing.md)
 to run the suite.
