@@ -4,7 +4,7 @@
   It complements benchmark/run.sh: run.sh says how fast a whole request is,
   this says where the time goes.
 
-    bb bench-micro          ; or: JOLT_PWD=$PWD jolt run $PWD/benchmark/micro.clj"
+    jolt bench-micro        ; or: JOLT_PWD=$PWD jolt run $PWD/benchmark/micro.clj"
   (:require [jolt.profile :as prof]
             [plumeria.parse :as parse]
             [plumeria.response :as response]))

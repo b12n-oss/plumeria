@@ -1,4 +1,4 @@
-;; jolt-metrics config for `bb metrics` (report only, never a gate).
+;; jolt-metrics config for `jolt metrics` (report only, never a gate).
 ;; test, script, benchmark and examples are measured but kept out of the
 ;; refactoring queue. Left out: the JVM reference servers under benchmark/
 ;; (not plumeria code), tool caches, worktrees and the docs.

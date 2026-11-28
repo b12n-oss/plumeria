@@ -22,16 +22,16 @@ of the SSE and WebSocket routes plumeria doesn't serve yet.
 ## Run
 
 ```sh
-bb bench                                        # or benchmark/run.sh
-RCA=~/dev/jolt-lang/ring-chez-adapter bb bench  # + ring-chez (:threads)
-RCA=... RCA_STRATEGY=fibers bb bench            # + ring-chez (:fibers)
-SERVERS="plumeria" bb bench                     # subset of undertow/jetty/plumeria/rca
-JSON=1 bb bench                                 # add a /json pass
-BIG=1 bb bench                                  # add the 32 MB GET and POST cells
-GZIP=1 bb bench                                 # add the wrap-gzip ka cells
-STATIC=1 bb bench                               # add the wrap-static cells (PLUMERIA_FILE_THREADS=n)
-N=2000 C_LIST="10" bb bench                     # quick smoke run
-SETTLE=0 bb bench                               # don't wait for TIME_WAIT between cells
+jolt bench                                        # or benchmark/run.sh
+RCA=~/dev/jolt-lang/ring-chez-adapter jolt bench  # + ring-chez (:threads)
+RCA=... RCA_STRATEGY=fibers jolt bench            # + ring-chez (:fibers)
+SERVERS="plumeria" jolt bench                     # subset of undertow/jetty/plumeria/rca
+JSON=1 jolt bench                                 # add a /json pass
+BIG=1 jolt bench                                  # add the 32 MB GET and POST cells
+GZIP=1 jolt bench                                 # add the wrap-gzip ka cells
+STATIC=1 jolt bench                               # add the wrap-static cells (PLUMERIA_FILE_THREADS=n)
+N=2000 C_LIST="10" jolt bench                     # quick smoke run
+SETTLE=0 jolt bench                               # don't wait for TIME_WAIT between cells
 ```
 
 Requires `ab`, `curl`, `timeout`, `lsof`, the Clojure CLI with a JDK (for the
@@ -89,7 +89,7 @@ measuring bare handlers.
 
 ## Micro
 
-`bb bench-micro` (`benchmark/micro.clj`) times the parser and renderer on the
+`jolt bench-micro` (`benchmark/micro.clj`) times the parser and renderer on the
 exact head ab sends with `-k`, warmed, microseconds per call. `run.sh` says
 how fast a whole request is; this says where the time goes. Baseline
 (2026-11-04, jolt v0.8.23-320 nightly, before the P.3 work):

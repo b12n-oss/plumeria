@@ -1,6 +1,6 @@
 (ns plumeria.privileges-test
   "H.17: resolving, dropping to and checking a :run-as user. The real drop
-  needs root; that runs in `bb drop-check` (script/drop_check.clj)."
+  needs root; that runs in `jolt drop-check` (script/drop_check.clj)."
   (:require [clojure.test :refer [deftest is run-tests]]
             [plumeria.core :as http]
             [plumeria.privileges :as p]
