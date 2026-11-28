@@ -22,16 +22,16 @@ of the SSE and WebSocket routes plumeria doesn't serve yet.
 ## Run
 
 ```sh
-bb bench                                        # or benchmark/run.sh
-RCA=~/dev/jolt-lang/ring-chez-adapter bb bench  # + ring-chez (:threads)
-RCA=... RCA_STRATEGY=fibers bb bench            # + ring-chez (:fibers)
-SERVERS="plumeria" bb bench                     # subset of undertow/jetty/plumeria/rca
-JSON=1 bb bench                                 # add a /json pass
-BIG=1 bb bench                                  # add the 32 MB GET and POST cells
-GZIP=1 bb bench                                 # add the wrap-gzip ka cells
-STATIC=1 bb bench                               # add the wrap-static cells (PLUMERIA_FILE_THREADS=n)
-N=2000 C_LIST="10" bb bench                     # quick smoke run
-SETTLE=0 bb bench                               # don't wait for TIME_WAIT between cells
+jolt bench                                        # or benchmark/run.sh
+RCA=~/dev/jolt-lang/ring-chez-adapter jolt bench  # + ring-chez (:threads)
+RCA=... RCA_STRATEGY=fibers jolt bench            # + ring-chez (:fibers)
+SERVERS="plumeria" jolt bench                     # subset of undertow/jetty/plumeria/rca
+JSON=1 jolt bench                                 # add a /json pass
+BIG=1 jolt bench                                  # add the 32 MB GET and POST cells
+GZIP=1 jolt bench                                 # add the wrap-gzip ka cells
+STATIC=1 jolt bench                               # add the wrap-static cells (PLUMERIA_FILE_THREADS=n)
+N=2000 C_LIST="10" jolt bench                     # quick smoke run
+SETTLE=0 jolt bench                               # don't wait for TIME_WAIT between cells
 ```
 
 Requires `ab`, `curl`, `timeout`, `lsof`, the Clojure CLI with a JDK (for the
@@ -89,7 +89,7 @@ measuring bare handlers.
 
 ## Micro
 
-`bb bench-micro` (`benchmark/micro.clj`) times the parser and renderer on the
+`jolt bench-micro` (`benchmark/micro.clj`) times the parser and renderer on the
 exact head ab sends with `-k`, warmed, microseconds per call. `run.sh` says
 how fast a whole request is; this says where the time goes. Baseline
 (2026-11-04, jolt v0.8.23-320 nightly, before the P.3 work):
@@ -132,6 +132,38 @@ raise the range (`sysctl -w net.inet.ip.portrange.first=16384` on macOS), or
 read the `ka` cells, which reuse their connections. The full trace, including
 why a cell run straight after a `plain` one measures low until the entries
 expire, is in ring-chez-adapter's `benchmark/README.md`.
+
+## Findings, 2026-11-29 (jolt v0.8.31, ring-chez-adapter v0.9.1-2)
+
+One run of `N=10000 RCA=... BIG=1 GZIP=1 TLS=1 jolt bench` on the same
+M-series Mac, host load 6.0 at the start and 12.8 at the end (other
+sessions' work), so treat it as one sample, not a range. plumeria here is
+`main` after the first `P.5` cuts, which went in after the 2026-11-11 rounds,
+so the change against those rows is plumeria's and jolt's together.
+
+| server | plain c=10 | ka c=10 | plain c=100 | ka c=100 |
+|---|---:|---:|---:|---:|
+| undertow | 24.3k | 65.7k | 24.0k | 90.9k |
+| jetty | 19.6k | 40.6k | 23.7k | 74.5k |
+| plumeria | 16.9k | 35.5k | 16.0k | 32.1k |
+| ring-chez `:threads` | 20.2k | 82.7k | 22.1k | 3.7k |
+
+- plumeria keep-alive read 35.5k / 32.1k req/s, against 27.0k / 26.4k in the
+  quiet 2026-11-07 run and 19-28k in the busier 2026-11-11 rounds.
+- ring-chez `:threads` ka c=100 is still the outlier it was (3.7k, max
+  latency 2.5 s, 2,005 of 10,000 requests on new connections), while its
+  c=10 cell is the fastest in the table.
+- HTTPS keep-alive ran at 0.75 of the same run's plaintext with 10 clients
+  (27.0k against 36.2k) and 0.56 with 100 (17.6k against 31.6k). The c=100
+  ratio was 0.76 on 2026-11-08; this run's load climbed during the TLS cells,
+  so it needs a quieter re-run before it counts as a change. Ten parallel
+  `openssl s_time` clients opened 3,812 new connections a second, inside the
+  earlier 2,883-4,319.
+- gzip: the 12.8 KB page ran at 23.0k / 23.9k bare, 22.7k / 24.3k through
+  `wrap-gzip` for a client without gzip, and 10.9k / 15.8k compressed to
+  1,317 bytes.
+- 32 MB over loopback: GET 0.021-0.034 s, streamed POST 0.029-0.031 s,
+  buffered POST 0.047-0.068 s.
 
 ## Findings, 2026-11-11 (jolt v0.8.26, ring-chez-adapter v0.9.1)
 

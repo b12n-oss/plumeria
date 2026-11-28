@@ -4,7 +4,7 @@ name: CI
 # Manual only while the repo is private: run it from the Actions tab or with
 # `gh workflow run ci.yml` (optionally `-f jolt-version=0.8.x`). Private repos
 # pay for runner minutes, and macOS minutes cost about 10x Linux ones, so
-# test locally (`bb test`, `bb smoke`, `bb emfile-check`) and run this when
+# test locally (`jolt test`, `jolt smoke`, `jolt emfile-check`) and run this when
 # it's worth it. When the repo goes public, restore the automatic triggers:
 #
 #   pull_request:
@@ -30,10 +30,10 @@ permissions:
 
 env:
   # Pinned so a jolt release published overnight can't turn CI red on a tree
-  # nobody touched. plumeria needs >= 0.8.15 and is tested on 0.8.26. Bump it
+  # nobody touched. plumeria needs >= 0.8.15 and is tested on 0.8.31. Bump it
   # in its own commit. A workflow_dispatch run with the jolt-version input
   # tries a candidate without moving the pin.
-  JOLT_VERSION: ${{ inputs.jolt-version || '0.8.26' }}
+  JOLT_VERSION: ${{ inputs.jolt-version || '0.8.31' }}
 
 jobs:
   test:
@@ -52,24 +52,19 @@ jobs:
         with:
           version: ${{ env.JOLT_VERSION }}
 
-      # bb runs the tasks in bb.edn, which shell out to jolt.
-      - uses: DeLaGuardo/setup-clojure@13.6.1
-        with:
-          bb: 1.12.196
-
       - name: Doctor
-        run: bb doctor
+        run: jolt doctor
 
       # Each test ns prints "Ran N tests ..." and exits non-zero on failure;
-      # bb test runs all of them and exits 1 naming the failed ones.
+      # jolt test runs all of them and exits 1 naming the failed ones.
       - name: Test
-        run: bb test
+        run: jolt test
 
       # Starts the hello server on :18090 and curls it.
       - name: Smoke
-        run: bb smoke
+        run: jolt smoke
 
       # Runs the server out of fds under `ulimit -n 64`, frees them, and checks
       # it still accepts (H.14).
       - name: EMFILE check
-        run: bb emfile-check
+        run: jolt emfile-check

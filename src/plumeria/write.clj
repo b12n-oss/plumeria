@@ -256,6 +256,15 @@
           (map? v)   (do (report :file-failed {:throwable (::failed v) :file f}) false)
           :else      false)))))
 
+(defn- close-and-drain!
+  "Close `ch` and take what's left. A put already parked on a full channel
+  stays queued after close! (core.async, JVM and jolt >= 0.8.28) until a take
+  consumes it, so without the drain a producer stopped mid-file parks forever
+  with its file open. Once drained, its next put answers false and it stops."
+  [ch]
+  (a/close! ch)
+  (loop [] (when (some? (a/poll! ch)) (recur))))
+
 (defn- write-file!
   "Write a response whose :body is a java.io.File or a response/file-range:
   the header block with the byte count as Content-Length (a File's length, or
@@ -269,12 +278,12 @@
   [send! resp {:keys [head? report pool] :as opts}]
   (let [[_ _ n :as extent] (file-extent (:body resp))]
     (if-let [ch (open-file! pool extent report)]
-      ;; a closed channel refuses the producer's next put, which stops it
+      ;; a closed, drained channel refuses the producer's next put, which stops it
       (try
         (if-let [head (render-head-or-500 send! resp n opts)]
           (send-head! send! head (head-only? resp head?) #(send-slices! send! ch extent report))
           false)
-        (finally (a/close! ch)))
+        (finally (close-and-drain! ch)))
       (do (write-resp! send! {:status 500 :body "error"} "close") false))))
 
 (defn write-response!

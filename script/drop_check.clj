@@ -1,4 +1,4 @@
-;; H.17 gate, run as root by `bb drop-check` (sudo env PATH="$PATH" bb drop-check):
+;; H.17 gate, run as root by `jolt drop-check` (sudo env PATH="$PATH" jolt drop-check):
 ;; start HTTPS plus the :redirect-http listener with :run-as nobody, then check
 ;; from inside the dropped process that it is nobody, can't get root back,
 ;; still serves both listeners, and (DROP_CHECK_LOCKED=1) turns reload off
@@ -24,7 +24,7 @@
 
 (when-not (or (zero? (:euid (privileges/current-ids)))
               (= as-user (System/getProperty "user.name")))
-  (println "drop-check: skipped (needs root: sudo env PATH=\"$PATH\" bb drop-check)")
+  (println "drop-check: skipped (needs root: sudo env PATH=\"$PATH\" jolt drop-check)")
   (System/exit 0))
 
 (def failures (atom []))
