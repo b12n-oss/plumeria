@@ -79,7 +79,10 @@
     (is (nil? (p/thread-ids-problem t {:linux? true :dir (fake-tasks ok ok)})))
     (is (re-find #"thread" (p/thread-ids-problem t {:linux? true :dir (fake-tasks ok "Uid:\t7\t0\t7\t7\nGid:\t8\t8\t8\t8\n")})))
     (is (re-find #"thread" (p/thread-ids-problem t {:linux? true :dir (fake-tasks ok "Name:\tx\n")})))
-    (is (re-find #"/proc" (p/thread-ids-problem t {:linux? true :dir (fake-tasks)})))))
+    (is (re-find #"/proc" (p/thread-ids-problem t {:linux? true :dir (fake-tasks)})))
+    ;; the reason names the thread and the ids it shows
+    (is (re-find #"^thread \S+ has Uid \[7 0 7 7\] Gid \[8 8 8 8\]$"
+                 (p/thread-ids-problem t {:linux? true :dir (fake-tasks ok "Uid:\t7\t0\t7\t7\nGid:\t8\t8\t8\t8\n")})))))
 
 (deftest another-user-without-root-throws
   (is (thrown-with-msg? Exception #"needs root" (p/drop! (p/resolve-run-as {:user "nobody"})))))

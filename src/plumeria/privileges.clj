@@ -107,32 +107,41 @@
     (contains? (:groups ids) 0) "still in group 0"
     :else nil))
 
+(defn- status-field
+  "The numbers on the `k` line of a /proc status text (nil without one)."
+  [status k]
+  (some->> status str/split-lines
+           (some #(when (str/starts-with? % k) %))
+           (re-seq #"\d+")
+           (mapv parse-long)))
+
+(defn- thread-problem
+  "A reason when thread dir `t` doesn't show the target's ids, else nil. A
+  thread that exited since the listing (no status, no dir) is skipped."
+  [{:keys [uid gid]} ^File t]
+  (let [status (try (slurp (File. t "status")) (catch Throwable _ nil))]
+    (cond
+      (and (nil? status) (.exists t)) (str "thread " (.getName t) " status unreadable")
+      (nil? status) nil
+      (not (and (= [uid uid uid uid] (status-field status "Uid:"))
+                (= [gid gid gid gid] (status-field status "Gid:"))))
+      (str "thread " (.getName t) " has Uid " (status-field status "Uid:")
+           " Gid " (status-field status "Gid:"))
+      :else nil)))
+
 (defn thread-ids-problem
   "nil when every thread under `dir` (/proc/self/task's shape) shows the
   target's uid and gid in all four fields (real, effective, saved,
   filesystem), else a reason. Only `linux?` checks; there a missing or empty
   dir is a failure, and so is a thread whose status can't be read while it
   still exists (one that exited in between is skipped)."
-  [{:keys [uid gid]} {:keys [linux? dir]}]
+  [target {:keys [linux? dir]}]
   (when linux?
     (let [d     (File. ^String dir)
           tasks (when (.isDirectory d) (.listFiles d))]
       (if (empty? tasks)
         (str "can't read " dir " (is /proc mounted?)")
-        (some (fn [^File t]
-                (let [status (try (slurp (File. t "status")) (catch Throwable _ nil))
-                      field  (fn [k] (some->> status str/split-lines
-                                              (some #(when (str/starts-with? % k) %))
-                                              (re-seq #"\d+")
-                                              (mapv parse-long)))]
-                  (cond
-                    (and (nil? status) (.exists t)) (str "thread " (.getName t) " status unreadable")
-                    (nil? status) nil
-                    (not (and (= [uid uid uid uid] (field "Uid:"))
-                              (= [gid gid gid gid] (field "Gid:"))))
-                    (str "thread " (.getName t) " has Uid " (field "Uid:") " Gid " (field "Gid:"))
-                    :else nil)))
-              tasks)))))
+        (some #(thread-problem target %) tasks)))))
 
 (defn check!
   "Throw unless the process is exactly `target` (check-ids), cannot get uid 0

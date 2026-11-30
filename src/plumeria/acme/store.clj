@@ -175,6 +175,36 @@
   (write-atomic! dir "fullchain.pem" chain-pem {:mode "rw-r--r--"})
   (write-atomic! dir "cert.edn" (pr-str {:directory directory}) {:mode "rw-r--r--"}))
 
+(defn- reissue-reason
+  "Why a new order is due at once for the loaded pair, or nil."
+  [loaded cfg meta]
+  (cond
+    (not (every? #(tls/cert-matches? (:ctx loaded) %) (:domains cfg))) :names
+    (not (map? meta)) :unknown-directory
+    (not= (:directory cfg) (:directory meta)) :directory))
+
+(defn- judge-pair
+  "The stored-pair answer for a loaded pair whose certificate `c` parsed."
+  [dir cfg now-wall-ms loaded c]
+  (let [nb (.getTime (certs/not-before c))
+        na (.getTime (certs/not-after c))]
+    (if (> now-wall-ms na)
+      (do (tls/free-ctx! (:ctx loaded))
+          {:pair nil :not-before nb :not-after na :problem :expired})
+      {:pair (assoc loaded :acme? true)
+       :not-before nb
+       :not-after na
+       :reissue (reissue-reason loaded cfg (read-edn dir "cert.edn"))})))
+
+(defn- load-stored
+  "[loaded c]: the pair at `cert`/`key` (nil when it won't load) and its
+  parsed certificate (nil when either failed)."
+  [cert key]
+  (let [loaded (try (tls/load-pair {:cert cert :key key}) (catch Throwable _ nil))
+        c (when loaded
+            (try (certs/str->certificate (slurp (File. ^String cert))) (catch Throwable _ nil)))]
+    [loaded c]))
+
 (defn stored-pair
   "What startup finds in `dir`, judged against `cfg` (proto/parse-opts) at
   wall-clock `now-wall-ms`:
@@ -187,33 +217,16 @@
   (let [cert (str dir "/fullchain.pem") key (str dir "/cert.key")]
     (if-not (and (.exists (File. ^String cert)) (.exists (File. ^String key)))
       {:pair nil :problem :missing}
-      (let [loaded (try (tls/load-pair {:cert cert :key key}) (catch Throwable _ nil))
-            c (when loaded
-                (try (certs/str->certificate (slurp (File. ^String cert))) (catch Throwable _ nil)))]
+      (let [[loaded c] (load-stored cert key)]
         (try
-         (cond
-          (nil? c)
-          (do (when loaded (tls/free-ctx! (:ctx loaded)))
-              {:pair nil :problem :bad-pair})
-
-          :else
-          (let [nb (.getTime (certs/not-before c))
-                na (.getTime (certs/not-after c))]
-            (if (> now-wall-ms na)
-              (do (tls/free-ctx! (:ctx loaded))
-                  {:pair nil :not-before nb :not-after na :problem :expired})
-              (let [meta (read-edn dir "cert.edn")]
-                {:pair (assoc loaded :acme? true)
-                 :not-before nb
-                 :not-after na
-                 :reissue (cond
-                            (not (every? #(tls/cert-matches? (:ctx loaded) %) (:domains cfg))) :names
-                            (not (map? meta)) :unknown-directory
-                            (not= (:directory cfg) (:directory meta)) :directory)}))))
-         (catch Throwable t
-           ;; a throw after load-pair must not leak the context
-           (when loaded (tls/free-ctx! (:ctx loaded)))
-           (throw t)))))))
+          (if (nil? c)
+            (do (when loaded (tls/free-ctx! (:ctx loaded)))
+                {:pair nil :problem :bad-pair})
+            (judge-pair dir cfg now-wall-ms loaded c))
+          (catch Throwable t
+            ;; a throw after load-pair must not leak the context
+            (when loaded (tls/free-ctx! (:ctx loaded)))
+            (throw t)))))))
 
 ;; ---- state ----
 
