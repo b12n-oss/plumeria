@@ -74,37 +74,33 @@
                    (http-version? version))
           [method target version])))))
 
-(defn- absolute-prefix
-  "7 for a target starting http://, 8 for https:// (either in any case), else
-  nil."
-  [^String target]
-  ;; regionMatches costs ~0.3 us and allocates in jolt (P.5), so only a
-  ;; target that starts with h or H is tested for the absolute form
-  (when (and (pos? (.length target))
-             (let [c (int (.charAt target 0))] (or (= c 104) (= c 72))))
-    (cond (.regionMatches target true 0 "http://" 0 7)  7
-          (.regionMatches target true 0 "https://" 0 8) 8)))
-
-(defn- origin-form
-  "The path and query of an absolute-form target whose scheme prefix is
-  `abs-n` chars long: from the first `/` before any `?`, else \"/\" and the
-  query, else \"/\"."
-  [target abs-n]
-  (let [rest-of (subs target abs-n)
-        i       (str/index-of rest-of "/")
-        q       (str/index-of rest-of "?")]
-    (cond (and i (or (nil? q) (< i q))) (subs rest-of i)
-          q                              (str "/" (subs rest-of q))
-          :else                          "/")))
-
+;; Kept as one function: it runs on every request's target. Split into
+;; absolute-prefix and origin-form, analyze on ab's head measured median
+;; 3.297 us against 3.182 for this form (+3.6%), base and split alternating,
+;; 6 rounds of 5x200k calls each, 2026-12-01, load 3.5-5.7.
+#_:jolt-metrics/ignore
 (defn split-target
   "Split a request TARGET into [uri query-string]. Splits on the first `?`;
   query-string is nil without one and \"\" for a bare `?`. An absolute-form
   target (case-insensitive http:// or https://) is reduced to its path, an empty
   path becoming \"/\" (for origin-form too: \"?x\" gives [\"/\" \"x\"])."
   [target]
-  (let [abs-n  (absolute-prefix target)
-        target (if abs-n (origin-form target abs-n) target)
+  (let [^String target target
+        ;; regionMatches costs ~0.3 us and allocates in jolt (P.5), so only a
+        ;; target that starts with h or H is tested for the absolute form
+        h?     (and (pos? (.length target))
+                    (let [c (int (.charAt target 0))] (or (= c 104) (= c 72))))
+        abs-n  (when h?
+                 (cond (.regionMatches target true 0 "http://" 0 7)  7
+                       (.regionMatches target true 0 "https://" 0 8) 8))
+        target (if abs-n
+                 (let [rest-of (subs target abs-n)
+                       i       (str/index-of rest-of "/")
+                       q       (str/index-of rest-of "?")]
+                   (cond (and i (or (nil? q) (< i q))) (subs rest-of i)
+                         q                              (str "/" (subs rest-of q))
+                         :else                          "/"))
+                 target)
         q      (str/index-of target "?")
         path   (if q (subs target 0 q) target)
         path   (if (= "" path) "/" path)]
@@ -291,73 +287,62 @@
 ;; RFC 9112 §5.1), or when it has no colon at all, which includes an obs-fold
 ;; continuation (RFC 9112 §5.2: rejected here). Malformed lines are left out of
 ;; :headers and :connection.
-
-;; One loop with the value's OWS trimmed inline, kept whole: it runs for every
-;; header line of every request. Moving the trim into a header-value helper
-;; (one call per line) cost analyze +0.1 us on ab's head: medians 3.26-3.28 us
-;; against 3.11-3.25 before the split, and 3.17-3.24 with the trim inline
-;; (5x200k calls per run, 2026-12-01, load 3.4-5.8).
+;; Kept as one walk: it runs once per request over every header line. Split
+;; into header-map, framing-of and connection-set (the framing read from the
+;; headers map, the value trim inline), it measured median 3.241 us on ab's
+;; head against 3.179 for this form (+1.9%), alternating, 6 rounds of 5x200k
+;; calls each, 2026-12-01, load 3.1-3.7. A helper for the value trim alone
+;; cost about 0.1 us more.
 #_:jolt-metrics/ignore
-(defn- header-map
-  "The header lines of `head` from `b` to `end`: [headers invalid?], headers
-  the map of lower-cased name to value (repeated lines joined with \",\" in
-  arrival order), invalid? true when any line was malformed."
-  [^String head b end]
-  (loop [b b headers (transient {}) invalid? false]
-    (if (< b end)
-      (let [e (line-end head b end)
-            c (str/index-of head ":" b)]
-        (if (and c (< c e) (token-range? head b c))
-          (let [k   (str/lower-case (subs head b c))
-                vb  (loop [i (inc c)] (if (and (< i e) (ows? (.charAt head i))) (recur (inc i)) i))
-                ve  (loop [j e] (if (and (> j vb) (ows? (.charAt head (dec j)))) (recur (dec j)) j))
-                v   (subs head vb ve)
-                old (get headers k)]
-            (recur (+ e 2) (assoc! headers k (if old (str old "," v) v)) invalid?))
-          (recur (+ e 2) headers true)))
-      [(persistent! headers) invalid?])))
-
-;; The framing reads the joined values: two Content-Length lines join into a
-;; value with a comma, which isn't all digits, so they are 400 as a single
-;; malformed one is; Transfer-Encoding and Connection lines are comma lists, so
-;; their joined value holds the same elements in the same order.
-(defn- framing-of
-  "frame-body's answer, from the head, its request line `rl` (or nil), its
-  headers map and whether any header line was malformed."
-  [head rl headers invalid?]
-  (let [cl (get headers "content-length")
-        te (get headers "transfer-encoding")]
-    (cond
-      (bare-eol? head)                               {:reject 400}
-      invalid?                                       {:reject 400}
-      (and rl (not (supported-versions (nth rl 2)))) {:reject 505}
-      te                                             (frame-chunked (nth rl 2 nil) [te] (some? cl))
-      (nil? cl)                                      {:length 0}
-      ;; already OWS-trimmed; all digits but overflowing long -> 400
-      (all-digits? cl)                               (if-let [n (parse-long cl)] {:length n} {:reject 400})
-      :else                                          {:reject 400})))
-
-(defn- connection-set
-  "connection-tokens' answer from the headers map."
-  [headers]
-  (let [v (get headers "connection")
-        acc (when v (add-tokens nil v))]
-    (if acc (persistent! acc) #{})))
-
 (defn analyze
   "One pass over a request head STRING: {:request (parse-head's answer)
   :framing (frame-body's answer) :connection (connection-tokens' set)}. Lines
-  are found by index and each header line is checked and trimmed in place;
-  the framing and the Connection tokens are read from the headers map. The
-  three public fns are views of this."
+  are found by index, each header line is checked and trimmed in place, and
+  the Content-Length, Transfer-Encoding and Connection lines are collected as
+  the walk goes; the three public fns are views of this."
   [^String head]
-  (let [end                (lines-end head)
-        rl-end             (line-end head 0 end)
-        rl                 (request-line (subs head 0 rl-end))
-        [headers invalid?] (header-map head (+ rl-end 2) end)]
-    {:request    (request-of rl headers)
-     :framing    (framing-of head rl headers invalid?)
-     :connection (connection-set headers)}))
+  (let [end     (lines-end head)
+        rl-end  (line-end head 0 end)
+        rl      (request-line (subs head 0 rl-end))]
+    (loop [b        (+ rl-end 2)
+           headers  (transient {})
+           invalid? false
+           cl-count 0
+           cl-first nil
+           te       nil
+           conn     nil]
+      (if (< b end)
+        (let [e (line-end head b end)
+              c (str/index-of head ":" b)]
+          (if (and c (< c e) (token-range? head b c))
+            (let [k  (str/lower-case (subs head b c))
+                  vb (loop [i (inc c)] (if (and (< i e) (ows? (.charAt head i))) (recur (inc i)) i))
+                  ve (loop [j e] (if (and (> j vb) (ows? (.charAt head (dec j)))) (recur (dec j)) j))
+                  v  (subs head vb ve)
+                  old (get headers k)]
+              (recur (+ e 2)
+                     (assoc! headers k (if old (str old "," v) v))
+                     invalid?
+                     (if (= k "content-length") (inc cl-count) cl-count)
+                     (if (and (nil? cl-first) (= k "content-length")) v cl-first)
+                     (if (= k "transfer-encoding") (conj (or te []) v) te)
+                     (if (= k "connection") (add-tokens conn v) conn)))
+            (recur (+ e 2) headers true cl-count cl-first te conn)))
+        (let [headers (persistent! headers)]
+          {:request    (request-of rl headers)
+           :framing    (cond
+                         (bare-eol? head)                               {:reject 400}
+                         invalid?                                       {:reject 400}
+                         (and rl (not (supported-versions (nth rl 2)))) {:reject 505}
+                         te          (frame-chunked (nth rl 2 nil) te (pos? cl-count))
+                         (>= cl-count 2)                                {:reject 400}
+                         (zero? cl-count)                               {:length 0}
+                         ;; already OWS-trimmed; all digits but overflowing long -> 400
+                         (all-digits? cl-first) (if-let [n (parse-long cl-first)]
+                                                  {:length n}
+                                                  {:reject 400})
+                         :else                                          {:reject 400})
+           :connection (if conn (persistent! conn) #{})})))))
 
 (defn request
   "Parse a full HTTP request STRING into the parse-head keys plus :body, a
