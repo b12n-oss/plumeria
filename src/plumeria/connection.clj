@@ -275,11 +275,23 @@
   pool), is rethrown here so both modes report and answer it the same way.
   Past the timeout it answers 503 with :plumeria.core/close? (the connection closes) and
   reports :async-timeout; a later respond or raise is ignored. With a `pool`
-  (A.3) the call runs there and this fiber parks until it ends."
+  (A.3) the call runs there and this fiber parks until it ends. With
+  :handler-ms (A.2, not :async?) the call runs on a fiber that is killed past
+  the deadline: the answer is 503 with :plumeria.core/close? and a reported
+  :handler-timeout, and a response that arrives late has its body closed."
   [handler req opts pool]
-  (if (:async? opts)
-    (invoke-async handler req opts pool)
-    (if pool (hp/run pool #(handler req)) (handler req))))
+  (cond
+    (:async? opts) (invoke-async handler req opts pool)
+    (:handler-ms opts)
+    (let [ms (:handler-ms opts)
+          r  (hp/run-deadline pool #(handler req) ms close-late-body!)]
+      (if (= ::hp/timed-out r)
+        (do (report! opts {:type :handler-timeout :request req :handler-ms ms})
+            {:status 503 :headers {"Content-Type" "text/plain; charset=utf-8"}
+             :body "handler timed out" :plumeria.core/close? true})
+        (:value r)))
+    pool (hp/run pool #(handler req))
+    :else (handler req)))
 
 ;; ---- streamed request bodies (F.12) ----------------------------------------
 (defn- stream-body?

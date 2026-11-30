@@ -93,7 +93,9 @@
   throws is ignored), :async? (F.13b: true calls Ring's (handler req respond raise); respond and
   raise may be called from any thread, the first one counts, and a handler
   that calls neither for :async-timeout-ms, default 30000, gets 503 and
-  :async-timeout), :run-as (H.17: {:user name-or-uid :group name-or-gid}; after every listener
+  :async-timeout), :handler-ms (A.2: a positive integer, default nil; a handler running
+  longer is killed, the client gets 503 and the connection closes, :handler-timeout
+  is reported; not with :async?), :run-as (H.17: {:user name-or-uid :group name-or-gid}; after every listener
   binds and before any connection is accepted, the process becomes that user,
   from root, and checks it can't get root back; already being that user is
   a no-op, any other non-root start throws, and a failed drop or check closes
