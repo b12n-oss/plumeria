@@ -470,6 +470,88 @@
     (is (= s0 (tls/open-ssl-count)))
     (socket/close! sock) (socket/close! ss)))
 
+;; --- F.19: a registry that starts empty and takes an ACME pair ------------------
+
+(defn- acme-handle [] (tls/server {:acme {} :handshake-ms 100 :reload-ms 3600000} {:pairs []}))
+
+(defn- verified-against
+  "Serve handle `h` on a loopback pair and connect with verified-client for
+  localhost. Answers the echo of \"ping\", or the ex-data on failure."
+  [h]
+  (let [[s res] (pair-up (:registry h)
+                         (fn [c r] (when-not r
+                                     (let [b (socket/read! c 2000)]
+                                       (when (bytes? b) (socket/write! c b))))))
+        out (try
+              (let [cl (tls/verified-client s {:host "localhost" :ca-file ca-file})]
+                (socket/write! cl (bytes-of "ping"))
+                (let [t (text (socket/read! cl 2000))]
+                  (socket/close! cl) (socket/release! cl)
+                  t))
+              (catch Exception e (ex-data e)))]
+    (deref res 5000 :hung)
+    out))
+
+(deftest acme-registry-starts-empty
+  (let [h  (acme-handle)
+        ss (socket/listen! "127.0.0.1" 0)
+        _  (fib/spawn (fn []
+                        (let [s (socket/accept! ss)]
+                          (if-let [c ((:wrap h) s {})]
+                            (do (socket/close! c) (socket/release! c))
+                            (socket/close! s)))))
+        raw (java.net.Socket. "127.0.0.1" (int (socket/bound-port ss)))
+        _   (.setSoTimeout raw 1000)
+        r   (.read (.getInputStream raw))]
+    (is (= -1 r))
+    (is (false? (tls/serving? h)))
+    (.close raw) (socket/close! ss)
+    ((:stop h))))
+
+(deftest install-pair-starts-serving
+  (let [n0 (tls/live-ctx-count)
+        h  (acme-handle)]
+    (is (true? (tls/install-pair! h (tls/load-pair (pair "localhost")) (conn/now-ms))))
+    (is (true? (tls/serving? h)))
+    (is (= "ping" (verified-against h)))
+    ((:stop h))
+    (is (= n0 (tls/live-ctx-count)))))
+
+(deftest install-pair-replaces-and-retires
+  (let [n0 (tls/live-ctx-count)
+        h  (acme-handle)]
+    (tls/install-pair! h (tls/load-pair (pair "a")) (conn/now-ms))
+    (tls/install-pair! h (tls/load-pair (pair "b")) (conn/now-ms))
+    (is (= 1 (count @(:registry h))))
+    (is (= (:cert (pair "b")) (:cert (first @(:registry h)))))
+    (is (true? (:acme? (first @(:registry h)))))
+    (is (= 1 (count @(:retired h))))
+    ((:stop h))
+    (is (= n0 (tls/live-ctx-count)))))
+
+(deftest reload-skips-the-acme-pair
+  (let [tp (temp-pair "a")
+        h  (acme-handle)]
+    (tls/install-pair! h (tls/load-pair tp) (conn/now-ms))
+    (touch! (:cert tp) 5000) (touch! (:key tp) 5000)
+    (is (= [] (tls/check-reload! h (conn/now-ms))))
+    ((:stop h))))
+
+(deftest install-after-stop-frees
+  (let [h  (acme-handle)
+        _  ((:stop h))
+        n0 (tls/live-ctx-count)
+        p  (tls/load-pair (pair "a"))]
+    (is (= (inc n0) (tls/live-ctx-count)))
+    (is (false? (tls/install-pair! h p (conn/now-ms))))
+    (is (= n0 (tls/live-ctx-count)))
+    (is (false? (tls/serving? h)))))
+
+(deftest certs-mode-unchanged
+  (let [e (try (tls/server {:certs []} {}) nil (catch Exception e e))]
+    (is (some? e))
+    (is (= "plumeria: :tls needs :certs" (ex-message e)))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.tls-test)]
   (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))
