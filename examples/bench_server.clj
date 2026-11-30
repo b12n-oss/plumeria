@@ -91,10 +91,13 @@
         ;; PLUMERIA_HANDLER_POOL=n (A.3): every request's handler and body on
         ;; an n-carrier :handler-pool, to measure the hop
         hpool  (some-> (System/getenv "PLUMERIA_HANDLER_POOL") not-empty Long/parseLong)
+        ;; HANDLER_MS=n (A.2): :handler-ms n, to measure the deadline's cost
+        hms    (some-> (System/getenv "HANDLER_MS") not-empty Long/parseLong)
         server (http/run-server (if dir (static/wrap-static app dir {:prefix "/static"}) app)
                                 {:port port
                                  :file-threads ft
                                  :handler-pool (when hpool {:size hpool})
+                                 :handler-ms hms
                                      ;; /upload streams its body (F.12): any size
                                      ;; up to :max-stream-body, nothing held;
                                      ;; /upload-buffered reads it whole, so the
