@@ -3,6 +3,8 @@
   (:require [clojure.test :refer [deftest is run-tests]]
             [plumeria.acme.http :as ah]
             [plumeria.core :as http]
+            [plumeria.socket :as socket]
+            [plumeria.tls :as tls]
             [jolt.fibers :as fib]))
 
 (def dir (str (or (System/getenv "JOLT_PWD") (System/getProperty "user.dir")) "/test/resources/tls/"))
@@ -125,6 +127,108 @@
       (let [dt (- (System/currentTimeMillis) t0)]
         (is (<= 900 dt 2500) (str "elapsed " dt)))
       (finally (http/stop-server srv)))))
+
+;; --- a raw TLS server: the test writes the response bytes itself ---------------
+
+(defn- with-raw-server
+  "Accepts one connection, handshakes, reads the request head, then runs
+  (respond c) on the server fiber and closes. Calls (f url)."
+  [respond f]
+  (let [h (tls/server {:certs certs} {:on-error (fn [_])})
+        ss (socket/listen! "127.0.0.1" 0)
+        done (promise)]
+    (fib/spawn
+     (fn []
+       (let [s (socket/accept! ss)]
+         (if-let [c ((:wrap h) s {})]
+           (try (when-not ((:handshake h) c)
+                  (loop [acc ""]
+                    (let [b (socket/read! c 5000)]
+                      (when (bytes? b)
+                        (let [acc (str acc (String. ^bytes b "ISO-8859-1"))]
+                          (if (.contains ^String acc "\r\n\r\n") nil (recur acc))))))
+                  (respond c))
+                (finally (socket/close! c) (socket/release! c) (deliver done true)))
+           (do (socket/close! s) (deliver done true))))))
+    (try (f (str "https://localhost:" (socket/bound-port ss)))
+         (finally (socket/close! ss) ((:stop h)) (deref done 3000 nil)))))
+
+(defn- wire [c ^String s] (socket/write! c (.getBytes s "ISO-8859-1")))
+
+(defn- get-raw [base & [opts]]
+  (on-pool #(ah/request (merge {:method :get :url (str base "/") :ca-file ca} opts))))
+
+(deftest reads-an-eof-delimited-body
+  (with-raw-server
+    (fn [c] (wire c "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhello eof"))
+    (fn [base]
+      (let [r (get-raw base)]
+        (is (= 200 (:status r)))
+        (is (= "hello eof" (text (:body r))))))))
+
+(deftest eof-delimited-body-over-1-mib-is-bad-response
+  (with-raw-server
+    (fn [c] (wire c "HTTP/1.1 200 OK\r\n\r\n")
+      (dotimes [_ 20] (socket/write! c (byte-array (* 64 1024) (byte 97)))))
+    (fn [base] (is (= :bad-response (thrown-reason #(get-raw base)))))))
+
+(deftest content-length-over-1-mib-is-bad-response
+  (with-raw-server
+    (fn [c] (wire c "HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\n\r\n")
+      (dotimes [_ 32] (socket/write! c (byte-array (* 64 1024) (byte 97)))))
+    (fn [base] (is (= :bad-response (thrown-reason #(get-raw base)))))))
+
+(deftest no-body-for-204-and-304
+  (doseq [st ["204 No Content" "304 Not Modified"]]
+    (with-raw-server
+      ;; Content-Length 5 but no body, and the connection stays open: a client
+      ;; that tried to read a body would wait for the deadline
+      (fn [c] (wire c (str "HTTP/1.1 " st "\r\nContent-Length: 5\r\n\r\n"))
+        (socket/read! c 3000))
+      (fn [base]
+        (let [t0 (System/currentTimeMillis)
+              r (get-raw base {:timeout-ms 5000})]
+          (is (= (parse-long (subs st 0 3)) (:status r)))
+          (is (zero? (alength ^bytes (:body r))))
+          (is (< (- (System/currentTimeMillis) t0) 2500)))))))
+
+(deftest content-length-body-hits-the-total-deadline
+  (with-raw-server
+    (fn [c] (wire c "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nx")
+      (socket/read! c 4000))
+    (fn [base]
+      (let [t0 (System/currentTimeMillis)]
+        (is (= :timeout (thrown-reason #(get-raw base {:timeout-ms 1000}))))
+        (let [dt (- (System/currentTimeMillis) t0)]
+          (is (<= 900 dt 2500) (str "elapsed " dt)))))))
+
+(deftest malformed-response-head-lines-are-bad-response
+  (doseq [bad ["HTTP/1.1 200 OK\r\nX-A: 1\r\n folded: bar\r\nContent-Length: 0\r\n\r\n"
+               "HTTP/1.1 200 OK\r\nbad name: 1\r\nContent-Length: 0\r\n\r\n"
+               "HTTP/1.1 200 OK\r\nno-colon\r\nContent-Length: 0\r\n\r\n"]]
+    (with-raw-server
+      (fn [c] (wire c bad))
+      (fn [base] (is (= :bad-response (thrown-reason #(get-raw base))))))))
+
+(deftest content-length-must-be-digits
+  (doseq [v ["+5" "-1" "5x" ""]]
+    (with-raw-server
+      (fn [c] (wire c (str "HTTP/1.1 200 OK\r\nContent-Length: " v "\r\n\r\nhello")))
+      (fn [base] (is (= :bad-response (thrown-reason #(get-raw base))) (pr-str v))))))
+
+(deftest bad-request-options-throw-url
+  (doseq [o [{:headers {"Host" "evil"}} {:headers {"content-length" "3"}}
+             {:headers {"CONNECTION" "keep-alive"}} {:headers {"Transfer-Encoding" "chunked"}}
+             {:headers {"x-a" "a\u000bb"}} {:headers {"x-a" "a\u000cb"}}
+             {:headers {"x-a" "a\u007fb"}} {:headers {"x-a" "a\u0001b"}}
+             {:timeout-ms 0} {:timeout-ms -5} {:timeout-ms "30"} {:timeout-ms 1.5}]]
+    (is (= :url (thrown-reason
+                 #(on-pool (fn [] (ah/request (merge {:method :get :url "https://localhost:1/"} o))))))
+        (pr-str o)))
+  ;; HTAB is allowed in a value, so this reaches the connect step
+  (is (= :connect (thrown-reason
+                   #(on-pool (fn [] (ah/request {:method :get :url "https://localhost:1/"
+                                                 :headers {"x-a" "a\tb"}})))))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.acme-http-test)]
   (shutdown-agents)

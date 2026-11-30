@@ -27,7 +27,7 @@
   (cond
     (= d :staging) STAGING
     (= d :production) PRODUCTION
-    (and (string? d) (str/starts-with? d "https://")) d
+    (and (string? d) (re-find #"^https://[^/?#\s]" d)) d
     :else (bad ":directory must be :staging, :production or an https:// URL")))
 
 ;; csr/dns-name? takes "192.0.2.1" as a name made of numeric labels; a CA
@@ -107,6 +107,12 @@
 (defn thumbprint
   "The RFC 7638 thumbprint of a JWK, base64url."
   [j]
+  ;; the required members by key type (RFC 7638 section 3.2), as keywords: a
+  ;; string-keyed map would hash nulls
+  (when-not (every? #(some? (get j %))
+                    (case (get j :kty) "RSA" [:kty :e :n] [:kty :crv :x :y]))
+    (throw (ex-info "plumeria: thumbprint needs a JWK with keyword members (EC: :kty :crv :x :y)"
+                    {:acme/step :jws})))
   (b64u (keys/jwk-thumbprint j)))
 
 (defn key-authorization [token thumb]
@@ -116,6 +122,8 @@
   "A flattened JWS (RFC 8555 section 6.2) as {\"protected\" \"payload\" \"signature\"}.
   Exactly one of :jwk and :kid. A nil :payload is POST-as-GET (\"\")."
   [{:keys [key jwk kid nonce url payload]}]
+  (when (or (not (string? nonce)) (str/blank? nonce) (not (string? url)) (str/blank? url))
+    (throw (ex-info "plumeria: JWS needs a :nonce and a :url" {:acme/step :jws})))
   (when-not (if jwk (nil? kid) (some? kid))
     (throw (ex-info "plumeria: JWS needs exactly one of :jwk and :kid" {:acme/step :jws})))
   (let [header (cond-> {"alg" "ES256" "nonce" nonce "url" url}
