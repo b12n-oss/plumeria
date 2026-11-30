@@ -9,15 +9,19 @@
             [plumeria.parse :as parse]))
 
 ;; ---- addresses and ranges ---------------------------------------------------
+(defn- octet
+  "A decimal IPv4 part (no leading zero but `0` itself) as an int up to 255, or nil."
+  [p]
+  (when (re-matches #"0|[1-9][0-9]{0,2}" p)
+    (let [n (parse-long p)] (when (<= n 255) n))))
+
 (defn- parse-ipv4
   "Four ints for a dotted quad in decimal (no leading zero but `0` itself),
   or nil."
   [s]
   (let [parts (str/split s #"\." -1)]
     (when (= 4 (count parts))
-      (let [ns (map (fn [p] (when (re-matches #"0|[1-9][0-9]{0,2}" p)
-                              (let [n (parse-long p)] (when (<= n 255) n))))
-                    parts)]
+      (let [ns (map octet parts)]
         (when (every? some? ns) (vec ns))))))
 
 (defn- hex-group [g]
@@ -54,15 +58,30 @@
             (vec (concat l (repeat (- 16 (count l) (count r)) 0) r))))
       nil)))
 
+(defn- unmap-v4
+  "`bs` (16 ints), or its last 4 when it is an IPv4-mapped address (::ffff:a.b.c.d)."
+  [bs]
+  (if (= (concat (repeat 10 0) [255 255]) (take 12 bs)) (subvec bs 12) bs))
+
 (defn parse-ip
   "An address string as a vector of byte values: 4 for IPv4 (or an IPv4-mapped
   IPv6 address, ::ffff:a.b.c.d), 16 for IPv6. nil when `s` is not an address."
   [s]
   (when (and (string? s) (not (str/blank? s)))
     (if (str/includes? s ":")
-      (when-let [bs (parse-ipv6 s)]
-        (if (= (concat (repeat 10 0) [255 255]) (take 12 bs)) (subvec bs 12) bs))
+      (some-> (parse-ipv6 s) unmap-v4)
       (parse-ipv4 s))))
+
+(defn- prefix-range
+  "{:bytes bs :len n} for the prefix length string `len` (nil: the full
+  address) on the address `bs`, or nil when `len` is not a number up to the
+  address's bit length."
+  [bs len]
+  (let [full (* 8 (count bs))]
+    (cond
+      (nil? len) {:bytes bs :len full}
+      (re-matches #"[0-9]{1,3}" len)
+      (let [n (parse-long len)] (when (<= n full) {:bytes bs :len n})))))
 
 (defn parse-range
   "\"addr\" or \"addr/len\" as {:bytes v :len n}, a bare address meaning its
@@ -72,11 +91,7 @@
     (let [[addr len & more] (str/split s #"/" -1)
           bs (parse-ip addr)]
       (when (and bs (empty? more))
-        (let [full (* 8 (count bs))]
-          (cond
-            (nil? len) {:bytes bs :len full}
-            (re-matches #"[0-9]{1,3}" len)
-            (let [n (parse-long len)] (when (<= n full) {:bytes bs :len n}))))))))
+        (prefix-range bs len)))))
 
 (defn trusted-ranges
   "The :trusted-proxies entries parsed into ranges, or nil for none. Throws
@@ -190,6 +205,28 @@
   (when (and s (re-matches #"[0-9]{1,5}" s))
     (let [n (parse-long s)] (when (<= 1 n 65535) n))))
 
+(defn- forwarded-parts
+  "[nodes proto host port] from the Forwarded header when it parses, else from
+  the X-Forwarded-* headers: the for= nodes, then the value the nearest proxy
+  (the rightmost) wrote for each of the others."
+  [h]
+  (if-let [fwd (parse-forwarded (get h "forwarded"))]
+    [(keep :for fwd) (:proto (peek fwd)) (:host (peek fwd)) nil]
+    [(items (get h "x-forwarded-for")) (peek (items (get h "x-forwarded-proto")))
+     (peek (items (get h "x-forwarded-host"))) (peek (items (get h "x-forwarded-port")))]))
+
+(defn- forwarded-port
+  "The :server-port for a forwarded request: the request's own when neither
+  `host` nor `proto` was forwarded, else the host's port, else `port`, else the
+  scheme's default (a host without a port means that)."
+  [req proto host port]
+  (let [host-port (some->> host (re-find #":([0-9]+)$") second valid-port)]
+    (cond
+      (not (or host proto)) (:server-port req)
+      host-port host-port
+      (valid-port port) (valid-port port)
+      :else (if (= "https" (or proto (name (:scheme req)))) 443 80))))
+
 (defn forwarded-request
   "`req` with :remote-addr, :scheme, :server-name and :server-port taken from
   its Forwarded header, or failing that its X-Forwarded-* headers, when its
@@ -201,24 +238,11 @@
   (let [peer (:remote-addr req)]
     (if-not (trusted? ranges peer)
       req
-      (let [h    (:headers req)
-            fwd  (parse-forwarded (get h "forwarded"))
-            [nodes proto host port]
-            (if fwd
-              [(keep :for fwd) (:proto (peek fwd)) (:host (peek fwd)) nil]
-              [(items (get h "x-forwarded-for")) (peek (items (get h "x-forwarded-proto")))
-               (peek (items (get h "x-forwarded-host"))) (peek (items (get h "x-forwarded-port")))])
+      (let [[nodes proto host port] (forwarded-parts (:headers req))
             proto (#{"http" "https"} (some-> proto str/lower-case))
-            host  (when-not (str/blank? host) host)
-            host-port (some->> host (re-find #":([0-9]+)$") second valid-port)
-            port  (cond
-                    (not (or host proto)) (:server-port req)
-                    host-port host-port
-                    (valid-port port) (valid-port port)
-                    ;; a host without a port means the scheme's default port
-                    :else (if (= "https" (or proto (name (:scheme req)))) 443 80))]
+            host  (when-not (str/blank? host) host)]
         (cond-> (assoc req
                        :remote-addr (client-addr ranges nodes peer)
-                       :server-port port)
+                       :server-port (forwarded-port req proto host port))
           proto (assoc :scheme (keyword proto))
           host  (assoc :server-name (parse/server-name host)))))))

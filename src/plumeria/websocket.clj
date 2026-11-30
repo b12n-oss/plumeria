@@ -475,6 +475,15 @@
     (send-close! ws 1001 "stalled")
     (finish! ws (or ours [1006 ""]))))
 
+(defn- close-payload-failure
+  "[code reason] for the failure a close frame's payload of `n` bytes earns
+  (`code` and `reason-b` are its parts, nil when absent), or nil when valid."
+  [n code reason-b]
+  (cond
+    (= n 1) [1002 "protocol error"]
+    (and code (not (valid-close-code? code))) [1002 "protocol error"]
+    (and reason-b (not (valid-utf8? reason-b))) [1007 "invalid UTF-8"]))
+
 (defn- on-close-frame!
   "The peer's close frame: validate it, echo it unless ours went out first
   (then this is its answer, and on-close reports ours)."
@@ -482,11 +491,8 @@
   (let [n (alength payload)
         code (when (>= n 2) (u16 payload 0))
         reason-b (when (> n 2) (java.util.Arrays/copyOfRange payload 2 n))]
-    (cond
-      (= n 1) (fail! ws 1002 "protocol error")
-      (and code (not (valid-close-code? code))) (fail! ws 1002 "protocol error")
-      (and reason-b (not (valid-utf8? reason-b))) (fail! ws 1007 "invalid UTF-8")
-      :else
+    (if-let [[fcode freason] (close-payload-failure n code reason-b)]
+      (fail! ws fcode freason)
       (let [code   (or code 1005)
             reason (if reason-b (String. ^bytes reason-b "UTF-8") "")
             ours   @sent]
@@ -572,48 +578,68 @@
                     "UTF-8"))
   nil)
 
+(defn- subprotocol
+  "The response's :ring.websocket/protocol when it is a token, else nil: a
+  CR/LF in it would inject header lines (H.11)."
+  [resp]
+  (let [v (:ring.websocket/protocol resp)]
+    (when (and (string? v) (re-matches #"[!#$%&'*+.^_`|~0-9A-Za-z-]+" v)) v)))
+
+(defn- switching-head
+  "The 101 response head, as bytes, accepting `req`'s key and naming `proto`."
+  [req proto]
+  (.getBytes ^String (str "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          "Sec-WebSocket-Accept: " (accept-token (get-in req [:headers "sec-websocket-key"])) "\r\n"
+                          (when proto (str "Sec-WebSocket-Protocol: " proto "\r\n"))
+                          "\r\n")
+             "UTF-8"))
+
+(defn- run-listener!
+  "Open `ws` on the listener `l` and serve frames until the socket closes,
+  reporting on-close once (`close-cb`). A listener callback that throws is
+  reported, then on-error and a 1011 close follow."
+  [ws l rdr window o report close-cb]
+  (try
+    (call! l :on-open ws)
+    (close-cb (serve-frames! ws l rdr window o))
+    (catch Throwable e
+      (report e)
+      (try (call! l :on-error ws e) (catch Throwable e2 (report e2)))
+      (send-close! ws 1011 "internal error")
+      (reset! (:state ws) :closed)
+      (close-cb [1011 "internal error"]))
+    (finally
+      (reset! (:state ws) :closed))))
+
+(defn- serve-upgraded!
+  "Send the 101 for a valid handshake and run the socket on this fiber until it
+  closes. Answers nil."
+  [req resp {:keys [rdr send! client window ws-atom opts report]}]
+  (let [l     (:ring.websocket/listener resp)
+        o     (merge {:max-frame MAX-FRAME :max-message MAX-MESSAGE :ping-ms PING-MS
+                      :close-ms CLOSE-MS}
+                     (:websocket opts))
+        ws    (->WsSocket (Object.) (atom :open) send! client (:close-ms o) (atom nil)
+                          (atom {:items clojure.lang.PersistentQueue/EMPTY :running? false}))
+        once  (atom false)
+        close-cb (fn [[code reason]]
+                   (when (compare-and-set! once false true)
+                     (try (call! l :on-close ws code reason)
+                          (catch Throwable e (report e)))))]
+    (when (send! (switching-head req (subprotocol resp)))
+      (reset! ws-atom ws)
+      (run-listener! ws l rdr window o report close-cb))
+    nil))
+
 (defn upgrade!
   "Answer a handler's {:ring.websocket/listener l} response to `req`, then run
   the socket on this fiber until it closes. A request that isn't a valid
   opening handshake gets 400 (426 for a version other than 13) and the
   listener is never called. `ctx`: {:rdr :send! :client :window :ws-atom
   :opts :report}. Answers nil; the caller closes the connection."
-  [req resp {:keys [rdr send! client window ws-atom opts report stopping]}]
+  [req resp {:keys [send! stopping] :as ctx}]
   (case (if (some-> stopping deref) :stopping (upgrade? req))
     :stopping (refuse! send! 503 {} "service unavailable")
     nil (refuse! send! 400 {} "bad request")
     :bad-version (refuse! send! 426 {"Sec-WebSocket-Version" "13"} "upgrade required")
-    :ok
-    (let [l     (:ring.websocket/listener resp)
-          proto (let [v (:ring.websocket/protocol resp)]
-                  ;; a token only: a CR/LF here would inject header lines (H.11)
-                  (when (and (string? v) (re-matches #"[!#$%&'*+.^_`|~0-9A-Za-z-]+" v)) v))
-          o     (merge {:max-frame MAX-FRAME :max-message MAX-MESSAGE :ping-ms PING-MS
-                        :close-ms CLOSE-MS}
-                       (:websocket opts))
-          head  (str "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                     "Sec-WebSocket-Accept: " (accept-token (get-in req [:headers "sec-websocket-key"])) "\r\n"
-                     (when proto (str "Sec-WebSocket-Protocol: " proto "\r\n"))
-                     "\r\n")
-          ws    (->WsSocket (Object.) (atom :open) send! client (:close-ms o) (atom nil)
-                            (atom {:items clojure.lang.PersistentQueue/EMPTY :running? false}))
-          once  (atom false)
-          close-cb (fn [[code reason]]
-                     (when (compare-and-set! once false true)
-                       (try (call! l :on-close ws code reason)
-                            (catch Throwable e (report e)))))]
-      (when (send! (.getBytes head "UTF-8"))
-        (reset! ws-atom ws)
-        (try
-          (call! l :on-open ws)
-          (close-cb (serve-frames! ws l rdr window o))
-          (catch Throwable e
-            ;; a listener callback threw: report it, on-error, then 1011
-            (report e)
-            (try (call! l :on-error ws e) (catch Throwable e2 (report e2)))
-            (send-close! ws 1011 "internal error")
-            (reset! (:state ws) :closed)
-            (close-cb [1011 "internal error"]))
-          (finally
-            (reset! (:state ws) :closed))))
-      nil)))
+    :ok (serve-upgraded! req resp ctx)))
