@@ -48,6 +48,31 @@
     (is (str/starts-with? (ex-message e) "plumeria: CSR"))
     (is (= :read-key (:step (ex-data e))))))
 
+(deftest csr-rejects-non-dns-names
+  (doseq [d ["a.example,IP:1.2.3.4" "*.a.example" "a..example" "-a.example" "a b" ""]]
+    (let [e (try (csr/csr-der {:key-pem (slurp key-path) :domains ["ok.example" d]}) nil
+                 (catch Throwable t t))]
+      (is (some? e) d)
+      (is (str/starts-with? (ex-message e) "plumeria: CSR") d)
+      (is (= :args (:step (ex-data e))) d))))
+
+(deftest csr-long-first-domain-has-no-cn
+  (if-not openssl
+    (println "csr-long-first-domain-has-no-cn: skipped, no openssl CLI")
+    (let [d (str (apply str (repeat 40 "a")) "." (apply str (repeat 29 "b")))
+          der (csr/csr-der {:key-pem (slurp key-path) :domains [d "b.example"]})
+          f (File/createTempFile "plumeria-csr" ".der")]
+      (is (= 70 (count d)))
+      (try
+        (Files/write (.toPath f) ^bytes der (make-array java.nio.file.OpenOption 0))
+        (let [out ((requiring-resolve 'clojure.java.shell/sh)
+                   openssl "req" "-inform" "DER" "-in" (str f) "-noout" "-text" "-verify")
+              txt (str (:out out) (:err out))]
+          (is (str/includes? txt "verify OK"))
+          (is (str/includes? txt (str "DNS:" d)))
+          (is (not (re-find #"CN ?=" txt))))
+        (finally (.delete f))))))
+
 (deftest csr-bad-der-throws
   (let [e (try (csr/public-key-pem (byte-array [1 2 3])) nil (catch Throwable t t))]
     (is (str/starts-with? (ex-message e) "plumeria: CSR"))))

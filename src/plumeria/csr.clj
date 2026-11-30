@@ -92,13 +92,16 @@
 
 (defn- build-req! [req pkey domains]
   (check! (X509-REQ-set-version req 0) :version)
-  (let [name (X509-REQ-get-subject-name req)]
-    (when (ffi/null? name) (fail :subject))
-    (check! (with-cstr "CN"
-              (fn [cn]
-                (with-cstr (first domains)
-                  (fn [v] (X509-NAME-add-entry-by-txt name cn MBSTRING-ASC v -1 -1 0)))))
-            :subject))
+  ;; X509_NAME bounds a CN at 64 bytes; a longer first domain leaves the
+  ;; subject empty and the SAN carries every name.
+  (when (<= (count (.getBytes ^String (first domains) "UTF-8")) 64)
+    (let [name (X509-REQ-get-subject-name req)]
+      (when (ffi/null? name) (fail :subject))
+      (check! (with-cstr "CN"
+                (fn [cn]
+                  (with-cstr (first domains)
+                    (fn [v] (X509-NAME-add-entry-by-txt name cn MBSTRING-ASC v -1 -1 0)))))
+              :subject)))
   (let [sk (OPENSSL-sk-new-null)]
     (when (ffi/null? sk) (fail :san))
     (try
@@ -114,14 +117,21 @@
   (check! (X509-REQ-set-pubkey req pkey) :pubkey)
   (when-not (pos? (X509-REQ-sign req pkey (EVP-sha256))) (fail :sign)))
 
+(def ^:private dns-name-re
+  #"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
+
+(defn- dns-name? [d]
+  (and (string? d) (<= (count d) 253) (some? (re-matches dns-name-re d))))
+
 (defn csr-der
   "DER bytes of a PKCS#10 request (version 1, subject CN=<first domain>, a
   subjectAltName of DNS: entries for every domain), signed SHA-256 with the
   private key in `:key-pem`. Throws ex-info \"plumeria: CSR ...\" with
   {:step kw} on any OpenSSL failure."
   [{:keys [key-pem domains]}]
-  (when-not (and (string? key-pem) (seq domains) (every? string? domains))
-    (throw (ex-info "plumeria: CSR needs :key-pem and :domains" {:step :args})))
+  (when-not (and (string? key-pem) (seq domains) (every? dns-name? domains))
+    (throw (ex-info "plumeria: CSR needs :key-pem and plain DNS :domains (no wildcard, no list syntax)"
+                    {:step :args})))
   (ERR-clear-error)
   (read-private-key key-pem
     (fn [pkey]
