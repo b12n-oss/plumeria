@@ -26,7 +26,10 @@
   (and (< b e)
        (loop [i b]
          (or (= i e)
-             (and (tchar? (.charAt s i)) (recur (inc i)))))))
+             ;; a-z first, inline: most name chars are, and the call to
+             ;; tchar? cost more than the test (P.5)
+             (let [c (int (.charAt s i))]
+               (and (or (<= 97 c 122) (tchar? c)) (recur (inc i))))))))
 
 (defn- token-string?
   "True for a non-empty string of tchars."
@@ -78,8 +81,13 @@
   path becoming \"/\" (for origin-form too: \"?x\" gives [\"/\" \"x\"])."
   [target]
   (let [^String target target
-        abs-n  (cond (.regionMatches target true 0 "http://" 0 7)  7
-                     (.regionMatches target true 0 "https://" 0 8) 8)
+        ;; regionMatches costs ~0.3 us and allocates in jolt (P.5), so only a
+        ;; target that starts with h or H is tested for the absolute form
+        h?     (and (pos? (.length target))
+                    (let [c (int (.charAt target 0))] (or (= c 104) (= c 72))))
+        abs-n  (when h?
+                 (cond (.regionMatches target true 0 "http://" 0 7)  7
+                       (.regionMatches target true 0 "https://" 0 8) 8))
         target (if abs-n
                  (let [rest-of (subs target abs-n)
                        i       (str/index-of rest-of "/")
@@ -153,17 +161,16 @@
   vector (RFC 9112 §2.2). One O(n) pass: CRLF pairs are skipped, so any CR without
   a following LF, or any LF reached directly, is bare."
   [^String s]
-  (let [n (.length s)]
-    (loop [i 0]
-      (if (>= i n)
-        false
-        (let [ch (int (.charAt s i))]
-          (cond
-            (= ch 13) (if (and (< (inc i) n) (= 10 (int (.charAt s (inc i)))))
-                        (recur (+ i 2))
-                        true)
-            (= ch 10) true
-            :else (recur (inc i))))))))
+  ;; jumps between CRs and LFs with indexOf instead of reading every char
+  ;; (P.5): a CR must be followed by an LF, and the first LF from a position
+  ;; must be the one right after the first CR
+  (loop [i 0]
+    (let [cr (.indexOf s (int 13) (int i))
+          lf (.indexOf s (int 10) (int i))]
+      (cond
+        (neg? cr) (not (neg? lf))                   ; an LF with no CR before it
+        (not (= lf (inc cr))) true                  ; bare CR, or an LF before the CR
+        :else (recur (+ cr 2))))))
 
 (defn- frame-chunked
   "frame-body's answer for a head with Transfer-Encoding (RFC 9112 §6). Every TE
