@@ -161,43 +161,46 @@
     (System/arraycopy payload 0 out hlen n)
     out))
 
-(defn- utf8-seq-len
-  "The length of the valid UTF-8 sequence starting at `i` in `b` (of length
-  `n`), or nil when it is invalid, overlong, a surrogate, past U+10FFFF or
-  truncated."
-  [^bytes b n i]
-  (let [u     (fn [i] (bit-and 0xff (aget b i)))
-        cont? (fn [i] (and (< i n) (= 0x80 (bit-and 0xc0 (u i)))))
-        c     (u i)]
-    (cond
-      (< c 0x80) 1
-      (< c 0xc2) nil                                       ; continuation or overlong
-      (< c 0xe0) (when (cont? (inc i)) 2)
-      (< c 0xf0) (when (and (cont? (+ i 1)) (cont? (+ i 2))
-                            (let [c1 (u (inc i))]
-                              (cond (= c 0xe0) (>= c1 0xa0)  ; overlong
-                                    (= c 0xed) (< c1 0xa0)   ; surrogates
-                                    :else true)))
-                   3)
-      (< c 0xf5) (when (and (cont? (+ i 1)) (cont? (+ i 2)) (cont? (+ i 3))
-                            (let [c1 (u (inc i))]
-                              (cond (= c 0xf0) (>= c1 0x90)  ; overlong
-                                    (= c 0xf4) (< c1 0x90)   ; past U+10FFFF
-                                    :else true)))
-                   4)
-      :else nil)))
+(defn- utf8-multi-len
+  "The length of the valid multi-byte UTF-8 sequence whose lead byte `c` (at
+  least 0x80) is at `i`, or nil when it is invalid, overlong, a surrogate,
+  past U+10FFFF or truncated. `u` reads the unsigned byte at an index and
+  `cont?` tests for a continuation byte there; valid-utf8? builds both once
+  per call."
+  [u cont? i c]
+  (cond
+    (< c 0xc2) nil                                       ; continuation or overlong
+    (< c 0xe0) (when (cont? (inc i)) 2)
+    (< c 0xf0) (when (and (cont? (+ i 1)) (cont? (+ i 2))
+                          (let [c1 (u (inc i))]
+                            (cond (= c 0xe0) (>= c1 0xa0)  ; overlong
+                                  (= c 0xed) (< c1 0xa0)   ; surrogates
+                                  :else true)))
+                 3)
+    (< c 0xf5) (when (and (cont? (+ i 1)) (cont? (+ i 2)) (cont? (+ i 3))
+                          (let [c1 (u (inc i))]
+                            (cond (= c 0xf0) (>= c1 0x90)  ; overlong
+                                  (= c 0xf4) (< c1 0x90)   ; past U+10FFFF
+                                  :else true)))
+                 4)
+    :else nil))
 
 (defn valid-utf8?
   "Strict UTF-8 (RFC 3629): no overlong forms, no surrogates, nothing past
   U+10FFFF, nothing truncated."
   [^bytes b]
-  (let [n (alength b)]
+  (let [n     (alength b)
+        u     (fn [i] (bit-and 0xff (aget b i)))
+        cont? (fn [i] (and (< i n) (= 0x80 (bit-and 0xc0 (u i)))))]
     (loop [i 0]
       (if (>= i n)
         true
-        (if-let [k (utf8-seq-len b n i)]
-          (recur (+ i k))
-          false)))))
+        (let [c (u i)]
+          (if (< c 0x80)
+            (recur (inc i))
+            (if-let [k (utf8-multi-len u cont? i c)]
+              (recur (+ i k))
+              false)))))))
 
 ;; ---- the socket ---------------------------------------------------------------
 
@@ -462,7 +465,7 @@
   or the first one sends a ping and keeps reading."
   [{:keys [sent] :as ws} msg pinged?]
   (cond
-    (not= :open @(:state ws)) (finish! ws (or @sent [1006 ""]))
+    (not= :open @(:state ws)) (do (reset! (:state ws) :closed) (or @sent [1006 ""]))
     pinged? (do (send-close! ws 1001 "idle") (finish! ws [1006 ""]))
     :else (do (try (p/-ping ws nil) (catch Throwable _ nil))
               {:msg msg :pinged? true})))
@@ -522,6 +525,8 @@
             (deliver-message! ws l type (conn/join-pieces pieces total))))))))
 
 (defn- on-frame!
+  "Dispatch one frame by opcode: ping and pong keep the message in progress,
+  close ends the socket, anything else is a data frame."
   [{:keys [state] :as ws} l msg {:keys [op ^bytes payload] :as f} max-message]
   (condp = op
     ;; once our close is out, a ping is still allowed from the peer
@@ -538,7 +543,7 @@
   "What to do with one read's result `f`."
   [ws l msg pinged? f max-message]
   (cond
-    (= f :eof) (finish! ws (or @(:sent ws) [1006 ""]))
+    (= f :eof) (do (reset! (:state ws) :closed) (or @(:sent ws) [1006 ""]))
     (= f :stalled) (on-stalled! ws)
     (= f :timeout) (on-timeout! ws msg pinged?)
     (:fail f) (fail! ws (:fail f) (case (:fail f) 1009 "message too big" "protocol error"))
