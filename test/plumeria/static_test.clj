@@ -53,6 +53,10 @@
              "/x/.git/config" "/a//b" "/%zz" "/./a.txt" "/a/%2e/b"]]
     (is (= :unsafe (segs u)) u))
   (is (= [".well-known" "x.txt"] (path-of (segs "/.well-known/x.txt"))))
+  ;; truncated escapes and a .well-known that isn't the first segment
+  (doseq [u ["/%" "/%4" "/a%" "/a%4" "/a/.well-known/x" "/.well-known/.env"]]
+    (is (= :unsafe (segs u)) u))
+  (is (= ["A"] (path-of (segs "/%41"))))
   (is (= ["a.txt"] (path-of (segs "/assets/a.txt" "/assets"))))
   (is (nil? (segs "/assetsx/a.txt" "/assets")))
   (is (nil? (segs "/other" "/assets"))))
