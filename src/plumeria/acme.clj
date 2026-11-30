@@ -138,15 +138,15 @@
                        (swap! cur assoc :state st)))
         attempt!   (fn []
                      (try
-                       (let [before (get-in @cur [:state :failures] 0)
-                             _      (reserve!)
+                       (let [_      (reserve!)
                              acct   (store/account dir (:directory cfg))
                              res    (flow/issue! {:cfg cfg :account acct :challenges challenges
                                                   :sleep sleep :now-wall wall})]
-                         ;; nothing was installed (the server stopped): keep the
-                         ;; reserved wait but don't count the attempt as a failure
+                         ;; nothing was installed (the server stopped) but the new
+                         ;; certificate is on disk: keep the reserved wait and
+                         ;; don't count the attempt as a failure
                          (when-not (install! res)
-                           (let [st (assoc (:state @cur) :failures before)]
+                           (let [st (assoc (:state @cur) :failures 0)]
                              (try (store/save-state! dir st) (catch Throwable _ nil))
                              (swap! cur assoc :state st))))
                        (catch Throwable e

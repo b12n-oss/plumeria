@@ -38,11 +38,16 @@
   An existing directory is never chmodded or chowned: writable-problem reports
   one that is loose or not writable. Answers nil."
   [dir owner]
-  (let [f (File. ^String dir)]
-    (if-not (.exists f)
-      (do (Files/createDirectories (.toPath f) no-attrs)
-          (Files/setPosixFilePermissions (.toPath f) (perms "rwx------"))
-          (when owner (priv/chown! dir (:uid owner) (:gid owner)))))
+  (let [p (.toPath (File. ^String dir))]
+    (when-let [parent (.getParent (.toAbsolutePath p))]
+      (Files/createDirectories parent no-attrs))
+    ;; createDirectory, not createDirectories: it fails for an existing
+    ;; directory (or a symlink to one) that appeared since any check, and only
+    ;; a directory this call created is chmodded and chowned
+    (when (try (Files/createDirectory p no-attrs) true
+               (catch java.nio.file.FileAlreadyExistsException _ false))
+      (Files/setPosixFilePermissions p (perms "rwx------"))
+      (when owner (priv/chown! dir (:uid owner) (:gid owner))))
     nil))
 
 (defn writable-problem

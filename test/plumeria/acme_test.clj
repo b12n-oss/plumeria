@@ -281,7 +281,7 @@
 
 (deftest a-stopped-install-is-not-counted-as-a-failure
   (with-env [nil false]
-    (with-redefs [tls/install-pair! (fn [& _] false)]
+    (with-redefs [tls/install-pair! (fn [_ pair _] (tls/free-ctx! (:ctx pair)) false)]
       (let [s (start-server ca dir red-port {})]
         (try
           (is (wait-for #(pos? (new-orders ca)) 10000))

@@ -181,6 +181,29 @@
 
 (defn- chmod [p m] (Files/setPosixFilePermissions (.toPath (File. ^String p)) (PosixFilePermissions/fromString m)))
 
+(deftest ensure-dir-leaves-an-existing-dir-or-symlink-alone
+  (let [ids (priv/current-ids)
+        owner {:uid (:uid ids) :gid (:gid ids)}
+        calls (atom [])
+        base (tmp-dir)
+        real (str base "/real")
+        link (str base "/link")]
+    (Files/createDirectories (.toPath (File. ^String real)) (make-array java.nio.file.attribute.FileAttribute 0))
+    (chmod real "rwxr-xr-x")
+    (Files/createSymbolicLink (.toPath (File. ^String link)) (.toPath (File. ^String real))
+                              (make-array java.nio.file.attribute.FileAttribute 0))
+    (with-redefs [priv/chown! (fn [& a] (swap! calls conj a))]
+      (is (nil? (store/ensure-dir! real owner)))
+      (is (nil? (store/ensure-dir! link owner))))
+    (is (= "rwxr-xr-x" (perms real)) "mode untouched, directly and through the link")
+    (is (empty? @calls) "never chowned")
+    (let [nested (str base "/a/b/c")]
+      (with-redefs [priv/chown! (fn [& a] (swap! calls conj a))]
+        (store/ensure-dir! nested owner))
+      (is (= "rwx------" (perms nested)))
+      (is (= [[nested (:uid ids) (:gid ids)]] (mapv vec @calls))
+          "only the created leaf is chowned"))))
+
 (deftest ensure-dir-never-chmods-an-existing-directory
   (let [dir (tmp-dir)]
     (chmod dir "rwxr-xr-x")

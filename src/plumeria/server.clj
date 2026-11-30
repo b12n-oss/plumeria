@@ -451,7 +451,9 @@
                                                          :now-wall (System/currentTimeMillis)})]
     (try (ensure! (:dir cfg) (some-> target (select-keys [:uid :gid])))
          (catch Throwable e
-           (when-let [p (:pair stored)] ((requiring-resolve 'plumeria.tls/free-ctx!) (:ctx p)))
+           ;; guarded, so a failed free can't mask `e`
+           (when-let [p (:pair stored)]
+             (try ((requiring-resolve 'plumeria.tls/free-ctx!) (:ctx p)) (catch Throwable _ nil)))
            (throw (ex-info (str "plumeria: :acme can't use " (:dir cfg) ": " (ex-message e)) {} e))))
     a))
 
