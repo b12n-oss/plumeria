@@ -509,7 +509,7 @@
 (defn verified-client
   "A client TlsConn over connected socket `sock`, after a handshake whose
   server certificate was verified against the trust roots and checked to cover
-  `:host` (also sent as SNI). An IPv4/IPv6 literal `:host` is matched against
+  `:host` (sent as SNI only when it is a name, not an IP literal). An IPv4/IPv6 literal `:host` is matched against
   the certificate's IP subject alternative names, any other against its DNS
   names. `:ca-file` is a PEM file of roots; nil uses the
   system store. `:handshake-ms` defaults to 10000. Throws ex-info
@@ -540,7 +540,9 @@
                 (catch Throwable t (free-ctx! ctx) (throw t)))
           c (try
               (SSL-set-connect-state ssl)
-              (with-cstr host #(SSL-ctrl ssl CTRL-SET-TLSEXT-HOSTNAME 0 %))
+              ;; RFC 6066: SNI carries a host name, never an IP literal
+              (when-not (ip-literal? host)
+                (with-cstr host #(SSL-ctrl ssl CTRL-SET-TLSEXT-HOSTNAME 0 %)))
               ;; set1_host / set1_ip_asc answer 0 on failure; without the
               ;; check any certificate that chains to the roots would pass,
               ;; so fail closed. An IP literal is matched against the

@@ -476,6 +476,26 @@
   (is (= "ping" (verified-attempt "localhost" "127.0.0.1")))
   (is (= :verify (:reason (verified-attempt "localhost" "127.0.0.2")))))
 
+(defn- sni-sent-to-silent-server
+  "Connect verified-client to `host` on a server that records the ClientHello
+  and closes. Answers the SNI name the hello carried (nil when none)."
+  [host]
+  (let [ss (socket/listen! "127.0.0.1" 0)
+        res (fib/spawn (fn [] (when-let [s (socket/accept! ss)]
+                                (let [b (socket/read! s 2000)]
+                                  (socket/close! s)
+                                  (when (bytes? b) (tls/client-hello-sni b))))))
+        cl (client/connect "127.0.0.1" (socket/bound-port ss))]
+    (try (tls/verified-client cl {:host host :ca-file ca-file :handshake-ms 2000}) nil
+         (catch Exception _ nil))
+    (let [r (fib/join res)]
+      (socket/close! cl) (socket/close! ss)
+      r)))
+
+(deftest verified-client-sends-sni-only-for-a-name
+  (is (= "localhost" (sni-sent-to-silent-server "localhost")))
+  (is (nil? (sni-sent-to-silent-server "127.0.0.1"))))
+
 (deftest verified-client-handshake-failures-free-everything
   (let [c0 (tls/live-ctx-count) s0 (tls/open-ssl-count)
         ss (socket/listen! "127.0.0.1" 0)
