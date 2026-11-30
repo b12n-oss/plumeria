@@ -6,7 +6,7 @@ Jolt fiber per connection. It doesn't run on the JVM.
 
 ## Install Jolt
 
-You need Jolt 0.8.15 or newer. Plumeria is tested on 0.8.31. Plain HTTP needs
+You need Jolt 0.8.15 or newer. Plumeria is tested on 0.8.32. Plain HTTP needs
 nothing else: no libuv and no native libraries. HTTPS needs OpenSSL 3 (see
 [https.md](https.md)).
 
