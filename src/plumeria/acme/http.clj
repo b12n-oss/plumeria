@@ -14,12 +14,17 @@
 
 (def ^:private max-body (* 1024 1024))
 (def ^:private max-head 16384)
-(def ^:private read-ms 30000)
+(def ^:private default-timeout-ms 30000)
 (def ^:private write-ms 10000)
 
 (defn- fail [reason msg data]
   (throw (ex-info (str "plumeria: ACME request failed: " msg)
                   (merge {:acme/step :http :reason reason} data))))
+
+(defn- ctl? [^String s]
+  (boolean (some #(let [c (int %)] (or (<= c 0x20) (= c 0x7f))) s)))
+
+(def ^:private methods-allowed #{:get :head :post})
 
 (defn- parse-url [url]
   (let [m (when (string? url) (re-matches #"https://([^/?#:\[\]@]+)(?::(\d{1,5}))?([/?][^#]*)?(?:#.*)?" url))]
@@ -27,12 +32,21 @@
     (let [[_ host port target] m
           port (if port (Long/parseLong port) 443)]
       (when-not (<= 1 port 65535) (fail :url "bad port" {:url url}))
+      (when (ctl? (str host target)) (fail :url "URL has a space or control character" {}))
       {:host host :port port
        :target (cond (nil? target) "/"
                      (str/starts-with? target "?") (str "/" target)
                      :else target)})))
 
+(defn- check-headers! [headers]
+  (doseq [[k v] headers]
+    (when-not (re-matches #"[!#$%&'*+.^_`|~0-9A-Za-z-]+" (str k))
+      (fail :url "bad header name" {}))
+    (when (re-find #"[\r\n\u0000]" (str v))
+      (fail :url "header value has CR, LF or NUL" {}))))
+
 (defn- render-request [{:keys [method headers body]} {:keys [host port target]}]
+  (check-headers! headers)
   (let [m (str/upper-case (name method))
         host-h (if (= port 443) host (str host ":" port))
         hs (concat [["Host" host-h] ["User-Agent" "plumeria-acme"] ["Connection" "close"]]
@@ -117,12 +131,21 @@
   "One HTTPS request: {:method :get|:head|:post :url \"https://h[:p]/path?q\"
   :headers {..} :body bytes-or-nil :ca-file path-or-nil}. Answers {:status n
   :headers {lower-name value} :body bytes}; a repeated header keeps its first
-  value, except link, which is a vector of every value. Throws ex-info
+  value, except link, which is a vector of every value. :method is only
+  :get, :head or :post, and a URL with a space or control character, a header
+  name that is not a token or a header value with CR, LF or NUL is refused
+  before anything is sent (reason :url). :timeout-ms (default 30000) is one
+  total deadline for the whole response, counted from the end of the write.
+  Throws ex-info
   \"plumeria: ACME request failed ...\" with {:acme/step :http :reason
   :url|:connect|:tls|:timeout|:closed|:bad-response}. The connection is closed
   and released on every path. Call it only on the :plumeria-acme pool."
-  [{:keys [method url ca-file] :as req}]
-  (let [target (parse-url url)
+  [{:keys [method url ca-file timeout-ms] :as req0}]
+  (let [method (if (keyword? method) method (some-> method name keyword))
+        _ (when-not (methods-allowed method) (fail :url "method must be :get, :head or :post" {}))
+        req (assoc req0 :method method)
+        target (parse-url url)
+        _ (check-headers! (:headers req))
         sock (try (Socket. ^String (:host target) (int (:port target)))
                   (catch Exception e
                     (fail :connect "cannot connect" {:host (:host target) :port (:port target)
@@ -135,7 +158,10 @@
       (try
         (when-not (write-with-deadline! c (render-request req target))
           (fail :closed "write failed" {}))
-        (let [rdr (conn/from-client c (atom {:read-ms read-ms}))
+        (let [t (or timeout-ms default-timeout-ms)
+              now (conn/now-ms)
+              ;; :started-at is preset, so the deadline is fixed at now + t
+              rdr (conn/from-client c (atom {:idle-until (+ now t) :request-ms t :started-at now}))
               head (conn/read-head! rdr max-head)]
           (when-not (bytes? head)
             (case head

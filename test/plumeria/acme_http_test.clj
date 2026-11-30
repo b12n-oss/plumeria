@@ -89,6 +89,43 @@
   (is (= :url (thrown-reason
                #(on-pool (fn [] (ah/request {:method :get :url "http://localhost/"})))))))
 
+(deftest crlf-in-url-throws-url
+  (is (= :url (thrown-reason
+               #(on-pool (fn [] (ah/request {:method :get :url "https://localhost/a b\r\nX-Evil: 1"}))))))
+  (is (= :url (thrown-reason
+               #(on-pool (fn [] (ah/request {:method :get :url "https://localhost/a\r\nX-Evil: 1"})))))))
+
+(deftest crlf-in-header-throws-url
+  (is (= :url (thrown-reason
+               #(on-pool (fn [] (ah/request {:method :get :url "https://localhost:1/"
+                                             :headers {"x-a" "v\r\nX-Evil: 1"}}))))))
+  (is (= :url (thrown-reason
+               #(on-pool (fn [] (ah/request {:method :get :url "https://localhost:1/"
+                                             :headers {"x a" "v"}})))))))
+
+(deftest unknown-method-throws-url
+  (is (= :url (thrown-reason
+               #(on-pool (fn [] (ah/request {:method :delete :url "https://localhost:1/"})))))))
+
+(deftest string-method-is-normalised
+  (with-server
+    (fn [base]
+      (let [r (on-pool #(ah/request {:method "head" :url (str base "/hello") :ca-file ca}))]
+        (is (zero? (alength ^bytes (:body r))))))))
+
+(deftest dribbling-server-hits-the-total-deadline
+  (let [srv (http/run-server
+             (fn [_] {:status 200 :body (map (fn [x] (Thread/sleep 200) x) (repeat 1000 "a"))})
+             {:port 0 :tls {:certs certs}})
+        t0 (System/currentTimeMillis)]
+    (try
+      (is (= :timeout (thrown-reason
+                       #(on-pool (fn [] (ah/request {:method :get :ca-file ca :timeout-ms 1000
+                                                     :url (str "https://localhost:" (:port srv) "/")}))))))
+      (let [dt (- (System/currentTimeMillis) t0)]
+        (is (<= 900 dt 2500) (str "elapsed " dt)))
+      (finally (http/stop-server srv)))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.acme-http-test)]
   (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))
