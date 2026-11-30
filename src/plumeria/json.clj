@@ -149,47 +149,61 @@
         b3 (bit-or 0x80 (bit-and cp 0x3F))]
     (String. (byte-array (map unchecked-byte [b0 b1 b2 b3])) "UTF-8")))
 
+(defn- parse-unicode-escape
+  "s[i] is the backslash of a \\u escape. Answers [piece next-i]: a char, or
+  for a joined surrogate pair a 1-codepoint string."
+  [s i]
+  (let [code (parse-hex4 s i)]
+    (cond
+      (surrogate-lo? code)
+      (throw (ex-info "json/decode: unpaired low surrogate in \\u escape" {:input s :pos i}))
+
+      (surrogate-hi? code)
+      (if (and (<= (+ i 12) (count s)) (= \\ (nth s (+ i 6))) (= \u (nth s (+ i 7))))
+        (let [code2 (parse-hex4 s (+ i 6))]
+          (if (surrogate-lo? code2)
+            [(astral-codepoint->str
+              (+ 0x10000 (* (- code 0xD800) 0x400) (- code2 0xDC00)))
+             (+ i 12)]
+            (throw (ex-info "json/decode: unpaired high surrogate in \\u escape" {:input s :pos i}))))
+        (throw (ex-info "json/decode: unpaired high surrogate in \\u escape" {:input s :pos i})))
+
+      :else
+      [(char code) (+ i 6)])))
+
+(defn- simple-escape
+  "The char a one-letter escape (the e in \\e) stands for, or nil."
+  [e]
+  (case e
+    \" \"
+    \\ \\
+    \/ \/
+    \b \backspace
+    \f \formfeed
+    \n \newline
+    \r \return
+    \t \tab
+    nil))
+
 (defn- parse-string
   "s[i] is the opening quote. Scans to the matching close quote, resolving
   escapes as it goes. Builds the result by conj-ing chars (or, for a joined
   surrogate pair, a 1-codepoint string) into a vector and (apply str ...) at
   the end, mirroring encode's own char-collection style."
   [s i]
-  (let [n (count s)]
-    (loop [i (inc i) chars []]
-      (let [c (char-at s i)]
-        (cond
-          (= c \") [(apply str chars) (inc i)]
-          (= c \\)
-          (let [e (char-at s (inc i))]
-            (case e
-              \" (recur (+ i 2) (conj chars \"))
-              \\ (recur (+ i 2) (conj chars \\))
-              \/ (recur (+ i 2) (conj chars \/))
-              \b (recur (+ i 2) (conj chars \backspace))
-              \f (recur (+ i 2) (conj chars \formfeed))
-              \n (recur (+ i 2) (conj chars \newline))
-              \r (recur (+ i 2) (conj chars \return))
-              \t (recur (+ i 2) (conj chars \tab))
-              \u (let [code (parse-hex4 s i)]
-                   (cond
-                     (surrogate-lo? code)
-                     (throw (ex-info "json/decode: unpaired low surrogate in \\u escape" {:input s :pos i}))
-
-                     (surrogate-hi? code)
-                     (if (and (<= (+ i 12) n) (= \\ (nth s (+ i 6))) (= \u (nth s (+ i 7))))
-                       (let [code2 (parse-hex4 s (+ i 6))]
-                         (if (surrogate-lo? code2)
-                           (recur (+ i 12)
-                                  (conj chars (astral-codepoint->str
-                                               (+ 0x10000 (* (- code 0xD800) 0x400) (- code2 0xDC00)))))
-                           (throw (ex-info "json/decode: unpaired high surrogate in \\u escape" {:input s :pos i}))))
-                       (throw (ex-info "json/decode: unpaired high surrogate in \\u escape" {:input s :pos i})))
-
-                     :else
-                     (recur (+ i 6) (conj chars (char code)))))
-              (throw (ex-info "json/decode: invalid escape" {:input s :pos i :char e}))))
-          :else (recur (inc i) (conj chars c)))))))
+  (loop [i (inc i) chars []]
+    (let [c (char-at s i)]
+      (cond
+        (= c \") [(apply str chars) (inc i)]
+        (= c \\)
+        (let [e (char-at s (inc i))]
+          (if-let [r (simple-escape e)]
+            (recur (+ i 2) (conj chars r))
+            (if (= e \u)
+              (let [[piece j] (parse-unicode-escape s i)]
+                (recur j (conj chars piece)))
+              (throw (ex-info "json/decode: invalid escape" {:input s :pos i :char e})))))
+        :else (recur (inc i) (conj chars c))))))
 
 (defn- parse-array [s i]
   ;; s[i] = '['

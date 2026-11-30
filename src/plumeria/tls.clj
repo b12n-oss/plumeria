@@ -363,36 +363,53 @@
     :else (+ 5 (bit-or (bit-shift-left (bit-and 0xff (aget b 3)) 8)
                        (bit-and 0xff (aget b 4))))))
 
+(defn- u8-at [^bytes b i]
+  (if (< i (alength b)) (bit-and 0xff (aget b i)) (throw (ex-info "short" {}))))
+
+(defn- u16-at [b i]
+  (bit-or (bit-shift-left (u8-at b i) 8) (u8-at b (inc i))))
+
+(defn- hello-extensions
+  "[first end] of the extension entries in the ClientHello that starts `b`,
+  after checking the record and handshake lengths. Throws when `b` isn't a
+  whole ClientHello or a length runs past its container."
+  [^bytes b]
+  (let [rec-end (+ 5 (u16-at b 3))
+        _       (when (or (not= 0x16 (u8-at b 0)) (> rec-end (alength b)) (not= 1 (u8-at b 5)))
+                  (throw (ex-info "no" {})))
+        hs-end  (+ 9 (bit-or (bit-shift-left (u8-at b 6) 16) (u16-at b 7)))
+        _       (when (> hs-end rec-end) (throw (ex-info "split" {})))
+        i       (+ 9 2 32)                         ; version, random
+        i       (+ i 1 (u8-at b i))                ; session id
+        i       (+ i 2 (u16-at b i))               ; cipher suites
+        i       (+ i 1 (u8-at b i))                ; compression methods
+        ext-end (+ i 2 (u16-at b i))]
+    (when (> ext-end hs-end) (throw (ex-info "ext" {})))
+    [(+ i 2) ext-end]))
+
+(defn- host-name-in
+  "The host_name in the server_name extension body b[d..e), or nil: the
+  server_name_list, then name_type 0, a length, the name."
+  [^bytes b d e]
+  (let [list-end (+ d 2 (u16-at b d))]
+    (when (and (<= list-end e) (= 0 (u8-at b (+ d 2))))
+      (let [nlen (u16-at b (+ d 3)) start (+ d 5)]
+        (when (and (pos? nlen) (<= (+ start nlen) list-end))
+          (String. b (int start) (int nlen) "UTF-8"))))))
+
 (defn client-hello-sni
   "The host_name in the server_name extension of the ClientHello that starts
   `b` (one TLS record), or nil: no SNI, not a ClientHello, a ClientHello split
   across records, or any length that runs past its container. Never throws."
   [^bytes b]
   (try
-    (let [n   (alength b)
-          u8  (fn [i] (if (< i n) (bit-and 0xff (aget b i)) (throw (ex-info "short" {}))))
-          u16 (fn [i] (bit-or (bit-shift-left (u8 i) 8) (u8 (inc i))))
-          rec-end (+ 5 (u16 3))
-          _   (when (or (not= 0x16 (u8 0)) (> rec-end n) (not= 1 (u8 5))) (throw (ex-info "no" {})))
-          hs-end (+ 9 (bit-or (bit-shift-left (u8 6) 16) (u16 7)))
-          _   (when (> hs-end rec-end) (throw (ex-info "split" {})))
-          i   (+ 9 2 32)                         ; version, random
-          i   (+ i 1 (u8 i))                     ; session id
-          i   (+ i 2 (u16 i))                    ; cipher suites
-          i   (+ i 1 (u8 i))                     ; compression methods
-          ext-end (+ i 2 (u16 i))
-          _   (when (> ext-end hs-end) (throw (ex-info "ext" {})))]
-      (loop [j (+ i 2)]
+    (let [[start ext-end] (hello-extensions b)]
+      (loop [j start]
         (when (<= (+ j 4) ext-end)
-          (let [t (u16 j) len (u16 (+ j 2)) d (+ j 4) e (+ d len)]
+          (let [t (u16-at b j) len (u16-at b (+ j 2)) d (+ j 4) e (+ d len)]
             (when (> e ext-end) (throw (ex-info "ext len" {})))
             (if (= t 0)
-              ;; server_name_list, then name_type 0 (host_name), a length, the name
-              (let [list-end (+ d 2 (u16 d))]
-                (when (and (<= list-end e) (= 0 (u8 (+ d 2))))
-                  (let [nlen (u16 (+ d 3)) ns (+ d 5)]
-                    (when (and (pos? nlen) (<= (+ ns nlen) list-end))
-                      (String. b (int ns) (int nlen) "UTF-8")))))
+              (host-name-in b d e)
               (recur e))))))
     (catch Throwable _ nil)))
 
@@ -406,6 +423,13 @@
   (when (seq name)
     (some #(when (cert-matches? (:ctx %) name) (:ctx %)) @reg)))
 
+(defn- hello-ctx
+  "The registry context the SNI name in the first record `have` picks, nil when
+  the record isn't a complete one of acceptable size (`need` is its length)."
+  [reg have need]
+  (when (and need (pos? need) (<= need MAX-RECORD))
+    (some->> (client-hello-sni have) sni-name (pick-ctx reg))))
+
 (defn- peek-hello!
   "Read the connection's first TLS record (before `deadline`), move the SSL to
   the context its SNI name picks, and hand the bytes to OpenSSL. Answers nil,
@@ -418,8 +442,7 @@
         (if (or (and need (<= need (alength have)))
                 (= -1 need)
                 (and need (> need MAX-RECORD)))
-          (let [ctx (when (and need (pos? need) (<= need MAX-RECORD))
-                      (some->> (client-hello-sni have) sni-name (pick-ctx reg)))]
+          (let [ctx (hello-ctx reg have need)]
             (locking (:lock c)
               (when ctx (SSL-set-SSL-CTX (:ssl c) ctx))
               (feed! c have))
@@ -506,6 +529,42 @@
   (boolean (or (re-matches #"\d{1,3}(\.\d{1,3}){3}" host)
                (str/includes? host ":"))))
 
+(defn- new-verifying-ssl
+  "An SSL on `ctx` set to verify the peer against `ca-file`'s roots (the
+  system store when nil), TLS 1.2 or newer. Throws on any failure; the caller
+  frees `ctx`."
+  [ctx ca-file]
+  (SSL-CTX-ctrl ctx CTRL-SET-MIN-PROTO TLS1-2 ffi/null)
+  (SSL-CTX-set-verify ctx VERIFY-PEER ffi/null)
+  (when-not (if ca-file
+              (= 1 (with-cstr ca-file #(SSL-CTX-load-verify-locations ctx % ffi/null)))
+              (= 1 (SSL-CTX-set-default-verify-paths ctx)))
+    (throw (ex-info "plumeria: TLS verification failed: cannot load trust roots"
+                    {:reason :handshake :ca-file ca-file})))
+  (let [ssl (SSL-new ctx)]
+    (when (ffi/null? ssl)
+      (throw (ex-info "plumeria: TLS verification failed: SSL_new" {:reason :handshake})))
+    ssl))
+
+(defn- bind-verified-host!
+  "Put `ssl` in connect state, send `host` as SNI (names only) and make the
+  certificate check cover it. Throws when the host can't be set."
+  [ssl host]
+  (SSL-set-connect-state ssl)
+  ;; RFC 6066: SNI carries a host name, never an IP literal
+  (when-not (ip-literal? host)
+    (with-cstr host #(SSL-ctrl ssl CTRL-SET-TLSEXT-HOSTNAME 0 %)))
+  ;; set1_host / set1_ip_asc answer 0 on failure; without the
+  ;; check any certificate that chains to the roots would pass,
+  ;; so fail closed. An IP literal is matched against the
+  ;; certificate's IP SANs, a name against its DNS names.
+  (when-not (= 1 (with-cstr host
+                   (if (ip-literal? host)
+                     #(X509-VERIFY-PARAM-set1-ip-asc (SSL-get0-param ssl) %)
+                     #(SSL-set1-host ssl %))))
+    (throw (ex-info (str "plumeria: TLS verification failed: cannot check host " (pr-str host))
+                    {:reason :handshake :host host}))))
+
 (defn verified-client
   "A client TlsConn over connected socket `sock`, after a handshake whose
   server certificate was verified against the trust roots and checked to cover
@@ -526,33 +585,10 @@
                       {:reason :handshake})))
     (swap! ctx-count inc)
     (let [ssl (try
-                (SSL-CTX-ctrl ctx CTRL-SET-MIN-PROTO TLS1-2 ffi/null)
-                (SSL-CTX-set-verify ctx VERIFY-PEER ffi/null)
-                (when-not (if ca-file
-                            (= 1 (with-cstr ca-file #(SSL-CTX-load-verify-locations ctx % ffi/null)))
-                            (= 1 (SSL-CTX-set-default-verify-paths ctx)))
-                  (throw (ex-info "plumeria: TLS verification failed: cannot load trust roots"
-                                  {:reason :handshake :ca-file ca-file})))
-                (let [ssl (SSL-new ctx)]
-                  (when (ffi/null? ssl)
-                    (throw (ex-info "plumeria: TLS verification failed: SSL_new" {:reason :handshake})))
-                  ssl)
+                (new-verifying-ssl ctx ca-file)
                 (catch Throwable t (free-ctx! ctx) (throw t)))
           c (try
-              (SSL-set-connect-state ssl)
-              ;; RFC 6066: SNI carries a host name, never an IP literal
-              (when-not (ip-literal? host)
-                (with-cstr host #(SSL-ctrl ssl CTRL-SET-TLSEXT-HOSTNAME 0 %)))
-              ;; set1_host / set1_ip_asc answer 0 on failure; without the
-              ;; check any certificate that chains to the roots would pass,
-              ;; so fail closed. An IP literal is matched against the
-              ;; certificate's IP SANs, a name against its DNS names.
-              (when-not (= 1 (with-cstr host
-                               (if (ip-literal? host)
-                                 #(X509-VERIFY-PARAM-set1-ip-asc (SSL-get0-param ssl) %)
-                                 #(SSL-set1-host ssl %))))
-                (throw (ex-info (str "plumeria: TLS verification failed: cannot check host " (pr-str host))
-                                {:reason :handshake :host host})))
+              (bind-verified-host! ssl host)
               (new-conn sock ssl {:client-ctx ctx})
               (catch Throwable t (SSL-free ssl) (free-ctx! ctx) (throw t)))]
       (if-let [r (handshake! c handshake-ms)]
@@ -602,6 +638,31 @@
     (doseq [{:keys [ctx]} (filter due? old)]
       (free-ctx! ctx))))
 
+(defn- report-reload-failure!
+  "Send a :tls-reload-failed event for `cert` to the handle's :on-error, if it
+  has one; a throw from the callback is dropped."
+  [{:keys [on-error]} cert e]
+  (when on-error
+    (try (on-error {:type :tls-reload-failed
+                    :file (or (:file (ex-data e)) cert)
+                    :throwable e})
+         (catch Throwable _ nil))))
+
+(defn- reload-pair!
+  "Reload pair `p` (at index `i`) if its files changed: nil when unchanged (or
+  an ACME pair), else {:file cert :ok? bool}. A pair that loads replaces the
+  old one in place and retires its context; a failure keeps the old pair."
+  [{:keys [registry] :as h} i {:keys [cert key ctx] :as p} now]
+  (when (and (not (:acme? p)) (not= (:stamp p) (stamp p)))
+    (try
+      (let [np (load-pair {:cert cert :key key})]
+        (swap! registry assoc i np)
+        (retire! h ctx now)
+        {:file cert :ok? true})
+      (catch Throwable e
+        (report-reload-failure! h cert e)
+        {:file cert :ok? false}))))
+
 (defn check-reload!
   "Reload every pair whose files changed (size or mtime of either) since it
   was loaded, as of `now` (conn/now-ms). A pair that loads replaces the old
@@ -609,27 +670,11 @@
   pair (and its stamp, so the next check tries again) and is reported as
   {:type :tls-reload-failed :file :throwable}. Then frees retired contexts
   past :handshake-ms. Answers [{:file cert :ok? bool}] for the changed pairs."
-  [{:keys [registry lock on-error] :as h} now]
+  [{:keys [registry lock] :as h} now]
   (locking lock
     (if (or @(:stopped h) (some-> (:reload-off h) deref))
       []
-      (let [out (vec
-                 (keep-indexed
-                  (fn [i {:keys [cert key ctx] :as p}]
-                    (when (and (not (:acme? p)) (not= (:stamp p) (stamp p)))
-                      (try
-                        (let [np (load-pair {:cert cert :key key})]
-                          (swap! registry assoc i np)
-                          (retire! h ctx now)
-                          {:file cert :ok? true})
-                        (catch Throwable e
-                          (when on-error
-                            (try (on-error {:type :tls-reload-failed
-                                            :file (or (:file (ex-data e)) cert)
-                                            :throwable e})
-                                 (catch Throwable _ nil)))
-                          {:file cert :ok? false}))))
-                  @registry))]
+      (let [out (vec (keep-indexed #(reload-pair! h %1 %2 now) @registry))]
         (free-retired! h now false)
         out))))
 
@@ -680,6 +725,16 @@
   [{:keys [registry]}]
   (boolean (seq @registry)))
 
+(defn- reload-loop!
+  "Every `reload-ms`, until the handle is stopped, check-reload! it; a throw
+  from one check is dropped."
+  [h reload-ms]
+  (loop []
+    (Thread/sleep reload-ms)
+    (when-not @(:stopped h)
+      (try (check-reload! h (conn/now-ms)) (catch Throwable _ nil))
+      (recur))))
+
 (defn server
   "Load and validate every pair in `:certs` (before any port is bound) and
   answer the handle plumeria.server keeps:
@@ -719,10 +774,5 @@
                              nil))]
     ;; reading PEM files is a short local read, like the stat calls that stay
     ;; on connection fibers (AGENTS.md invariant 1)
-    (fib/spawn (fn []
-                 (loop []
-                   (Thread/sleep reload-ms)
-                   (when-not @(:stopped h)
-                     (try (check-reload! h (conn/now-ms)) (catch Throwable _ nil))
-                     (recur)))))
+    (fib/spawn #(reload-loop! h reload-ms))
     h))
