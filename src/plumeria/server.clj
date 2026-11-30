@@ -251,7 +251,12 @@
   [port opts]
   (let [opts   (with-defaults opts)
         ;; parsed before binding, so a bad entry throws with no port taken
-        opts   (assoc opts :plumeria.core/proxy-ranges (proxy/trusted-ranges (:trusted-proxies opts)))
+        opts   (try (assoc opts :plumeria.core/proxy-ranges (proxy/trusted-ranges (:trusted-proxies opts)))
+                    (catch Throwable e
+                      ;; tls/server doesn't hold an ACME stored pair yet (F.19)
+                      (doseq [p (:plumeria.core/acme-pairs opts)]
+                        ((requiring-resolve 'plumeria.tls/free-ctx!) (:ctx p)))
+                      (throw e)))
         ;; certificates are loaded and checked before binding too (F.7); the
         ;; namespace loads only here, so plaintext never loads OpenSSL
         tls    (when (:tls opts)
@@ -510,11 +515,13 @@
         ;; with a bind error on 443 or a moment's bind elsewhere
         _          (some-> target privileges/assert-can-drop!)
         drop-f     (get opts :plumeria.core/drop-fn privileges/drop!)
+        ;; A.3: checked before anything binds; the pool itself starts in serve-one!
+        ;; (parsed before the ACME pair is loaded, so a bad option leaks nothing)
+        parsed-hp  (hp/parse (:handler-pool opts))
         ;; F.19: validated, and the :dir made, before anything binds
         acme       (when acme? (prepare-acme! resolve-f opts rd target))
-        ;; A.3: checked before anything binds; the pool itself starts in serve-one!
         opts       (cond-> (-> opts
-                               (assoc :plumeria.core/handler-pool (hp/parse (:handler-pool opts)))
+                               (assoc :plumeria.core/handler-pool parsed-hp)
                                (dissoc :handler-pool :redirect-http :run-as :plumeria.core/drop-fn
                                        :plumeria.acme/resolver))
                      acme (assoc :plumeria.core/acme-pairs

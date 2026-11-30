@@ -146,6 +146,8 @@
                              (cond
                                (= script :server-error)
                                (reply 500 "<html><body>Internal Server Error</body></html>" {"Content-Type" "text/html"})
+                               (= script :server-error-retry-zero)
+                               (problem 500 "serverInternal" "try later" {"Retry-After" "0"})
                                (= script :rate-limited)
                                (problem 429 "rateLimited" "too many new orders" {"Retry-After" "3600"})
                                (and (= script :bad-nonce-once) (not @bad-nonce-sent))

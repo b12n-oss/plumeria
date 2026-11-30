@@ -17,6 +17,8 @@
 (def ^:private CHECK-MS (* 12 3600 1000))
 (def ^:private JITTER-MS (* 3600 1000))
 (def ^:private STOP-WAIT-MS 2000)
+;; a CA's Retry-After raises the backoff, never lowers it, and is capped here
+(def ^:private MAX-RETRY-MS (* 24 3600 1000))
 (def ^:private INVALID-HINT
   "check that every name resolves to this host and port 80 is reachable")
 
@@ -105,7 +107,9 @@
         fail!      (fn [e]
                      (let [d        (ex-data e)
                            failures (inc (get-in @cur [:state :failures] 0))
-                           retry    (or (:acme/retry-after-ms d) (backoff-fn failures (:acme/kind d)))
+                           retry    (min MAX-RETRY-MS
+                                 (max (backoff-fn failures (:acme/kind d))
+                                      (or (:acme/retry-after-ms d) 0)))
                            st       {:next-attempt-ms (+ (wall) retry) :failures failures}
                            ev       (failure-event e (:not-after @cur) retry)]
                        (try (store/save-state! dir st) (catch Throwable _ nil))

@@ -248,6 +248,40 @@
       ((:stop (:h s)) 0)
       (is (zero? (new-orders ca))))))
 
+(deftest ca-retry-after-zero-does-not-spin
+  (with-env [:server-error-retry-zero false]
+    (let [s (start-server ca dir red-port {})]
+      (try
+        (is (wait-for #(seq (of-type (:events s) :acme-failed)) 10000))
+        (Thread/sleep 500)
+        (is (= 1 (count (of-type (:events s) :acme-failed))) "no tight re-order loop")
+        (is (= 1 (new-orders ca)))
+        (is (>= (:retry-in-ms (first (of-type (:events s) :acme-failed))) 60000))
+        (is (>= (- (:next-attempt-ms (store/load-state dir)) (now)) 50000))
+        (finally (stop! s))))))
+
+(deftest bad-option-after-prepare-frees-the-stored-pair
+  (with-env [nil false]
+    (stored-cert! dir domains 0 90 (:directory ca))
+    (let [c0 (tls/live-ctx-count)
+          e (try (http/run-server (fn [_] {:status 200})
+                                  {:port 0 :trusted-proxies ["not-an-address"]
+                                   :tls {:acme {:domains domains :directory (:directory ca) :dir dir
+                                                :agree-tos true :ca-file (:ca-file ca)}}
+                                   :redirect-http {:port 0}})
+                 nil (catch Exception e e))]
+      (is (some? e) "startup throws")
+      (is (= c0 (tls/live-ctx-count))))
+    (let [c0 (tls/live-ctx-count)
+          e (try (http/run-server (fn [_] {:status 200})
+                                  {:port 0 :handler-pool 42
+                                   :tls {:acme {:domains domains :directory (:directory ca) :dir dir
+                                                :agree-tos true :ca-file (:ca-file ca)}}
+                                   :redirect-http {:port 0}})
+                 nil (catch Exception e e))]
+      (is (some? e))
+      (is (= c0 (tls/live-ctx-count))))))
+
 (deftest invalid-authorization-event-has-the-hint
   (with-env [:invalid-authorization false]
     (let [s (start-server ca dir red-port {})]
