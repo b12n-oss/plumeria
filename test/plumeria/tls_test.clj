@@ -321,7 +321,7 @@
     (is (nil? (tls/client-hello-sni (hello [[0 [0 3 0 0 0]]]))))
     ;; a list length that overruns its extension
     (is (nil? (tls/client-hello-sni (hello [[0 [0 99 0 0 1 97]]]))))
-    ;; an extension that is cut short by the extensions block
+    ;; a server_name extension with an empty body
     (is (nil? (tls/client-hello-sni (hello [[10 [0 2]] [0 []]]))))))
 
 (deftest record-length

@@ -289,8 +289,19 @@
   (doseq [h ["evil.com/x" "a@b.com" "a b" "[::1]x" "exa_mple.com" "[zz]"]]
     (is (= 400 (:status (redirect {:https-port 443} h "/" nil))) h)))
 
+(defn- settled-accepting-count
+  "accepting-count once two reads 50 ms apart agree, or after about 3 s: an
+  earlier test's accept loop can still decrement it just after its stop
+  returns."
+  []
+  (let [end (+ (System/currentTimeMillis) 3000)]
+    (loop [n (http/accepting-count)]
+      (Thread/sleep 50)
+      (let [m (http/accepting-count)]
+        (if (or (= n m) (> (System/currentTimeMillis) end)) m (recur m))))))
+
 (deftest redirect-listener-wire
-  (let [before (http/accepting-count)
+  (let [before (settled-accepting-count)
         srv (start {:redirect-http {:port 0}})
         rp  (:redirect-port srv)
         s   (client/connect "127.0.0.1" rp)
