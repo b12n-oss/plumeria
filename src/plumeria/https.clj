@@ -63,7 +63,10 @@
               (redirect req)))]
     ;; both Ring arities, since :async? reaches the redirect listener too
     (fn ([req] (answer req))
-        ([req respond _raise] (respond (answer req))))))
+        ([req respond raise]
+         ;; serving? and retry-after-s are caller code: a throw goes to raise
+         (let [out (try {:ok (answer req)} (catch Throwable e {:err e}))]
+           (if (contains? out :err) (raise (:err out)) (respond (:ok out))))))))
 
 (defn- has-header? [headers ^String name]
   (some #(.equalsIgnoreCase name (str (if (keyword? %) (clojure.core/name %) %))) (keys headers)))

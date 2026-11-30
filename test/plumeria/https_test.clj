@@ -382,6 +382,32 @@
     (is (= 200 (:status (call h :get "example.com" (str ch-path "tok")))))
     (is (= 400 (:status (call h :get nil "/"))))))
 
+(deftest challenge-path-post-is-not-a-challenge
+  (is (= 503 (:status (call (acme-handler false {"tok" "x"}) :post "a.test" (str ch-path "tok")))))
+  (let [r (call (acme-handler true {"tok" "x"}) :post "a.test" (str ch-path "tok"))]
+    (is (= 301 (:status r)))
+    (is (= (str "https://a.test" ch-path "tok") (get-in r [:headers "Location"])))))
+
+(deftest challenge-path-traversal-never-reaches-a-site-path
+  (doseq [serving? [false true]
+          uri [(str ch-path "../x") (str ch-path "%2e%2e/x") (str ch-path "%2E%2E%2fx")
+               (str ch-path "..%2fx") (str ch-path "./tok")]]
+    (let [r (call (acme-handler serving? {"tok" "x"}) :get "a.test" uri)]
+      (is (= 404 (:status r)) uri)
+      (is (nil? (get-in r [:headers "Location"]))))))
+
+(deftest async-arity-routes-a-throwing-callback-to-raise
+  (doseq [[opts uri] [[{:serving? (fn [] (throw (ex-info "boom" {})))
+                        :retry-after-s (fn [] 30)} "/"]
+                      [{:serving? (fn [] false)
+                        :retry-after-s (fn [] (throw (ex-info "boom" {})))} "/"]]]
+    (let [h (https/redirect-handler {:https-port 443 :acme (assoc opts :challenges (atom {}))})
+          resp (atom nil) err (atom nil)]
+      (h {:request-method :get :uri uri :query-string nil :headers {"host" "a.test"}}
+         #(reset! resp %) #(reset! err %))
+      (is (nil? @resp))
+      (is (= "boom" (ex-message @err))))))
+
 ;; Every SSL is released once its connection ends. Checked after all tests (run-tests
 ;; order isn't definition order), allowing the last connection fibers a moment.
 (let [{:keys [fail error]} (run-tests 'plumeria.https-test)
