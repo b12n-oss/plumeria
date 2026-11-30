@@ -42,7 +42,7 @@
     (when-not (and (csr/dns-name? d) (not (ipv4-literal? d)))
       (bad (str ":domains takes plain DNS names (no wildcards or IP addresses), got " (pr-str d))))))
 
-(defn- check-optional-strings! [{:keys [agree-tos dir email ca-file]}]
+(defn- check-settings! [{:keys [agree-tos dir email ca-file]}]
   (when-not (true? agree-tos)
     (bad ":agree-tos must be true"))
   (when-not (and (string? dir) (not (str/blank? dir)))
@@ -63,7 +63,7 @@
   (let [{:keys [domains directory dir email ca-file]} acme]
     (check-domains! domains)
     (let [directory (parse-directory directory)]
-      (check-optional-strings! acme)
+      (check-settings! acme)
       (when (nil? redirect-http)
         (bad "needs :redirect-http"))
       {:domains (vec domains) :directory directory :dir dir :email email :ca-file ca-file})))
