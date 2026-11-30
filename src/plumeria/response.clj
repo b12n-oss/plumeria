@@ -52,22 +52,6 @@
   (into {} (map (fn [s] [s (status-line s)])) (keys reasons)))
 
 
-(defn- safe-header?
-  "Whether a response header can go on the wire as given: the name a token
-  (RFC 9110 §5.1) and the value free of control characters other than HTAB
-  (§5.5). CR and LF could split the response (H.11), so render drops such a
-  header, as Igropyr's header-safe? does."
-  [[^String k ^String v]]
-  (let [nk (.length k) nv (.length v)]
-    (and (pos? nk)
-         (loop [i 0] (or (= i nk) (and (parse/tchar? (.charAt k i)) (recur (inc i)))))
-         (loop [i 0]
-           (or (= i nv)
-               (let [c (int (.charAt v i))]
-                 (and (or (>= c 32) (= c 9)) (not= c 127) (recur (inc i)))))))))
-
-(declare dropped-headers-slow)
-
 (defn- ascii-token? [^String s]
   (let [n (.length s)]
     (and (pos? n)
@@ -82,6 +66,16 @@
       (or (= i n)
           (let [c (int (.charAt v i))]
             (and (or (>= c 32) (= c 9)) (not= c 127) (recur (inc i))))))))
+
+(defn- safe-header?
+  "Whether a response header can go on the wire as given: the name a token
+  (RFC 9110 §5.1) and the value free of control characters other than HTAB
+  (§5.5). CR and LF could split the response (H.11), so render drops such a
+  header, as Igropyr's header-safe? does."
+  [[^String k ^String v]]
+  (and (ascii-token? k) (safe-value? v)))
+
+(declare dropped-headers-slow)
 
 (defn- surely-safe?
   "True when header `k` `v` is certainly kept whole: an ASCII token name (its
@@ -203,6 +197,26 @@
                     :else                     [["content-length" (str framing)]])
                   connection))))
 
+(defn- body-bytes
+  "A buffered body as bytes: nil is empty, a byte[] goes as is, anything else
+  as the UTF-8 of its str."
+  ^bytes [body]
+  (cond (nil? body) (byte-array 0)
+        (bytes? body) body
+        :else (.getBytes (str body) "UTF-8")))
+
+(defn- length-pairs
+  "render-bytes' framing pairs for a body of `n` bytes: none for a bodyless
+  status, the handler's own Content-Length for a HEAD answer with an empty
+  body that gives one, else the body's length."
+  [headers head? no-body? n]
+  (let [user-cl (when (and head? (zero? n))
+                  (some (fn [[k v]] (when (= k "content-length") v)) (header-pairs headers)))]
+    (cond
+      no-body? []
+      user-cl  [["content-length" user-cl]]
+      :else    [["content-length" (str n)]])))
+
 (defn render-bytes
   "Render `resp` (a map or bare string body) to the bytes of an HTTP/1.1
   response with a buffered body. `connection` is the framework-controlled
@@ -216,19 +230,10 @@
   [resp connection head?]
   (let [{:keys [status headers body]} (if (string? resp) {:status 200 :body resp} resp)
         status   (or status 200)
-        body     (cond (nil? body) (byte-array 0)
-                       (bytes? body) body
-                       :else (.getBytes (str body) "UTF-8"))
+        body     (body-bytes body)
         no-body? (bodyless-status? status)
         n        (alength body)
-        user-cl  (when (and head? (zero? n))
-                   (some (fn [[k v]] (when (= k "content-length") v)) (header-pairs headers)))
-        head     (.getBytes (head-string status headers
-                                         (cond
-                                           no-body? []
-                                           user-cl  [["content-length" user-cl]]
-                                           :else    [["content-length" (str n)]])
-                                         connection)
+        head     (.getBytes (head-string status headers (length-pairs headers head? no-body? n) connection)
                             "UTF-8")]
     (if (or head? no-body? (zero? n))
       head
