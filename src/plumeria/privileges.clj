@@ -29,6 +29,7 @@
 (ffi/defcfn c-initgroups "initgroups" [:string :uint32] :int)
 (ffi/defcfn c-setgid "setgid" [:uint32] :int)
 (ffi/defcfn c-setuid "setuid" [:uint32] :int)
+(ffi/defcfn c-chown "chown" [:string :uint32 :uint32] :int)
 
 (defn- passwd [p]
   (when-not (ffi/null? p)
@@ -80,6 +81,14 @@
           (finally (ffi/free buf)))))))
 
 (defn- groups [] (groups-with c-getgroups))
+
+(defn chown!
+  "Gives `path` to `uid` and `gid` through libc chown; throws ex-info when it
+  fails (a change of owner needs root)."
+  [path uid gid]
+  (when (= -1 (c-chown (str path) uid gid))
+    (throw (ex-info (str "plumeria: chown failed for " path) {:path (str path) :uid uid :gid gid})))
+  nil)
 
 (defn current-ids
   "The process's {:uid :euid :gid :egid :groups #{supplementary gids}}."
