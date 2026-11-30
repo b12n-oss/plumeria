@@ -405,19 +405,48 @@
 
 (deftest deadline-kills-a-sleeper
   (with-pool [p 1]
-    (let [fin (atom false) t0 (System/currentTimeMillis)
-          r (hp/run-deadline p (fn [] (try (Thread/sleep 10000) (finally (reset! fin true)))) 100 identity)]
+    (let [fin (atom false) late (atom 0) t0 (System/currentTimeMillis)
+          r (hp/run-deadline p (fn [] (try (Thread/sleep 10000) (finally (reset! fin true)))) 100 (fn [_] (swap! late inc)))]
       (is (= ::hp/timed-out r))
       (is (< (ms-since t0) 500))
-      (is (wait-until #(deref fin) 200) "its finally ran"))))
+      (is (wait-until #(deref fin) 200) "its finally ran")
+      (Thread/sleep 50)
+      (is (zero? @late) "a killed handler never reaches on-late"))))
 
 (deftest deadline-kills-a-catch-all-loop
   (with-pool [p 1]
+   (let [late-kills (atom 0)]
     (is (= ::hp/timed-out
-           (hp/run-deadline p (fn [] (loop [] (try (Thread/sleep 20) (catch Throwable _)) (recur))) 100 identity)))
+           (hp/run-deadline p (fn [] (loop [] (try (Thread/sleep 20) (catch Throwable _)) (recur))) 100
+                            (fn [_] (swap! late-kills inc)))))
     (let [t0 (System/currentTimeMillis)]
       (is (= {:value :next} (hp/run-deadline p (fn [] :next) 500 identity)))
-      (is (< (ms-since t0) 200) "the pool carrier is free again"))))
+      (is (< (ms-since t0) 200) "the pool carrier is free again"))
+    (Thread/sleep 50)
+    (is (zero? @late-kills)))))
+
+;; a blocking C call isn't stopped by the kill: it returns, and on-late gets the value
+(ffi/defcfn c-usleep-blocking "usleep" [:uint32] :int {:blocking true})
+
+(deftest deadline-blocking-call-reaches-on-late
+  (with-pool [p 1]
+    (let [late (atom []) t0 (System/currentTimeMillis)
+          r (hp/run-deadline p (fn [] (c-usleep-blocking 300000) :woke) 50 #(swap! late conj %))]
+      (is (= ::hp/timed-out r))
+      (is (< (ms-since t0) 250) "answered at the deadline, not after the call")
+      (is (wait-until #(seq @late) 1500))
+      (Thread/sleep 100)
+      (is (= [:woke] @late) "exactly once"))))
+
+;; every value (f) returns is accounted for: answered, or handed to on-late
+(deftest deadline-returned-value-is-never-lost
+  (with-pool [p 1]
+    (let [returned (atom 0) values (atom 0) late (atom 0)]
+      (dotimes [_ 300]
+        (let [r (hp/run-deadline p (fn [] (Thread/sleep 5) (swap! returned inc) :v) 5 (fn [_] (swap! late inc)))]
+          (when-not (= ::hp/timed-out r) (swap! values inc))))
+      (is (wait-until #(= @returned (+ @values @late)) 1000)
+          (str "returned " @returned " values " @values " late " @late)))))
 
 (deftest queue-wait-not-counted
   (with-pool [p 1]
@@ -439,7 +468,7 @@
       (is (zero? @throws))
       (is (= 200 (+ @values @kills)))
       (is (<= @late @kills) "on-late only follows a timeout, and at most once each")
-      (is (<= (+ @values @kills) 200)))))
+)))
 
 (deftest deadline-nil-pool
   (let [me (fib/current-fiber)

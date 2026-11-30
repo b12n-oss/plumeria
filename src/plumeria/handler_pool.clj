@@ -82,20 +82,26 @@
   parked. The clock starts when the fiber starts running, so time queued on a
   busy pool isn't counted. Answers {:value v}, rethrows what (f) threw within
   `ms`, or answers ::timed-out after killing the fiber with an ex-info
-  (fib/kill!, which no catch can swallow; its finally blocks run). A fiber in
-  a blocking foreign call isn't stopped by the kill: when it later finishes
-  normally, `on-late` is called once with its value, on a fiber of its own.
-  It isn't called when the kill landed."
+  (fib/kill!, which no catch can swallow; its finally blocks run). `on-late`
+  is called at most once, on a fiber of its own, with the value (f) returned
+  after the deadline: a fiber in a blocking foreign call isn't stopped by the
+  kill and finishes normally, and a value returned just before the kill landed
+  is kept (recorded in a masked region, where the kill waits). It isn't called
+  when the kill stopped (f) before it returned."
   [pool f ms on-late]
   (let [started (promise)
-        g       (fn [] (deliver started true) (f))
+        out     (volatile! nil)
+        g       (fn []
+                  (deliver started true)
+                  (fib/masked (fn [] (let [v (fib/unmasked f)] (vreset! out [v]) v))))
         fiber   (if pool (fib/spawn g {:pool pool}) (fib/spawn g))]
     @started
     (let [r (fib/join fiber ms ::pending)]
       (if (= ::pending r)
         (do (fib/kill! fiber (ex-info "plumeria: handler exceeded :handler-ms" {:handler-ms ms}))
             (fib/spawn (fn []
-                         (try (let [v (fib/join fiber)] (on-late v))
-                              (catch Throwable _ nil))))
+                         (let [late (try [(fib/join fiber)]
+                                         (catch Throwable _ @out))]
+                           (when late (on-late (first late))))))
             ::timed-out)
         {:value r}))))
