@@ -117,92 +117,120 @@
 (defn- decode [^bytes b charset]
   (String. b ^String charset))
 
+(defn- parse-error? [e]
+  (and (instance? clojure.lang.ExceptionInfo e) (mp/multipart-error? e)))
+
+(defn- rethrow-parse
+  "A parser's own error becomes a :bad failure; anything else propagates."
+  [^Throwable e]
+  (if (parse-error? e) (fail :bad (.getMessage e)) (throw e)))
+
+(defn- make-parser! [b max-parts]
+  (try (mp/make-parser b {:max-segment-count max-parts})
+       (catch Throwable e (rethrow-parse e))))
+
+(defn- parse-chunk! [parser chunk]
+  (try (mp/parse-chunk parser chunk)
+       (catch Throwable e (rethrow-parse e))))
+
+(defn- start-part [x]
+  {:name (:name x) :filename (:filename x)
+   :content-type (:content-type x) :charset (:charset x)
+   :sp (spool)})
+
+(defn- file-value
+  "The :value of a file part: the default store's temp-file map, or what
+  the app's `store` fn answers for a stream over the part."
+  [{:keys [store default-store? temps]} {:keys [filename content-type]} bytes ^File file size]
+  (if default-store?
+    (let [f (or file (let [f (File/createTempFile "plumeria-upload" ".part")]
+                       (swap! temps conj f)
+                       (with-open [o (FileOutputStream. f)] (.write o ^bytes bytes))
+                       f))]
+      {:filename filename :content-type content-type :tempfile f :size size})
+    (with-open [s (if file (FileInputStream. file) (ByteArrayInputStream. bytes))]
+      (binding [*temps* temps]
+        (store {:filename filename :content-type content-type :stream s})))))
+
+(defn- finish-part
+  "Close a part's spool: [files part], with :value-bytes for a field and
+  :value for a file, and the file count checked against :max-file-count."
+  [{:keys [max-file-count] :as cfg} files {:keys [filename sp] :as part}]
+  (let [[bytes ^File file size] (spool-finish! sp)]
+    (if (nil? filename)
+      [files (assoc part :value-bytes (or bytes (java.nio.file.Files/readAllBytes (.toPath file))))]
+      (let [files (inc files)]
+        (when (and max-file-count (> files max-file-count)) (fail :too-large "too many files"))
+        [files (assoc part :value (file-value cfg part bytes file size))]))))
+
+(defn- add-body
+  "Check the limits for a body chunk of the current part, spool it, and
+  answer the new total of field bytes."
+  [{:keys [max-file-size max-field-size max-fields-size memory-threshold temps]} cur fields x]
+  (let [file? (some? (:filename cur))
+        limit (if file? max-file-size max-field-size)
+        size (+ (:size @(:sp cur)) (alength ^bytes x))
+        fields (if file? fields (+ fields (alength ^bytes x)))]
+    (when (and limit (> size limit)) (fail :too-large "part too large"))
+    (when (and (not file?) max-fields-size (> fields max-fields-size))
+      (fail :too-large "fields too large"))
+    ;; a field never spills to disk: it ends up a String
+    (spool-write! (:sp cur) x (if file? memory-threshold Long/MAX_VALUE) temps)
+    fields))
+
+(defn- apply-event
+  "One parser event over [parts cur files fields]."
+  [cfg [parts cur files fields] [kind x]]
+  (case kind
+    :segment [parts (start-part x) files fields]
+    :body [parts cur files (add-body cfg cur fields x)]
+    :end (let [[files done] (finish-part cfg files cur)]
+           [(conj parts done) nil files fields])))
+
+(defn- params-of
+  "The params map of the finished parts, in order. Ring's charset order:
+  :encoding forces; then the part's own charset, an HTML5 _charset_ field,
+  :fallback-encoding; a charset this runtime doesn't know is skipped."
+  [{:keys [encoding fallback-encoding]} parts]
+  (let [html5 (some #(when (= "_charset_" (:name %))
+                       (some-> (:value-bytes %) (decode "US-ASCII") str/trim))
+                    parts)
+        pick (fn [part] (or encoding
+                            (first (filter known-charset? [(:charset part) html5]))
+                            fallback-encoding))]
+    (reduce (fn [m {:keys [name filename value value-bytes] :as part}]
+              (cond
+                (nil? name) m
+                (nil? filename) (add-param m name (decode value-bytes (pick part)))
+                :else (add-param m name value)))
+            {} parts)))
+
 (defn- parse!
   "Parse req's multipart body into a params map, storing files with
   `store`. Throws ex-info with ::fail :too-large or :bad."
-  [req {:keys [store encoding fallback-encoding max-file-size max-file-count
-               max-field-size max-fields-size max-parts memory-threshold]} temps]
+  [req {:keys [store max-parts] :as opts} temps]
   (let [b (or (boundary (get-in req [:headers "content-type"])) (fail :bad "no boundary"))
         ^InputStream in (or (:body req) (ByteArrayInputStream. (byte-array 0)))
         buf (byte-array CHUNK)
-        default-store? (::temp-file-store (meta store))
-        parse-error? (fn [e] (and (instance? clojure.lang.ExceptionInfo e) (mp/multipart-error? e)))
-        parser (try (mp/make-parser b {:max-segment-count max-parts})
-                    (catch Throwable e (if (parse-error? e) (fail :bad (.getMessage e)) (throw e))))
-        ;; parts in order: {:name :filename :content-type :charset :spool}
-        finish-part
-        (fn [files {:keys [name filename content-type charset sp] :as part}]
-          (let [[bytes ^File file size] (spool-finish! sp)]
-            (if (nil? filename)
-              [files (assoc part :value-bytes (or bytes (java.nio.file.Files/readAllBytes (.toPath file))))]
-              (let [files (inc files)]
-                (when (and max-file-count (> files max-file-count)) (fail :too-large "too many files"))
-                [files
-                 (assoc part :value
-                        (if default-store?
-                          (let [f (or file (let [f (File/createTempFile "plumeria-upload" ".part")]
-                                             (swap! temps conj f)
-                                             (with-open [o (FileOutputStream. f)] (.write o ^bytes bytes))
-                                             f))]
-                            {:filename filename :content-type content-type :tempfile f :size size})
-                          (with-open [s (if file (FileInputStream. file) (ByteArrayInputStream. bytes))]
-                            (binding [*temps* temps]
-                              (store {:filename filename :content-type content-type :stream s})))))]))))]
-    (loop [parser parser parts [] cur nil files 0 fields 0 eof? false zeros 0]
+        cfg (assoc opts :temps temps :default-store? (::temp-file-store (meta store)))]
+    (loop [parser (make-parser! b max-parts) parts [] cur nil files 0 fields 0 eof? false zeros 0]
       (let [n (if eof? -1 (.read in buf))]
-        (cond
+        (if (zero? n)
           ;; a read of 0 isn't the end (only -1 is); a stream that gives
           ;; nothing but 0 is refused rather than spun on
-          (zero? n) (if (> zeros 1000)
-                      (fail :bad "the body stream made no progress")
-                      (recur parser parts cur files fields false (inc zeros)))
-          :else
+          (if (> zeros 1000)
+            (fail :bad "the body stream made no progress")
+            (recur parser parts cur files fields false (inc zeros)))
           (let [chunk (if (pos? n) (java.util.Arrays/copyOf buf n) (byte-array 0))
-                [parser evs] (try (mp/parse-chunk parser chunk)
-                                  (catch Throwable e
-                                    (if (parse-error? e) (fail :bad (.getMessage e)) (throw e))))
-                [parts cur files fields]
-                (reduce
-                 (fn [[parts cur files fields] [kind x]]
-                   (case kind
-                     :segment [parts {:name (:name x) :filename (:filename x)
-                                      :content-type (:content-type x) :charset (:charset x)
-                                      :sp (spool)}
-                               files fields]
-                     :body (let [file? (some? (:filename cur))
-                                 limit (if file? max-file-size max-field-size)
-                                 size (+ (:size @(:sp cur)) (alength ^bytes x))
-                                 fields (if file? fields (+ fields (alength ^bytes x)))]
-                             (when (and limit (> size limit)) (fail :too-large "part too large"))
-                             (when (and (not file?) max-fields-size (> fields max-fields-size))
-                               (fail :too-large "fields too large"))
-                             ;; a field never spills to disk: it ends up a String
-                             (spool-write! (:sp cur) x (if file? memory-threshold Long/MAX_VALUE) temps)
-                             [parts cur files fields])
-                     :end (let [[files done] (finish-part files cur)]
-                            [(conj parts done) nil files fields])))
-                 [parts cur files fields] evs)]
-            (if (pos? n)
-              (recur parser parts cur files fields false 0)
-              (if eof?
-                (let [html5 (some #(when (= "_charset_" (:name %))
-                                     (some-> (:value-bytes %) (decode "US-ASCII") str/trim))
-                                  parts)
-                      ;; Ring's order: :encoding forces; then the part's own
-                      ;; charset, an HTML5 _charset_ field, :fallback-encoding;
-                      ;; a charset this runtime doesn't know is skipped
-                      pick (fn [part] (or encoding
-                                          (first (filter known-charset? [(:charset part) html5]))
-                                          fallback-encoding))]
-                  (reduce (fn [m {:keys [name filename value value-bytes] :as part}]
-                            (cond
-                              (nil? name) m
-                              (nil? filename) (add-param m name (decode value-bytes (pick part)))
-                              :else (add-param m name value)))
-                          {} parts))
-                ;; the stream ended: one empty chunk closes the parser (an
-                ;; incomplete body throws there)
-                (recur parser parts cur files fields true 0)))))))))
+                [parser evs] (parse-chunk! parser chunk)
+                [parts cur files fields] (reduce #(apply-event cfg %1 %2)
+                                                 [parts cur files fields] evs)]
+            (cond
+              (pos? n) (recur parser parts cur files fields false 0)
+              eof? (params-of cfg parts)
+              ;; the stream ended: one empty chunk closes the parser (an
+              ;; incomplete body throws there)
+              :else (recur parser parts cur files fields true 0))))))))
 
 (defn- prepare
   "Answer [:ok request-with-params] / [:too-large] / [:bad] for a multipart
@@ -228,6 +256,33 @@
 
 (def ^:private bad-request
   {:status 400 :headers {"Content-Type" "text/plain"} :body "bad request"})
+
+(defn- serve-multipart [handler opts err req]
+  (let [temps (atom [])]
+    (try
+      (let [[k r] (prepare req opts temps)]
+        (case k :ok (handler r) :too-large (err req) :bad bad-request))
+      (finally (delete-all! temps)))))
+
+(defn- serve-multipart-async [handler opts err req respond raise]
+  (let [temps (atom [])
+        done  (fn [f] (fn [x] (delete-all! temps) (f x)))
+        [k r] (try (prepare req opts temps)
+                   (catch Throwable e (delete-all! temps) (raise e) [::raised]))]
+    (case k
+      :ok (try (handler r (done respond) (done raise))
+               (catch Throwable e ((done raise) e)))
+      :too-large (do (delete-all! temps) (err req respond raise))
+      :bad (do (delete-all! temps) (respond bad-request))
+      ::raised nil)))
+
+(defn- check-charsets!
+  "Throw for an :encoding or :fallback-encoding this runtime doesn't know."
+  [opts]
+  (doseq [k [:encoding :fallback-encoding]]
+    (when-let [cs (get opts k)]
+      (when-not (known-charset? cs)
+        (throw (ex-info (str "plumeria: unknown charset for " k ": " cs) {k cs}))))))
 
 (defn wrap-multipart-params
   "Ring middleware: parse a multipart/form-data body into :multipart-params
@@ -257,30 +312,11 @@
                       :memory-threshold 65536 :store (temp-file-store)
                       :error-handler content-too-large-handler}
                      opts)
-         _    (doseq [k [:encoding :fallback-encoding]]
-                (when-let [cs (get opts k)]
-                  (when-not (known-charset? cs)
-                    (throw (ex-info (str "plumeria: unknown charset for " k ": " cs) {k cs})))))
+         _    (check-charsets! opts)
          err  (:error-handler opts)]
      (fn
-       ([req]
-        (if-not (multipart? req)
-          (handler req)
-          (let [temps (atom [])]
-            (try
-              (let [[k r] (prepare req opts temps)]
-                (case k :ok (handler r) :too-large (err req) :bad bad-request))
-              (finally (delete-all! temps))))))
+       ([req] (if (multipart? req) (serve-multipart handler opts err req) (handler req)))
        ([req respond raise]
-        (if-not (multipart? req)
-          (handler req respond raise)
-          (let [temps (atom [])
-                done  (fn [f] (fn [x] (delete-all! temps) (f x)))
-                [k r] (try (prepare req opts temps)
-                           (catch Throwable e (delete-all! temps) (raise e) [::raised]))]
-            (case k
-              :ok (try (handler r (done respond) (done raise))
-                       (catch Throwable e ((done raise) e)))
-              :too-large (do (delete-all! temps) (err req respond raise))
-              :bad (do (delete-all! temps) (respond bad-request))
-              ::raised nil))))))))
+        (if (multipart? req)
+          (serve-multipart-async handler opts err req respond raise)
+          (handler req respond raise)))))))

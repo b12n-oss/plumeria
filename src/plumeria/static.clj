@@ -54,6 +54,16 @@
 
 (defn- hex-digit [c] (Character/digit (char c) 16))
 
+(defn- escape-byte
+  "The byte of the %XX escape at index i of s (length n), or nil when it is
+  truncated or not hex."
+  [^String s i n]
+  (when (< (+ i 2) n)
+    (let [hi (hex-digit (.charAt s (inc i)))
+          lo (hex-digit (.charAt s (+ i 2)))]
+      (when (and (>= hi 0) (>= lo 0))
+        (int (+ (* 16 hi) lo))))))
+
 (defn- decode-segment
   "Percent-decode one path segment as UTF-8, or nil for a malformed escape."
   [^String s]
@@ -66,12 +76,9 @@
           (String. (.toByteArray out) "UTF-8")
           (let [c (.charAt s i)]
             (if (= \% c)
-              (let [ok? (< (+ i 2) n)
-                    hi  (when ok? (hex-digit (.charAt s (inc i))))
-                    lo  (when ok? (hex-digit (.charAt s (+ i 2))))]
-                (if (and ok? (>= hi 0) (>= lo 0))
-                  (do (.write out (int (+ (* 16 hi) lo))) (recur (+ i 3)))
-                  nil))
+              (when-let [b (escape-byte s i n)]
+                (.write out ^int b)
+                (recur (+ i 3)))
               (let [bs (.getBytes (str c) "UTF-8")]
                 (.write out bs 0 (alength bs))
                 (recur (inc i))))))))))
@@ -166,6 +173,28 @@
                         :last-modified (files/http-date mtime)
                         :slice #(response/file-range f %1 %2)})))
 
+(defn- index-hit
+  "The first of `index-files` that exists as a regular file in the directory
+  named by `segments`: {:file g :rel \"a/b/index.html\"}, or nil."
+  [root-real segments opts]
+  (some (fn [ix]
+          (let [ss (conj segments ix)
+                ^java.io.File g (resolve-file root-real ss opts)]
+            (when (and g (.isFile g)) {:file g :rel (str/join "/" ss)})))
+        (:index-files opts)))
+
+(defn- locate-in
+  "locate for a safe path: `f` is what its `segments` resolve to (or nil)."
+  [req root-real opts {:keys [segments dir?]} ^java.io.File f]
+  (cond
+    (nil? f) nil
+    (.isDirectory f)
+    (if dir?
+      (index-hit root-real segments opts)
+      {:redirect (str (:uri req) "/" (when-let [q (:query-string req)] (str "?" q)))})
+    dir? nil
+    :else {:file f :rel (str/join "/" segments)}))
+
 (defn- locate
   "What a request names under the mount: nil (not ours: hand it on),
   {:redirect location} for a directory asked for without its slash, or
@@ -174,20 +203,7 @@
   (when (#{:get :head} (:request-method req))
     (let [r (request-segments (:uri req) (:prefix opts))]
       (when (map? r)
-        (let [{:keys [segments dir?]} r
-              ^java.io.File f (resolve-file root-real segments opts)]
-          (cond
-            (nil? f) nil
-            (.isDirectory f)
-            (if dir?
-              (some (fn [ix]
-                      (let [ss (conj segments ix)
-                            ^java.io.File g (resolve-file root-real ss opts)]
-                        (when (and g (.isFile g)) {:file g :rel (str/join "/" ss)})))
-                    (:index-files opts))
-              {:redirect (str (:uri req) "/" (when-let [q (:query-string req)] (str "?" q)))})
-            dir? nil
-            :else {:file f :rel (str/join "/" segments)}))))))
+        (locate-in req root-real opts r (resolve-file root-real (:segments r) opts))))))
 
 (defn- spa-request?
   "A navigation the SPA fallback answers: GET or HEAD, Accept includes
