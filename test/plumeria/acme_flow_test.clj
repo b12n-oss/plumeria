@@ -30,11 +30,12 @@
   "Starts a fake CA with `script`, runs issue! for `domains` in a fresh (or
   given) dir. Answers {:result chain-map-or-nil :error ex-or-nil :ca ca :challenges atom :dir dir :before mtimes}."
   ([script] (run script {}))
-  ([script {:keys [dir attempts http-timeout-ms] :or {attempts 1}}]
+  ([script {:keys [dir attempts http-timeout-ms sleep now-wall prepare] :or {attempts 1}}]
    (let [challenges (atom {})
          ca (fake/start! {:script script
                           :validate (fn [token keyauth] (= keyauth (get @challenges token)))})
          dir (or dir (tmp-dir))
+         _ (when prepare (prepare dir (:directory ca)))
          cfg {:domains domains :directory (:directory ca) :dir dir :email "ops@example.com"
               :ca-file (:ca-file ca)}]
      (try
@@ -43,8 +44,8 @@
              one (fn []
                    (let [acct (store/account dir (:directory ca))]
                      (try {:result (on-pool #(flow/issue! (cond-> {:cfg cfg :account acct :challenges challenges
-                                                                    :sleep (fn [_] nil)
-                                                                    :now-wall (fn [] (System/currentTimeMillis))}
+                                                                    :sleep (or sleep (fn [_] nil))
+                                                                    :now-wall (or now-wall (fn [] (System/currentTimeMillis)))}
                                                              http-timeout-ms (assoc :http-timeout-ms http-timeout-ms))))}
                           (catch Exception e {:error e}))))
              rs (vec (repeatedly attempts one))]
@@ -78,7 +79,59 @@
   (let [{:keys [ca all]} (run nil {:attempts 2})]
     (is (every? :result all) (pr-str (map #(some-> % :error ex-data) all)))
     (is (= 1 (count @(:accounts ca))))
-    (is (= 1 (count (filter #(and (= :post (:method %)) (= "/account" (:uri %))) @(:requests ca)))))))
+    (is (= 2 (count (filter #(and (= :post (:method %)) (= "/account" (:uri %))) @(:requests ca)))) "newAccount is posted every run; the CA answers 200 for the known account")))
+
+(deftest stale-account-url-is-corrected
+  (let [bogus "https://localhost:1/acct/gone"
+        {:keys [result error dir ca]}
+        (run nil {:prepare (fn [d directory]
+                             (store/save-account-url! (store/account d directory) bogus))})
+        saved (:url (store/account dir (:directory ca)))]
+    (is (nil? error) (str (ex-data error)))
+    (is (some? result))
+    (is (not= bogus saved))
+    (is (str/includes? saved "/acct/"))))
+
+(defn- fake-clock
+  "{:sleep f :now-wall f :sleeps atom}: now only moves when a sleep happens."
+  []
+  (let [now (atom 1000000) sleeps (atom [])]
+    {:sleeps sleeps
+     :sleep (fn [ms] (swap! sleeps conj ms) (swap! now + ms))
+     :now-wall (fn [] @now)}))
+
+(deftest pending-authorization-is-polled-then-valid
+  (let [{:keys [sleeps] :as clk} (fake-clock)
+        {:keys [result error challenges]} (run {:pending-polls 3} clk)]
+    (is (nil? error) (str (ex-data error)))
+    (is (some? result))
+    (is (= (vec (repeat 6 2000)) @sleeps) "3 pending polls for each of the 2 authorizations")
+    (is (empty? @challenges))))
+
+(deftest endless-pending-hits-the-poll-budget
+  (let [{:keys [sleeps] :as clk} (fake-clock)
+        {:keys [error challenges]} (run :pending-forever clk)
+        d (ex-data error)]
+    (is (= :authorization (:acme/step d)))
+    (is (= :error (:acme/kind d)))
+    (is (str/includes? (str (get-in d [:acme/problem "detail"])) "timed out"))
+    (is (= 120000 (reduce + @sleeps)))
+    (is (= 60 (count @sleeps)))
+    (is (empty? @challenges))
+    (is (no-key? error))))
+
+(defn- chk-dirs []
+  (count (filter #(str/starts-with? % "plumeria-acme-chk")
+                 (.list (File. (System/getProperty "java.io.tmpdir"))))))
+
+(deftest wrong-key-chain-is-rejected
+  (let [n0 (chk-dirs)
+        {:keys [error]} (run :wrong-key-chain)
+        d (ex-data error)]
+    (is (= :certificate (:acme/step d)))
+    (is (= :error (:acme/kind d)))
+    (is (no-key? error))
+    (is (= n0 (chk-dirs)))))
 
 (deftest bad-nonce-is-retried
   (let [{:keys [result ca error]} (run :bad-nonce-once)]

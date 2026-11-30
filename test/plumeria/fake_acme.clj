@@ -5,7 +5,9 @@
   (start! {:validate (fn [token keyauth] bool) :script kw}) answers
   {:directory url :ca-file path :stop fn :requests atom :accounts atom}.
   :script is one of :bad-nonce-once :rate-limited :invalid-authorization
-  :stall-finalize :garbled-chain :server-error."
+  :stall-finalize :garbled-chain :wrong-key-chain :pending-forever :server-error,
+  or {:pending-polls n} (the authorization shows pending for n polls after
+  the challenge, then valid)."
   (:require [clojure.string :as str]
             [plumeria.acme.proto :as proto]
             [plumeria.core :as http]
@@ -35,9 +37,11 @@
   (reply status (json/encode {"type" (str "urn:ietf:params:acme:error:" type) "detail" detail})
          (merge {"Content-Type" "application/problem+json"} headers)))
 
-(defn- issue-pem [der names]
+(defn- issue-pem [der names wrong-key?]
   (let [leaf (x509/certificate {:subject (str "CN=" (first names))
-                                :public-key (keys/str->public-key (csr/public-key-pem der))
+                                :public-key (if wrong-key?
+                                              (:public (proto/new-key))
+                                              (keys/str->public-key (csr/public-key-pem der)))
                                 :signing-key ca-key :issuer ca-cert
                                 :san (mapv (fn [n] [:dns n]) names) :days 90})]
     (str (x509/pem leaf) (x509/pem ca-cert))))
@@ -54,29 +58,43 @@
         fresh! (fn [] (let [n (str "n" (swap! counter inc))] (swap! nonces conj n) n))
         url (fn [& parts] (apply str @base parts))
         verify (fn [uri req]
-                 ;; answers {:payload map-or-nil :jwk jwk :kid kid} or an error response
+                 ;; answers {:payload map-or-nil :jwk jwk} or an error response.
+                 ;; Enforces what a real CA does: jose+json, jwk only for
+                 ;; newAccount, kid of a known account elsewhere, POST-as-GET
+                 ;; (payload "") for reads.
                  (let [body (json/decode (slurp (:body req)))
                        prot (json/decode (b64u->str (get body "protected")))
                        nonce (get prot "nonce")
-                       j (or (get prot "jwk") (get @accounts (get prot "kid")))]
+                       account? (= uri "/account")
+                       read? (boolean (re-matches #"/(?:authz|order|cert)/.*" uri))
+                       j (if account? (get prot "jwk") (get @accounts (get prot "kid")))]
                    (cond
+                     (not= "application/jose+json" (get-in req [:headers "content-type"]))
+                     (problem 415 "malformed" "content-type must be application/jose+json")
                      (not (contains? @nonces nonce))
                      (problem 400 "badNonce" "the nonce was not issued here")
                      (not= (url uri) (get prot "url"))
                      (problem 400 "malformed" "url does not match the request")
+                     (and account? (or (nil? (get prot "jwk")) (contains? prot "kid")))
+                     (problem 400 "malformed" "newAccount needs a jwk and no kid")
+                     (and (not account?) (or (contains? prot "jwk") (nil? (get prot "kid"))))
+                     (problem 400 "malformed" "this request needs a kid and no jwk")
                      (nil? j) (problem 400 "accountDoesNotExist" "unknown account")
+                     (and read? (not= "" (get body "payload")))
+                     (problem 400 "malformed" "reads must be POST-as-GET")
                      :else
                      (let [ok (try (dsa/verify (codecs/str->bytes (str (get body "protected") "." (get body "payload")))
                                                (ecdsa/transcode-to-der (b64u->bytes (get body "signature")))
                                                {:alg :ecdsa+sha256 :key (keys/jwk->public-key
                                                                          (into {} (map (fn [[k v]] [(keyword k) v]) j)))})
-                                   (catch Throwable _ false))]
-                       (if ok
-                         (do (swap! nonces disj nonce)
-                             {:payload (let [p (get body "payload")]
-                                         (when-not (= "" p) (json/decode (b64u->str p))))
-                              :jwk j :kid (get prot "kid")})
-                         (problem 400 "malformed" "bad signature"))))))
+                                   (catch Throwable e ::threw))]
+                       (cond
+                         (= ok ::threw) (problem 400 "malformed" "the fake CA's own signature check threw")
+                         ok (do (swap! nonces disj nonce)
+                                {:payload (let [p (get body "payload")]
+                                            (when-not (= "" p) (json/decode (b64u->str p))))
+                                 :jwk j})
+                         :else (problem 400 "malformed" "bad signature"))))))
         order-json (fn [id]
                      (let [o (get @orders id)
                            n (count (:names o))]
@@ -86,9 +104,8 @@
                                  "authorizations" (mapv (fn [i] (url "/authz/" id "-" i)) (range n))
                                  "finalize" (url "/finalize/" id)}
                           (= "valid" (:status o)) (assoc "certificate" (url "/cert/" id))))))
-        authz-json (fn [id i]
-                     (let [o (get @orders id)
-                           st (get-in o [:authz i])]
+        authz-json (fn [id i st]
+                     (let [o (get @orders id)]
                        (json/encode
                         {"status" st
                          "identifier" {"type" "dns" "value" (nth (:names o) i)}
@@ -141,7 +158,12 @@
 
                              "authz"
                              (let [[id i] (map parse-long (str/split rest-id #"-"))]
-                               (reply 200 (authz-json id i)))
+                               (let [real (get-in @orders [id :authz i])
+                                     n (if (= script :pending-forever) ##Inf (when (map? script) (:pending-polls script)))
+                                     seen (when (and n (= real "valid"))
+                                            (get-in (swap! orders update-in [id :polls i] (fnil inc 0)) [id :polls i]))
+                                     shown (if (and seen (<= seen n)) "pending" real)]
+                                 (reply 200 (authz-json id i shown))))
 
                              "chall"
                              (let [[id i] (map parse-long (str/split rest-id #"-"))
@@ -159,7 +181,7 @@
                                (let [der (b64u->bytes (get payload "csr"))
                                      pem (if (= script :garbled-chain)
                                            "-----BEGIN CERTIFICATE-----\nnot a certificate\n-----END CERTIFICATE-----\n"
-                                           (issue-pem der (get-in @orders [id :names])))]
+                                           (issue-pem der (get-in @orders [id :names]) (= script :wrong-key-chain)))]
                                  (swap! orders update id assoc :status "processing" :chain pem)
                                  (reply 200 (order-json id) {"Location" (url "/order/" id)})))
 

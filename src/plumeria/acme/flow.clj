@@ -18,7 +18,7 @@
 
 (def ^:private max-badnonce-retries 3)
 (def ^:private poll-ms 2000)
-(def ^:private max-polls 60)
+(def ^:private poll-budget-ms 120000)
 (def ^:private poll-cap-ms 10000)
 
 (defn- fail
@@ -107,32 +107,37 @@
     (if ra (min poll-cap-ms (max 0 ra)) poll-ms)))
 
 (defn- poll!
-  "POST-as-GET `url` until (done? json) answers non-nil, sleeping between
-  tries, at most max-polls times (about 120 s)."
+  "POST-as-GET `url` until (done? json) answers non-nil. Sleeps between tries
+  and gives up when poll-budget-ms of the injected :now-wall clock is spent;
+  each sleep is clamped to what remains of the budget."
   [ctx st step url done?]
-  (loop [i 0]
-    (let [[resp j] (post-json! ctx st step url nil)]
-      (if-some [r (done? j)]
-        r
-        (if (>= i max-polls)
-          (fail-error step "timed out waiting for the CA")
-          (do ((:sleep ctx) (pause-ms ctx resp))
-              (recur (inc i))))))))
+  (let [start ((:now-wall ctx))]
+    (loop []
+      (let [[resp j] (post-json! ctx st step url nil)]
+        (if-some [r (done? j)]
+          r
+          (let [left (- poll-budget-ms (- ((:now-wall ctx)) start))]
+            (if (<= left 0)
+              (fail-error step "timed out waiting for the CA")
+              (do ((:sleep ctx) (min left (pause-ms ctx resp)))
+                  (recur)))))))))
 
 ;; ---- account, order, authorizations ----
 
-(defn- ensure-account! [ctx st]
+(defn- ensure-account!
+  "Always POSTs newAccount with the jwk: the CA answers 200 with the existing
+  account's Location (201 for a new one), so a saved URL the CA no longer
+  knows is corrected rather than trusted."
+  [ctx st]
   (let [acct (:account ctx)
-        email (get-in ctx [:cfg :email])]
-    (if (:url acct)
-      (reset! (:kid st) (:url acct))
-      (let [payload (cond-> {"termsOfServiceAgreed" true}
-                      email (assoc "contact" [(str "mailto:" email)]))
-            [resp _] (post-json! ctx st :account (get-in st [:dir "newAccount"]) payload)
-            loc (get-in resp [:headers "location"])]
-        (when-not loc (fail-error :account "no Location for the account"))
-        (store/save-account-url! acct loc)
-        (reset! (:kid st) loc)))))
+        email (get-in ctx [:cfg :email])
+        payload (cond-> {"termsOfServiceAgreed" true}
+                  email (assoc "contact" [(str "mailto:" email)]))
+        [resp _] (post-json! ctx st :account (get-in st [:dir "newAccount"]) payload)
+        loc (get-in resp [:headers "location"])]
+    (when-not loc (fail-error :account "no Location for the account"))
+    (when (not= loc (:url acct)) (store/save-account-url! acct loc))
+    (reset! (:kid st) loc)))
 
 (defn- authorization! [ctx st added auth-url]
   (let [[_ a] (post-json! ctx st :authorization auth-url nil)]
