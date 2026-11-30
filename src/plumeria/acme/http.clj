@@ -173,29 +173,29 @@
                       (try (.close s) (catch Exception _ nil))
                       (fail (if (instance? SocketTimeoutException e) :timeout :connect)
                             "cannot connect" {:host (:host target) :port (:port target)
-                                              :cause (.getMessage e)}))))]
-    (let [c (try (tls/verified-client sock {:host (:host target) :ca-file ca-file})
-                 (catch Exception e
-                   (socket/close! sock)
-                   (fail :tls "TLS handshake or verification failed"
-                         {:host (:host target) :cause (ex-message e)})))]
-      (try
-        (let [w (write-with-deadline! c (render-request req target))]
-          (when-not (true? w)
-            (if (= w :timeout)
-              (fail :timeout "write timed out" {})
-              (fail :closed "write failed" {}))))
-        (let [now (conn/now-ms)
-              ;; :started-at is preset, so the deadline is fixed at now + t
-              rdr (conn/from-client c (atom {:idle-until (+ now t) :request-ms t :started-at now}))
-              head (conn/read-head! rdr max-head)]
-          (when-not (bytes? head)
-            (case head
-              :eof (fail :closed "connection closed before a response" {})
-              :timeout (fail :timeout "read timed out" {})
-              (fail :bad-response "bad response head" {})))
-          (let [resp (parse-head head)]
-            (assoc resp :body (read-body! rdr method resp))))
-        (finally
-          (socket/close! c)
-          (socket/release! c))))))
+                                              :cause (.getMessage e)}))))
+        c (try (tls/verified-client sock {:host (:host target) :ca-file ca-file})
+               (catch Exception e
+                 (socket/close! sock)
+                 (fail :tls "TLS handshake or verification failed"
+                       {:host (:host target) :cause (ex-message e)})))]
+    (try
+      (let [w (write-with-deadline! c (render-request req target))]
+        (when-not (true? w)
+          (if (= w :timeout)
+            (fail :timeout "write timed out" {})
+            (fail :closed "write failed" {}))))
+      (let [now (conn/now-ms)
+            ;; :started-at is preset, so the deadline is fixed at now + t
+            rdr (conn/from-client c (atom {:idle-until (+ now t) :request-ms t :started-at now}))
+            head (conn/read-head! rdr max-head)]
+        (when-not (bytes? head)
+          (case head
+            :eof (fail :closed "connection closed before a response" {})
+            :timeout (fail :timeout "read timed out" {})
+            (fail :bad-response "bad response head" {})))
+        (let [resp (parse-head head)]
+          (assoc resp :body (read-body! rdr method resp))))
+      (finally
+        (socket/close! c)
+        (socket/release! c)))))

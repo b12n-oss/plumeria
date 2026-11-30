@@ -311,7 +311,10 @@
         (valid-trailer? rdr len) (do (skip! rdr (+ len 2)) (recur (+ used len 2)))
         :else :bad))))
 
-(defn- join-pieces [pieces total]
+(defn join-pieces
+  "One byte array of TOTAL bytes holding the byte arrays PIECES end to end.
+  TOTAL must be the sum of their lengths."
+  ^bytes [pieces total]
   (let [out (byte-array total)]
     (reduce (fn [off ^bytes piece]
               (System/arraycopy piece 0 out off (alength piece))

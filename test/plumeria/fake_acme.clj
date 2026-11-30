@@ -186,20 +186,20 @@
                                  (reply 201 (order-json id) {"Location" (url "/order/" id)})))
 
                              "authz"
-                             (let [[id i] (map parse-long (str/split rest-id #"-"))]
-                               (let [real (get-in @orders [id :authz i])
-                                     n (if (= script :pending-forever) ##Inf (when (map? script) (:pending-polls script)))
-                                     seen (when (and n (= real "valid"))
-                                            (get-in (swap! orders update-in [id :polls i] (fnil inc 0)) [id :polls i]))
-                                     shown (cond
-                                             (and (map? script) (:authz-status script)) (:authz-status script)
-                                             (and (map? script) (:authz-status-after-challenge script) (not= real "pending"))
-                                             (:authz-status-after-challenge script)
-                                             (and seen (<= seen n)) "pending"
-                                             :else real)]
-                                 (reply 200 (authz-json id i shown)
-                                       (when (and (= shown "pending") (map? script) (:retry-after script))
-                                         {"Retry-After" (:retry-after script)}))))
+                             (let [[id i] (map parse-long (str/split rest-id #"-"))
+                                   real (get-in @orders [id :authz i])
+                                   n (if (= script :pending-forever) ##Inf (when (map? script) (:pending-polls script)))
+                                   seen (when (and n (= real "valid"))
+                                          (get-in (swap! orders update-in [id :polls i] (fnil inc 0)) [id :polls i]))
+                                   shown (cond
+                                           (and (map? script) (:authz-status script)) (:authz-status script)
+                                           (and (map? script) (:authz-status-after-challenge script) (not= real "pending"))
+                                           (:authz-status-after-challenge script)
+                                           (and seen (<= seen n)) "pending"
+                                           :else real)]
+                               (reply 200 (authz-json id i shown)
+                                      (when (and (= shown "pending") (map? script) (:retry-after script))
+                                        {"Retry-After" (:retry-after script)})))
 
                              "chall"
                              (let [[id i] (map parse-long (str/split rest-id #"-"))

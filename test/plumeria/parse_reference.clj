@@ -106,10 +106,10 @@
                          q                              (str "/" (subs rest-of q))
                          :else                          "/"))
                  target)
-        q      (str/index-of target "?")]
-    (let [path (if q (subs target 0 q) target)
-          path (if (= "" path) "/" path)]
-      [path (when q (subs target (inc q)))])))
+        q      (str/index-of target "?")
+        path   (if q (subs target 0 q) target)
+        path   (if (= "" path) "/" path)]
+    [path (when q (subs target (inc q)))]))
 
 (defn server-name
   "The Ring :server-name for a Host header value HOST (nil allowed): \"localhost\"

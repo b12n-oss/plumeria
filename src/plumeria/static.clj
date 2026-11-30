@@ -356,6 +356,13 @@
                            (assoc base :size (:size e) :etag (:etag e)
                                   :slice #(response/file-range f %1 %2)))))))
 
+(defn- respond-with
+  "Call RESPOND with the value of (f), or RAISE with what f throws. RESPOND
+  runs outside the try, so an error it throws is not sent to RAISE."
+  [f respond raise]
+  (let [out (try {:ok (f)} (catch Throwable e {:err e}))]
+    (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+
 (defn wrap-static
   "Ring middleware serving the directory `root` (a path or java.io.File; it
   must exist, or this throws). A GET or HEAD for a file under it answers 200
@@ -439,6 +446,5 @@
          (if-let [r (try (served req (lookup req)) (catch Throwable e (raise e) ::raised))]
            (when-not (= r ::raised) (respond r))
            (handler req
-                    (fn [resp] (let [out (try {:ok (fallback req resp)} (catch Throwable e {:err e}))]
-                                 (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+                    (fn [resp] (respond-with #(fallback req resp) respond raise))
                     raise)))))))

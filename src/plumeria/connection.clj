@@ -472,9 +472,9 @@
   pool it ran on (nil inline). A throw, from the handler or from picking the
   pool, is reported and answered 500 with no pool."
   [{:keys [handler opts]} req]
-  (try (let [pool (hp/pick (:plumeria.core/handler-pool opts) req)]
-         (let [resp (invoke-handler handler req opts pool)]
-           {:resp resp :pool (pool-after resp pool)}))
+  (try (let [pool (hp/pick (:plumeria.core/handler-pool opts) req)
+             resp (invoke-handler handler req opts pool)]
+         {:resp resp :pool (pool-after resp pool)})
        (catch Exception e
          (report! opts {:type :handler-threw :throwable e :request req})
          {:resp {:status 500 :body "error"} :pool nil})))

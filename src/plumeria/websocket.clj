@@ -356,12 +356,6 @@
                                 (aset-byte data i (unchecked-byte (bit-xor (aget data i) (aget mask (bit-and i 3))))))
                               {:fin fin :op op :payload data}))))))))))))
 
-(defn- join ^bytes [pieces total]
-  (let [out (byte-array total)]
-    (reduce (fn [off ^bytes b] (System/arraycopy b 0 out off (alength b)) (+ off (alength b)))
-            0 pieces)
-    out))
-
 (defn- serve-frames!
   "Read frames and call the listener until the socket closes. Answers the
   [code reason] for on-close."
@@ -432,7 +426,7 @@
                     (let [pieces (conj pieces payload)]
                       (if-not fin
                         (recur {:type type :pieces pieces :total total} false)
-                        (let [whole (join pieces total)]
+                        (let [whole (conn/join-pieces pieces total)]
                           (if (= type OP-TEXT)
                             (if (valid-utf8? whole)
                               (do (when (= :open @state)

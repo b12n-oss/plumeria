@@ -250,16 +250,16 @@
       (finally ((:stop h))))))
 
 (deftest stop-says-going-away
-  (let [evs (atom []) h (serve (recorder evs) {:websocket {:close-ms 200}})]
-    (let [[s in] (client/ws-open (:port h) "/")
-          _ (is (wait-for #(seq @evs) 2000))
-          t0 (System/currentTimeMillis)
-          stopped (future ((:stop h)))]
-      (let [f (client/ws-read in)] (is (= [8 1001] [(:op f) (client/ws-close-code f)])))
-      (is (true? (deref stopped 3000 :hung)))
-      (is (< (- (System/currentTimeMillis) t0) 2000))
-      (is (= 1001 (second (first (closes evs)))))
-      (client/close s))))
+  (let [evs (atom []) h (serve (recorder evs) {:websocket {:close-ms 200}})
+        [s in] (client/ws-open (:port h) "/")
+        _ (is (wait-for #(seq @evs) 2000))
+        t0 (System/currentTimeMillis)
+        stopped (future ((:stop h)))]
+    (let [f (client/ws-read in)] (is (= [8 1001] [(:op f) (client/ws-close-code f)])))
+    (is (true? (deref stopped 3000 :hung)))
+    (is (< (- (System/currentTimeMillis) t0) 2000))
+    (is (= 1001 (second (first (closes evs)))))
+    (client/close s)))
 
 (deftest a-throwing-listener-gets-on-error-and-1011
   (let [evs (atom []) h (serve (recorder evs {:on-message (fn [s m] (throw (ex-info "boom" {})))}))]
@@ -402,30 +402,30 @@
         h (serve {:on-open (fn [s] (deliver sock s)
                              (fib/spawn (fn [] (try (dotimes [_ 2000] (wp/-send s (apply str (repeat 8000 \x))))
                                                     (catch Throwable _ nil)))))}
-                 {:write-ms 6000})]
-    (let [[s] (client/ws-open (:port h) "/")]                  ; never reads
-      @sock
-      (Thread/sleep 300)                                         ; the sender is parked on a full buffer
-      (let [t0 (System/currentTimeMillis)]
-        ((:stop h) 500)
-        (is (< (- (System/currentTimeMillis) t0) 2500)))
-      (client/close s))))
+                 {:write-ms 6000})
+        [s] (client/ws-open (:port h) "/")]                      ; never reads
+    @sock
+    (Thread/sleep 300)                                           ; the sender is parked on a full buffer
+    (let [t0 (System/currentTimeMillis)]
+      ((:stop h) 500)
+      (is (< (- (System/currentTimeMillis) t0) 2500)))
+    (client/close s)))
 
 (deftest an-upgrade-during-stop-is-refused
   (let [gate (promise) entered (promise)
         h (serve nil)
         h (do ((:stop h)) (http/run-server (fn [req] (deliver entered true) @gate
                                               {:ring.websocket/listener {}})
-                                            {:port 0 :drain-ms 2000}))]
-    (let [[s in] (client/open (:port h))]
-      (client/send! s (client/ws-request "/"))
-      @entered
-      (let [stopped (future ((:stop h)))]
-        (Thread/sleep 100)
-        (deliver gate true)
-        (is (= 503 (:status (client/read-response in))))
-        (is (true? (deref stopped 3000 :hung))))
-      (client/close s))))
+                                            {:port 0 :drain-ms 2000}))
+        [s in] (client/open (:port h))]
+    (client/send! s (client/ws-request "/"))
+    @entered
+    (let [stopped (future ((:stop h)))]
+      (Thread/sleep 100)
+      (deliver gate true)
+      (is (= 503 (:status (client/read-response in))))
+      (is (true? (deref stopped 3000 :hung))))
+    (client/close s)))
 
 (deftest send-async-keeps-order
   (let [sock (promise) h (serve {:on-open (fn [s] (deliver sock s))})]

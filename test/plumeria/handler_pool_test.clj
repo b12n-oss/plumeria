@@ -2,7 +2,7 @@
   "A.3: :handler-pool runs picked handlers and their response bodies on a
   jolt.fibers pool."
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is testing run-tests]]
+            [clojure.test :refer [deftest is run-tests]]
             [jolt.ffi :as ffi]
             [jolt.fibers :as fib]
             [plumeria.core :as http]

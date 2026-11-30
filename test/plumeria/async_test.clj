@@ -1,7 +1,7 @@
 (ns plumeria.async-test
   "F.13b: Ring's three-argument handlers with :async? true."
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is testing run-tests]]
+            [clojure.test :refer [deftest is run-tests]]
             [jolt.fibers :as fib]
             [plumeria.core :as http]
             [plumeria.files :as files]

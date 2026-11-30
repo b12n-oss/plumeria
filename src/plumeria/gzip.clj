@@ -366,6 +366,13 @@
           (with-vary resp))
         resp))))
 
+(defn- respond-with
+  "Call RESPOND with the value of (f), or RAISE with what f throws. RESPOND
+  runs outside the try, so an error it throws is not sent to RAISE."
+  [f respond raise]
+  (let [out (try {:ok (f)} (catch Throwable e {:err e}))]
+    (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+
 (defn wrap-gzip
   "Ring middleware: gzip the response when the client accepts it. Options:
   :min-size (default 1024): a String or byte[] body shorter than this many
@@ -397,6 +404,5 @@
          ([req respond raise]
           (let [[req' post] (prepare req)]
             (handler req'
-                     (fn [resp] (let [out (try {:ok (post resp)} (catch Throwable e {:err e}))]
-                                  (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+                     (fn [resp] (respond-with #(post resp) respond raise))
                      raise))))))))

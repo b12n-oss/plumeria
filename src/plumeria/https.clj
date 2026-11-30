@@ -35,6 +35,13 @@
              "Content-Type" "text/plain; charset=utf-8"}
    :body "certificate pending, try again later"})
 
+(defn- respond-with
+  "Call RESPOND with the value of (f), or RAISE with what f throws. RESPOND
+  runs outside the try, so an error it throws is not sent to RAISE."
+  [f respond raise]
+  (let [out (try {:ok (f)} (catch Throwable e {:err e}))]
+    (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+
 (defn redirect-handler
   "A Ring handler that answers every request with 301 to the same host, path
   and query over https on `:https-port` (no port in the URL for 443), or 400
@@ -65,8 +72,7 @@
     (fn ([req] (answer req))
         ([req respond raise]
          ;; serving? and retry-after-s are caller code: a throw goes to raise
-         (let [out (try {:ok (answer req)} (catch Throwable e {:err e}))]
-           (if (contains? out :err) (raise (:err out)) (respond (:ok out))))))))
+         (respond-with #(answer req) respond raise)))))
 
 (defn- has-header? [headers ^String name]
   (some #(.equalsIgnoreCase name (str (if (keyword? %) (clojure.core/name %) %))) (keys headers)))
@@ -90,6 +96,5 @@
        (fn ([req] (add req (handler req)))
            ([req respond raise]
             (handler req
-                     (fn [resp] (let [out (try {:ok (add req resp)} (catch Throwable e {:err e}))]
-                                  (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+                     (fn [resp] (respond-with #(add req resp) respond raise))
                      raise)))))))

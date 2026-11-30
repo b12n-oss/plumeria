@@ -2,7 +2,7 @@
   "F.10 gate: the :on-error hook. Each case runs a real http-listen on its own
   port with a hook that collects events, makes one thing go wrong, and checks
   both what the client saw and what the hook was told."
-  (:require [clojure.test :refer [deftest is testing run-tests]]
+  (:require [clojure.test :refer [deftest is run-tests]]
             [plumeria.core :as http]
             [plumeria.socket :as socket]
             [plumeria.conn :as conn]

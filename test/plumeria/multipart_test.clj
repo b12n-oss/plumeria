@@ -1,7 +1,6 @@
 (ns plumeria.multipart-test
   "F.17: Ring-shaped multipart/form-data uploads."
-  (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is testing run-tests]]
+  (:require [clojure.test :refer [deftest is testing run-tests]]
             [plumeria.core :as http]
             [plumeria.multipart :as mp]
             [plumeria.test-client :as client])

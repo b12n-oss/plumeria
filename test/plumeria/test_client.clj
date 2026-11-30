@@ -37,9 +37,13 @@
 (defn recv-all
   "Read until the peer closes (or a read times out), accumulating the string."
   [s]
-  (loop [acc ""]
-    (let [c (recv s)]
-      (if (= "" c) acc (recur (str acc c))))))
+  (let [sb (StringBuilder.)]
+    (loop []
+      (let [c (recv s)]
+        (when-not (= "" c)
+          (.append sb ^String c)
+          (recur))))
+    (str sb)))
 
 (defn close [^Socket s] (.close s))
 
