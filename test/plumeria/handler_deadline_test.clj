@@ -51,6 +51,16 @@
         (is (= [[:handler-timeout 200]] (mapv (juxt :type :handler-ms) @events)))
         (client/close s)))))
 
+(deftest throw-within-deadline-is-a-500
+  (let [events (atom [])]
+    (with-server [h (fn [_] (throw (ex-info "boom" {})))
+                  {:handler-ms 500 :on-error #(swap! events conj %)}]
+      (let [[s in] (client/open (:port h))
+            r (req! in s "/")]
+        (is (= 500 (:status r)))
+        (is (= [:handler-threw] (mapv :type @events)))
+        (client/close s)))))
+
 (deftest catch-all-handler-still-killed
   (with-server [h (fn [_] (loop [] (try (Thread/sleep 20) (catch Throwable _ nil)) (recur)))
                 {:handler-ms 200}]

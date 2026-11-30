@@ -267,6 +267,13 @@
     (deliver p {:timed-out true})                ; first wins: a late answer is ignored
     (async-result @p req opts)))
 
+;; A.2: the 503 for a killed handler carries ::timed-out; its writer gets no
+;; handler pool, since the pool's call is over.
+(defn- pool-after
+  "`pool`, or nil when `resp` is the :handler-ms timeout answer."
+  [resp pool]
+  (when-not (and (map? resp) (::timed-out resp)) pool))
+
 (defn- invoke-handler
   "Call `handler` on `req`: (handler req) normally, or with :async? Ring's
   (handler req respond raise), waiting (parked) for the first of respond and
@@ -288,7 +295,8 @@
       (if (= ::hp/timed-out r)
         (do (report! opts {:type :handler-timeout :request req :handler-ms ms})
             {:status 503 :headers {"Content-Type" "text/plain; charset=utf-8"}
-             :body "handler timed out" :plumeria.core/close? true})
+             :body "handler timed out" :plumeria.core/close? true
+             ::timed-out true})
         (:value r)))
     pool (hp/run pool #(handler req))
     :else (handler req)))
@@ -365,7 +373,8 @@
                        {:resp (invoke-handler handler req opts @pool)}
                        (catch Exception e {:threw e})
                        (finally (conn/finish! body)))]
-    (assoc outcome :body body :req req :continue? continue? :pool @pool)))
+    (assoc outcome :body body :req req :continue? continue?
+           :pool (pool-after (:resp outcome) @pool))))
 
 (defn- streamed-reply
   "Answer a streamed request's `outcome`. Answers whether the connection stays open."
@@ -464,7 +473,8 @@
   pool, is reported and answered 500 with no pool."
   [{:keys [handler opts]} req]
   (try (let [pool (hp/pick (:plumeria.core/handler-pool opts) req)]
-         {:resp (invoke-handler handler req opts pool) :pool pool})
+         (let [resp (invoke-handler handler req opts pool)]
+           {:resp resp :pool (pool-after resp pool)}))
        (catch Exception e
          (report! opts {:type :handler-threw :throwable e :request req})
          {:resp {:status 500 :body "error"} :pool nil})))
