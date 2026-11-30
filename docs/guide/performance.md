@@ -64,6 +64,16 @@ the server than it does in a tight loop.
   and a 64 MiB file at about 3.3 GB/s; see [static-files.md](static-files.md).
 - **Handler pools**: about 8 µs per request run on a pool; see
   [handlers.md](handlers.md).
+- **Handler deadlines** (`:handler-ms`, 2026-12-01, jolt 0.8.32): with the
+  option on, each handler runs on its own fiber and the connection fiber joins
+  it. `examples/bench_server.clj` took `HANDLER_MS=30000`, and `ab -k -n 20000`
+  against `/plaintext` on two servers started side by side gave, over three
+  rotated rounds at host load 7, req/s with the option off then on: 13.3k
+  and 10.3k at c=1 (median; off ranged 10.7k to 14.4k), 40.6k and 30.7k at
+  c=10. That reads as roughly 20 µs more per request with one client and 8 µs
+  with ten, in the same range as the 8 µs a handler pool costs. The off
+  runs varied by 30% at c=1, so treat the c=1 figure as an upper bound.
+  With the option off a request pays a nil check and a map lookup.
 
 `jolt bench-micro` times the request parser and renderer on their own, in
 microseconds per call.

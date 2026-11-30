@@ -6,12 +6,12 @@ the actor track) because code comments and commit messages cite them.
 
 ## Open
 
-- **`A.1` Actor kernel.** Processes, mailboxes, links and monitors, likely
-  on [jlt-commons/ensemble](https://github.com/jlt-commons/ensemble), which
-  provides OTP-style `gen_server` and supervisors on `jolt.fibers`.
-- **`A.2` Supervised worker pool**, built on `A.1`, so a handler that crashes
-  is restarted. Handler pools (`A.3`) already keep a blocking handler off the
-  connection fibers, but nothing supervises them.
+- **`A.4` Optional ensemble integration**: a supervised pool of stateful
+  workers, and a child spec to run the server under an ensemble supervisor.
+
+`A.1` (an actor kernel) was dropped: [jlt-commons/ensemble](https://github.com/jlt-commons/ensemble)
+already covers processes, links, monitors and OTP-style supervisors on
+`jolt.fibers`.
 
 Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
 
@@ -43,3 +43,4 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
 | `P.4` | TLS handshake cost (no change needed) | `F.18` | access log and stats |
 | `P.5` | keep-alive request path, second pass | `A.3` | handler pools |
 | `Q.1` | `core.clj` split into server, connection and write | `F.19` | automatic certificates (ACME) |
+| `A.2` | handler deadlines (`:handler-ms`) | | |

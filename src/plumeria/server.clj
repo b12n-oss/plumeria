@@ -60,7 +60,7 @@
   "The :on-error default: one line on *err* per event, such as
   plumeria: handler-threw GET /users/7: java.lang.IllegalStateException: boom"
   [{:keys [type throwable request header file files remote-addr backoff-ms
-           step problem not-after retry-in-ms hint domains reason]}]
+           step problem not-after retry-in-ms hint domains reason handler-ms]}]
   ;; a failed TLS handshake is routine on the open internet (scanners, plain
   ;; HTTP on the TLS port), so it reaches :on-error but isn't printed
   (when-not (= type :tls-handshake-failed)
@@ -77,6 +77,7 @@
           ;; ACME events (F.19)
           (when (seq domains) (str " " (str/join "," domains)))
           (when reason (str " " (name reason)))
+          (when handler-ms (str " after " handler-ms " ms"))
           (when step (str " " (name step)))
           (when problem (str ": " (get problem "type") " " (get problem "detail")))
           (when not-after (str ", certificate expires " (.toInstant ^java.util.Date not-after)))
@@ -231,6 +232,18 @@
   []
   @accepting)
 
+(defn- check-handler-ms!
+  "Throws unless :handler-ms is nil or a positive integer, and not combined
+  with :async? (which has :async-timeout-ms)."
+  [{:keys [handler-ms async?]}]
+  (when (some? handler-ms)
+    (when-not (and (integer? handler-ms) (pos? handler-ms))
+      (throw (ex-info (str "plumeria: :handler-ms must be a positive integer, got " (pr-str handler-ms))
+                      {:handler-ms handler-ms})))
+    (when async?
+      (throw (ex-info "plumeria: :handler-ms doesn't apply to :async? handlers; use :async-timeout-ms"
+                      {:handler-ms handler-ms})))))
+
 (defn- with-defaults
   "`opts` with every option default filled in."
   [opts]
@@ -241,7 +254,7 @@
               :stream-body nil :max-stream-body MAX-STREAM-BODY
               :body-read-ms BODY-READ-MS :trusted-proxies nil
               :async? false :async-timeout-ms ASYNC-TIMEOUT-MS
-              :file-threads nil} opts)
+              :file-threads nil :handler-ms nil} opts)
       (update :file-threads #(or % (default-file-threads)))))
 
 (defn- bind-one!
@@ -362,7 +375,7 @@
   [port opts rd]
   (let [main (bind-one! port opts)
         red  (when rd
-               (try (bind-one! (get rd :port 80) (dissoc opts :tls :plumeria.core/handler-pool :plumeria.core/acme-pairs))
+               (try (bind-one! (get rd :port 80) (dissoc opts :tls :handler-ms :plumeria.core/handler-pool :plumeria.core/acme-pairs))
                     (catch Throwable e (unbind! main) (throw e))))]
     [main red]))
 
@@ -527,6 +540,8 @@
         ;; A.3: checked before anything binds; the pool itself starts in serve-one!
         ;; (parsed before the ACME pair is loaded, so a bad option leaks nothing)
         parsed-hp  (hp/parse (:handler-pool opts))
+        ;; A.2: nil or a positive integer, and not with :async?
+        _          (check-handler-ms! opts)
         ;; F.19: validated, and the :dir made, before anything binds
         acme       (when acme? (prepare-acme! resolve-f opts rd target))
         opts       (cond-> (-> opts
