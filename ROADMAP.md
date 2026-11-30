@@ -6,9 +6,6 @@ the actor track) because code comments and commit messages cite them.
 
 ## Open
 
-- **`F.19` Automatic certificates (ACME).** Obtain and renew Let's Encrypt
-  certificates in-process (HTTP-01 on the `:redirect-http` listener), feeding
-  the certificate registry, which already swaps pairs at runtime.
 - **`A.1` Actor kernel.** Processes, mailboxes, links and monitors, likely
   on [jlt-commons/ensemble](https://github.com/jlt-commons/ensemble), which
   provides OTP-style `gen_server` and supervisors on `jolt.fibers`.
@@ -45,4 +42,4 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
 | `P.3` | keep-alive request path, first pass | `F.17` | multipart uploads |
 | `P.4` | TLS handshake cost (no change needed) | `F.18` | access log and stats |
 | `P.5` | keep-alive request path, second pass | `A.3` | handler pools |
-| `Q.1` | `core.clj` split into server, connection and write | | |
+| `Q.1` | `core.clj` split into server, connection and write | `F.19` | automatic certificates (ACME) |
