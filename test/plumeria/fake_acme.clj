@@ -6,7 +6,8 @@
   {:directory url :ca-file path :stop fn :requests atom :accounts atom}.
   :script is one of :bad-nonce-once :rate-limited :invalid-authorization
   :stall-finalize :garbled-chain :wrong-key-chain :pending-forever :server-error,
-  or {:pending-polls n} (the authorization shows pending for n polls after
+  or {:pending-polls n :retry-after s} (:retry-after, optional, is sent as
+  Retry-After on a pending authorization; the authorization shows pending for n polls after
   the challenge, then valid). :script may also be an atom holding one of
   these, read on every request, so a test can swap the CA's behavior."
   (:require [clojure.string :as str]
@@ -167,7 +168,9 @@
                                      seen (when (and n (= real "valid"))
                                             (get-in (swap! orders update-in [id :polls i] (fnil inc 0)) [id :polls i]))
                                      shown (if (and seen (<= seen n)) "pending" real)]
-                                 (reply 200 (authz-json id i shown))))
+                                 (reply 200 (authz-json id i shown)
+                                       (when (and (= shown "pending") (map? script) (:retry-after script))
+                                         {"Retry-After" (:retry-after script)}))))
 
                              "chall"
                              (let [[id i] (map parse-long (str/split rest-id #"-"))

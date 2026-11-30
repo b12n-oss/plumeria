@@ -20,6 +20,8 @@
 (def ^:private poll-ms 2000)
 (def ^:private poll-budget-ms 120000)
 (def ^:private poll-cap-ms 10000)
+;; a Retry-After of 0 or a past date still waits this long between polls
+(def ^:private min-pause-ms 1000)
 
 (defn- fail
   "Throws the flow's failure: step, kind (:invalid :rate-limited :error), the
@@ -104,7 +106,7 @@
 
 (defn- pause-ms [ctx resp]
   (let [ra (proto/retry-after-ms (get-in resp [:headers "retry-after"]) ((:now-wall ctx)))]
-    (if ra (min poll-cap-ms (max 0 ra)) poll-ms)))
+    (if ra (min poll-cap-ms (max min-pause-ms ra)) poll-ms)))
 
 (defn- poll!
   "POST-as-GET `url` until (done? json) answers non-nil. Sleeps between tries

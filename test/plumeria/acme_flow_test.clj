@@ -108,6 +108,12 @@
     (is (= (vec (repeat 6 2000)) @sleeps) "3 pending polls for each of the 2 authorizations")
     (is (empty? @challenges))))
 
+(deftest retry-after-zero-still-pauses
+  (let [{:keys [sleeps] :as clk} (fake-clock)
+        {:keys [error]} (run {:pending-polls 2 :retry-after "0"} clk)]
+    (is (nil? error) (str (ex-data error)))
+    (is (= (vec (repeat 4 1000)) @sleeps) "a Retry-After of 0 is floored at 1000 ms")))
+
 (deftest endless-pending-hits-the-poll-budget
   (let [{:keys [sleeps] :as clk} (fake-clock)
         {:keys [error challenges]} (run :pending-forever clk)

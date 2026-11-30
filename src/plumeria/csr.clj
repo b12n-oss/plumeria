@@ -124,8 +124,9 @@
   (and (string? d) (<= (count d) 253) (some? (re-matches dns-name-re d))))
 
 (defn csr-der
-  "DER bytes of a PKCS#10 request (version 1, subject CN=<first domain>, a
-  subjectAltName of DNS: entries for every domain), signed SHA-256 with the
+  "DER bytes of a PKCS#10 request (version 1, subject CN=<first domain> when
+  that is at most 64 bytes, else an empty subject, a subjectAltName of DNS:
+  entries for every domain), signed SHA-256 with the
   private key in `:key-pem`. Throws ex-info \"plumeria: CSR ...\" with
   {:step kw} on any OpenSSL failure."
   [{:keys [key-pem domains]}]

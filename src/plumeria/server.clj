@@ -405,7 +405,9 @@
 ;; reached only through requiring-resolve and only when :tls has :acme.
 
 (def ^:private crypto-missing-message
-  "plumeria: :acme needs jolt-lang/crypto on the classpath (add io.github.jolt-lang/crypto v0.5.0 to your deps)")
+  (str "plumeria: :acme needs jolt-lang/crypto on the classpath (add to your deps: "
+       "jolt-lang/crypto {:git/url \"https://github.com/jolt-lang/crypto\" :git/tag \"v0.5.0\" "
+       ":git/sha \"14626d0dd9638add6d3d906f4949bfdad1dca2e4\"})"))
 
 (defn- missing-crypto?
   "Whether `e` or a cause is a FileNotFoundException for a jolt.crypto
@@ -481,8 +483,11 @@
         mopts  (:opts main)
         task   (try (start! (cond-> {:cfg cfg :stored stored :tls (:tls main) :challenges challenges
                                      :on-error (fn [e] (connection/report! mopts e))}
+                              ;; test seams, passed through when given
                               (:plumeria.acme/backoff-fn opts)
-                              (assoc :plumeria.acme/backoff-fn (:plumeria.acme/backoff-fn opts))))
+                              (assoc :plumeria.acme/backoff-fn (:plumeria.acme/backoff-fn opts))
+                              (:plumeria.acme/decide-fn opts)
+                              (assoc :plumeria.acme/decide-fn (:plumeria.acme/decide-fn opts))))
                     (catch Throwable e ((:stop h) 0) (throw e)))]
     (reset! status-box (:status task))
     (when (:problem stored)

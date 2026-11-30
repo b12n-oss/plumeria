@@ -251,6 +251,24 @@
             (finally (stop! s))))
         (finally ((:stop ca2)))))))
 
+(deftest task-survives-a-throwing-decide
+  (with-env [nil false]
+    (stored-cert! dir domains 0 90 (:directory ca))
+    (let [calls (atom 0)
+          s (start-server ca dir red-port
+                          {:plumeria.acme/backoff-fn (fn [_ _] 200)
+                           :plumeria.acme/decide-fn (fn [m] (if (= 1 (swap! calls inc))
+                                                              (throw (ex-info "boom" {}))
+                                                              (acme/decide m)))})]
+      (try
+        (is (wait-for #(seq (of-type (:events s) :acme-failed)) 5000))
+        (let [e (first (of-type (:events s) :acme-failed))]
+          (is (= :task (:step e)))
+          (is (str/includes? (get-in e [:problem "detail"]) "boom")))
+        (is (wait-for #(>= @calls 2) 5000) "the loop kept going after the throw")
+        (is (serving? (:h s) "a.example"))
+        (finally (stop! s))))))
+
 (deftest stop-during-wait-is-prompt
   (with-env [nil false]
     (stored-cert! dir domains 0 90 (:directory ca))
@@ -311,19 +329,19 @@
   (let [missing (fn [_] (throw (java.io.FileNotFoundException.
                                 "Could not locate jolt/crypto/keys.jolt (or .clj/.cljc) on the source roots")))
         e (try (http/run-server (fn [_] {:status 200})
-                                {:port 0 :tls {:acme {:domains domains :directory :staging :dir (tmp-dir)
+                                {:port 0 :tls {:acme {:domains domains :directory "https://127.0.0.1:1/dir" :dir (tmp-dir)
                                                       :agree-tos true}}
                                  :redirect-http {:port 0} :plumeria.acme/resolver missing})
                nil (catch Exception e e))]
     (is (some? e))
     (is (str/includes? (ex-message e) "jolt-lang/crypto"))
-    (is (str/includes? (ex-message e) "io.github.jolt-lang/crypto v0.5.0")))
+    (is (str/includes? (ex-message e) "jolt-lang/crypto {:git/url \"https://github.com/jolt-lang/crypto\" :git/tag \"v0.5.0\" :git/sha \"14626d0dd9638add6d3d906f4949bfdad1dca2e4\"}")))
   ;; as jolt reports it for a nested require: wrapped in a CompilerException
   (let [wrapped (fn [_] (throw (ex-info "Syntax error macroexpanding at (plumeria/acme/proto.clj:1:1)." {}
                                         (java.io.FileNotFoundException.
                                          "Could not locate jolt/crypto/keys.jolt (or .clj/.cljc) on the source roots"))))
         e (try (http/run-server (fn [_] {:status 200})
-                                {:port 0 :tls {:acme {:domains domains :directory :staging :dir (tmp-dir)
+                                {:port 0 :tls {:acme {:domains domains :directory "https://127.0.0.1:1/dir" :dir (tmp-dir)
                                                       :agree-tos true}}
                                  :redirect-http {:port 0} :plumeria.acme/resolver wrapped})
                nil (catch Exception e e))]
@@ -331,7 +349,7 @@
   ;; another missing namespace is not blamed on crypto
   (let [other (fn [_] (throw (java.io.FileNotFoundException. "Could not locate my/lib.jolt")))
         e (try (http/run-server (fn [_] {:status 200})
-                                {:port 0 :tls {:acme {:domains domains :directory :staging :dir (tmp-dir)
+                                {:port 0 :tls {:acme {:domains domains :directory "https://127.0.0.1:1/dir" :dir (tmp-dir)
                                                       :agree-tos true}}
                                  :redirect-http {:port 0} :plumeria.acme/resolver other})
                nil (catch Exception e e))]
@@ -348,7 +366,7 @@
 
 (defn- start-bad [dir p1 p2]
   (try (http/run-server (fn [_] {:status 200})
-                        {:port p1 :tls {:acme {:domains domains :directory :staging :dir dir :agree-tos true}}
+                        {:port p1 :tls {:acme {:domains domains :directory "https://127.0.0.1:1/dir" :dir dir :agree-tos true}}
                          :redirect-http {:port p2}})
        nil (catch Exception e e)))
 
@@ -383,7 +401,7 @@
   (let [pair {:cert (str fake/res "localhost-cert.pem") :key (str fake/res "localhost-key.pem")}
         e (try (http/run-server (fn [_] {:status 200})
                                 {:port 0 :tls {:certs [pair]
-                                               :acme {:domains domains :directory :staging :dir (tmp-dir) :agree-tos true}}
+                                               :acme {:domains domains :directory "https://127.0.0.1:1/dir" :dir (tmp-dir) :agree-tos true}}
                                  :redirect-http {:port 0}})
                nil (catch Exception e e))]
     (is (some? e))

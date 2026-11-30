@@ -75,11 +75,13 @@
 
 (defn start!
   "Starts the task: {:cfg :stored :tls tls-handle :challenges atom :on-error f}
-  (:plumeria.acme/backoff-fn replaces proto/backoff-ms, a test seam). Answers
+  (:plumeria.acme/backoff-fn replaces proto/backoff-ms and
+  :plumeria.acme/decide-fn replaces decide, both test seams). Answers
   {:stop (fn []) :status (fn [] {:not-after inst-or-nil :next-attempt inst
   :failures n :last-problem m-or-nil})}. :stop is safe to call twice."
   [{:keys [cfg stored tls challenges on-error] :as o}]
   (let [backoff-fn (get o :plumeria.acme/backoff-fn proto/backoff-ms)
+        decide*    (get o :plumeria.acme/decide-fn decide)
         dir        (:dir cfg)
         pool       (fib/pool {:name :plumeria-acme :size 1})
         stop-p     (promise)
@@ -98,12 +100,13 @@
                            c    (certs/str->certificate (:chain-pem res))
                            nb   (.getTime (certs/not-before c))
                            na   (.getTime (certs/not-after c))]
-                       (tls/install-pair! tls pair (conn/now-ms))
-                       (let [st {:next-attempt-ms 0 :failures 0}]
-                         (try (store/save-state! dir st) (catch Throwable _ nil))
-                         (swap! cur assoc :pair? true :reissue nil :not-before nb :not-after na
-                                :state st :last-problem nil))
-                       (emit! {:type :acme-issued :domains (:domains cfg) :not-after (Date. na)})))
+                       ;; false when the server is already stopped: nothing was installed
+                       (when (tls/install-pair! tls pair (conn/now-ms))
+                         (let [st {:next-attempt-ms 0 :failures 0}]
+                           (try (store/save-state! dir st) (catch Throwable _ nil))
+                           (swap! cur assoc :pair? true :reissue nil :not-before nb :not-after na
+                                  :state st :last-problem nil))
+                         (emit! {:type :acme-issued :domains (:domains cfg) :not-after (Date. na)}))))
         fail!      (fn [e]
                      (let [d        (ex-data e)
                            failures (get-in @cur [:state :failures] 1) ; reserved by reserve!
@@ -134,20 +137,36 @@
                        (catch Throwable e
                          (when-not (or (::stopped (ex-data e)) (stopped?))
                            (fail! e)))))
+        ;; one pass of the loop: true to go round again, false once stopped
+        step!      (fn []
+                     (let [c @cur
+                           d (decide* (assoc (select-keys c [:pair? :reissue :not-before :not-after :state])
+                                             :now-wall (wall) :jitter-ms (rand-int JITTER-MS)))]
+                       (if (:issue d)
+                         (do (swap! cur assoc :next-ms (wall))
+                             (attempt!)
+                             true)
+                         (do (swap! cur assoc :next-ms (+ (wall) (:wait-ms d)))
+                             (= ::timeout (deref stop-p (long (:wait-ms d)) ::timeout))))))
+        ;; a throw from decide or the bookkeeping is reported and waited out, so
+        ;; renewal never ends silently
+        unexpected! (fn [e]
+                      (let [retry (min MAX-RETRY-MS (backoff-fn 1 :error))
+                            ev    (assoc (failure-event e (:not-after @cur) retry) :step :task)]
+                        (swap! cur assoc :last-problem (:problem ev)
+                               :next-ms (+ (wall) retry))
+                        (emit! ev)
+                        (= ::timeout (deref stop-p (long retry) ::timeout))))
         run        (fn []
                      (try
                        (loop []
                          (when-not (stopped?)
-                           (let [c @cur
-                                 d (decide (assoc (select-keys c [:pair? :reissue :not-before :not-after :state])
-                                                  :now-wall (wall) :jitter-ms (rand-int JITTER-MS)))]
-                             (if (:issue d)
-                               (do (swap! cur assoc :next-ms (wall))
-                                   (attempt!)
-                                   (recur))
-                               (do (swap! cur assoc :next-ms (+ (wall) (:wait-ms d)))
-                                   (when (= ::timeout (deref stop-p (long (:wait-ms d)) ::timeout))
-                                     (recur)))))))
+                           (when (try (step!)
+                                      (catch Throwable e
+                                        (if (or (::stopped (ex-data e)) (stopped?))
+                                          false
+                                          (unexpected! e))))
+                             (recur))))
                        (finally (deliver done-p true))))]
     (fib/spawn run {:pool pool})
     {:stop   (fn []
