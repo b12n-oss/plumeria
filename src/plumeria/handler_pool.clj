@@ -76,3 +76,26 @@
   [pool f]
   (if pool (fib/spawn f {:pool pool}) (f))
   nil)
+
+(defn run-deadline
+  "(f) on a fiber of `pool` (the default carriers when nil), waiting for it
+  parked. The clock starts when the fiber starts running, so time queued on a
+  busy pool isn't counted. Answers {:value v}, rethrows what (f) threw within
+  `ms`, or answers ::timed-out after killing the fiber with an ex-info
+  (fib/kill!, which no catch can swallow; its finally blocks run). A fiber in
+  a blocking foreign call isn't stopped by the kill: when it later finishes
+  normally, `on-late` is called once with its value, on a fiber of its own.
+  It isn't called when the kill landed."
+  [pool f ms on-late]
+  (let [started (promise)
+        g       (fn [] (deliver started true) (f))
+        fiber   (if pool (fib/spawn g {:pool pool}) (fib/spawn g))]
+    @started
+    (let [r (fib/join fiber ms ::pending)]
+      (if (= ::pending r)
+        (do (fib/kill! fiber (ex-info "plumeria: handler exceeded :handler-ms" {:handler-ms ms}))
+            (fib/spawn (fn []
+                         (try (let [v (fib/join fiber)] (on-late v))
+                              (catch Throwable _ nil))))
+            ::timed-out)
+        {:value r}))))

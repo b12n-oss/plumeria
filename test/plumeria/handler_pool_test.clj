@@ -388,5 +388,64 @@
          (is (= :plumeria-handler (some-> @where fib/pool-name)) "the body ran on the pool")
          (finally ((:stop h))))))
 
+;; ---- A.2: run-deadline ------------------------------------------------------
+
+(defmacro with-pool [[sym n] & body]
+  `(let [~sym (fib/pool {:size ~n})]
+     (try ~@body (finally (fib/shutdown! ~sym)))))
+
+(deftest deadline-value-within
+  (with-pool [p 1]
+    (is (= {:value :ok} (hp/run-deadline p (fn [] :ok) 500 identity)))))
+
+(deftest deadline-rethrows-within
+  (with-pool [p 1]
+    (is (thrown-with-msg? Exception #"boom"
+                          (hp/run-deadline p (fn [] (throw (ex-info "boom" {}))) 500 identity)))))
+
+(deftest deadline-kills-a-sleeper
+  (with-pool [p 1]
+    (let [fin (atom false) t0 (System/currentTimeMillis)
+          r (hp/run-deadline p (fn [] (try (Thread/sleep 10000) (finally (reset! fin true)))) 100 identity)]
+      (is (= ::hp/timed-out r))
+      (is (< (ms-since t0) 500))
+      (is (wait-until #(deref fin) 200) "its finally ran"))))
+
+(deftest deadline-kills-a-catch-all-loop
+  (with-pool [p 1]
+    (is (= ::hp/timed-out
+           (hp/run-deadline p (fn [] (loop [] (try (Thread/sleep 20) (catch Throwable _)) (recur))) 100 identity)))
+    (let [t0 (System/currentTimeMillis)]
+      (is (= {:value :next} (hp/run-deadline p (fn [] :next) 500 identity)))
+      (is (< (ms-since t0) 200) "the pool carrier is free again"))))
+
+(deftest queue-wait-not-counted
+  (with-pool [p 1]
+    (let [first-r (promise)]
+      (fib/spawn (fn [] (deliver first-r (hp/run-deadline p (fn [] (Thread/sleep 300) :slow) 1000 identity))))
+      (Thread/sleep 10)
+      (is (= {:value :quick} (hp/run-deadline p (fn [] :quick) 200 identity))
+          "queued ~290 ms, longer than its 200 ms, and not killed")
+      (is (= {:value :slow} (deref first-r 2000 :none))))))
+
+(deftest deadline-race-answers-once
+  (with-pool [p 1]
+    (let [late (atom 0) values (atom 0) kills (atom 0) throws (atom 0)]
+      (dotimes [_ 200]
+        (try (let [r (hp/run-deadline p (fn [] (Thread/sleep 20) :done) 20 (fn [_] (swap! late inc)))]
+               (if (= ::hp/timed-out r) (swap! kills inc) (do (is (= :done (:value r))) (swap! values inc))))
+             (catch Throwable _ (swap! throws inc))))
+      (Thread/sleep 100)
+      (is (zero? @throws))
+      (is (= 200 (+ @values @kills)))
+      (is (<= @late @kills) "on-late only follows a timeout, and at most once each")
+      (is (<= (+ @values @kills) 200)))))
+
+(deftest deadline-nil-pool
+  (let [me (fib/current-fiber)
+        r (hp/run-deadline nil (fn [] (fib/current-fiber)) 500 identity)]
+    (is (some? (:value r)))
+    (is (not= me (:value r)))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.handler-pool-test)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
