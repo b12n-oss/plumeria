@@ -466,9 +466,60 @@
         e (try (tls/verified-client sock {:host "bad host" :ca-file ca-file :handshake-ms 300}) nil
                (catch Exception e e))]
     (is (some? e))
+    (is (str/starts-with? (ex-message e) "plumeria: TLS verification failed"))
+    (is (keyword? (:reason (ex-data e))))
     (is (= c0 (tls/live-ctx-count)))
     (is (= s0 (tls/open-ssl-count)))
-    (socket/close! sock) (socket/close! ss)))
+    (socket/close! sock)))
+
+(deftest verified-client-matches-an-ip-literal-against-ip-sans
+  (is (= "ping" (verified-attempt "localhost" "127.0.0.1")))
+  (is (= :verify (:reason (verified-attempt "localhost" "127.0.0.2")))))
+
+(defn- sni-sent-to-silent-server
+  "Connect verified-client to `host` on a server that records the ClientHello
+  and closes. Answers the SNI name the hello carried (nil when none)."
+  [host]
+  (let [ss (socket/listen! "127.0.0.1" 0)
+        res (fib/spawn (fn [] (when-let [s (socket/accept! ss)]
+                                (let [b (socket/read! s 2000)]
+                                  (socket/close! s)
+                                  (when (bytes? b) (tls/client-hello-sni b))))))
+        cl (client/connect "127.0.0.1" (socket/bound-port ss))]
+    (try (tls/verified-client cl {:host host :ca-file ca-file :handshake-ms 2000}) nil
+         (catch Exception _ nil))
+    (let [r (fib/join res)]
+      (socket/close! cl) (socket/close! ss)
+      r)))
+
+(deftest verified-client-sends-sni-only-for-a-name
+  (is (= "localhost" (sni-sent-to-silent-server "localhost")))
+  (is (nil? (sni-sent-to-silent-server "127.0.0.1"))))
+
+(deftest verified-client-handshake-failures-free-everything
+  (let [c0 (tls/live-ctx-count) s0 (tls/open-ssl-count)
+        ss (socket/listen! "127.0.0.1" 0)
+        sock (client/connect "127.0.0.1" (socket/bound-port ss))]
+    (testing "a :ca-file that does not exist"
+      (let [e (try (tls/verified-client sock {:host "localhost" :ca-file (str dir "no-such.pem")}) nil
+                   (catch Exception e e))]
+        (is (= :handshake (:reason (ex-data e))))))
+    (testing "a :ca-file that is not PEM"
+      (let [e (try (tls/verified-client sock {:host "localhost" :ca-file (str dir "README")}) nil
+                   (catch Exception e e))]
+        (is (= :handshake (:reason (ex-data e))))))
+    (socket/close! sock)
+    (testing "a server that closes right after accept"
+      (let [res (fib/spawn (fn [] (when-let [s (socket/accept! ss)] (socket/close! s))))
+            cl  (client/connect "127.0.0.1" (socket/bound-port ss))
+            e   (try (tls/verified-client cl {:host "localhost" :ca-file ca-file}) nil
+                     (catch Exception e e))]
+        (fib/join res)
+        (is (= :handshake (:reason (ex-data e))))
+        (socket/close! cl)))
+    (socket/close! ss)
+    (is (= c0 (tls/live-ctx-count)))
+    (is (= s0 (tls/open-ssl-count)))))
 
 ;; --- F.19: a registry that starts empty and takes an ACME pair ------------------
 
@@ -526,6 +577,21 @@
     (is (= (:cert (pair "b")) (:cert (first @(:registry h)))))
     (is (true? (:acme? (first @(:registry h)))))
     (is (= 1 (count @(:retired h))))
+    ((:stop h))
+    (is (= n0 (tls/live-ctx-count)))))
+
+(deftest install-pair-frees-retired-without-reload
+  (let [n0 (tls/live-ctx-count)
+        h  (acme-handle)
+        t  (conn/now-ms)]
+    (tls/install-pair! h (tls/load-pair (pair "a")) t)
+    (tls/install-pair! h (tls/load-pair (pair "b")) t)
+    (is (= 1 (count @(:retired h))))
+    (is (= (+ n0 2) (tls/live-ctx-count)))
+    ;; far past :handshake-ms, the next install frees the earlier retiree
+    (tls/install-pair! h (tls/load-pair (pair "a")) (+ t 100000))
+    (is (<= (count @(:retired h)) 1))
+    (is (= (+ n0 2) (tls/live-ctx-count)))
     ((:stop h))
     (is (= n0 (tls/live-ctx-count)))))
 

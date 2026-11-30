@@ -47,6 +47,8 @@
   (is (rejects? (dissoc example :directory) rd))
   (is (rejects? (assoc example :directory :other) rd))
   (is (rejects? (assoc example :directory "http://x/dir") rd))
+  (is (rejects? (assoc example :directory "https://") rd))
+  (is (rejects? (assoc example :directory "https:///dir") rd))
   (is (rejects? (assoc example :directory nil) rd))
   (is (rejects? (dissoc example :agree-tos) rd))
   (is (rejects? (assoc example :agree-tos "yes") rd))
@@ -110,7 +112,9 @@
     (is (= "ES256" (hget h "alg")))
     (is (= "n1" (hget h "nonce")))
     (is (= "https://ca/new-acct" (hget h "url")))
-    (is (= jw (into {} (map (fn [[k v]] [(keyword k) v])) (hget h "jwk"))))
+    ;; the decoded header's own string keys, not keywordized
+    (is (= #{"crv" "kty" "x" "y"} (set (keys (get h "jwk")))))
+    (is (= jw (into {} (map (fn [[k v]] [(keyword k) v])) (get h "jwk"))))
     (is (nil? (hget h "kid")))
     (is (true? (hget body "termsOfServiceAgreed")))
     (is (verifies? kp j))
@@ -129,6 +133,22 @@
   (let [kp (p/new-key)]
     (is (thrown? Exception (p/jws {:key (:private kp) :jwk nil :kid nil :nonce "n" :url "u" :payload nil})))
     (is (thrown? Exception (p/jws {:key (:private kp) :jwk (p/jwk (:public kp)) :kid "k" :nonce "n" :url "u" :payload nil})))))
+
+(deftest jws-needs-a-nonce-and-a-url
+  (let [kp (p/new-key)
+        base {:key (:private kp) :jwk (p/jwk (:public kp)) :kid nil :payload nil}
+        step #(try (p/jws (merge base %)) nil (catch Exception e (:acme/step (ex-data e))))]
+    (is (= :jws (step {:nonce nil :url "u"})))
+    (is (= :jws (step {:nonce "  " :url "u"})))
+    (is (= :jws (step {:nonce "n" :url nil})))
+    (is (= :jws (step {:nonce "n" :url ""})))
+    (is (nil? (step {:nonce "n" :url "u"})))))
+
+(deftest thumbprint-needs-keyword-members
+  (let [j (p/jwk (:public (p/new-key)))]
+    (is (string? (p/thumbprint j)))
+    (is (thrown? Exception (p/thumbprint {"kty" "EC" "crv" "P-256" "x" "a" "y" "b"})))
+    (is (thrown? Exception (p/thumbprint (dissoc j :y))))))
 
 (deftest no-key-in-jws
   (let [kp (p/new-key)

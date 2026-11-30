@@ -8,7 +8,7 @@
             [plumeria.tls :as tls]
             [jolt.fibers :as fib])
   (:import (java.io ByteArrayOutputStream)
-           (java.net Socket)))
+           (java.net InetSocketAddress Socket SocketTimeoutException)))
 
 (require 'jolt.socket)
 
@@ -38,12 +38,20 @@
                      (str/starts-with? target "?") (str "/" target)
                      :else target)})))
 
+(def ^:private token-re #"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+;; the client writes these itself, so a caller's copy would duplicate them
+(def ^:private client-owned #{"host" "content-length" "connection" "transfer-encoding"})
+
 (defn- check-headers! [headers]
   (doseq [[k v] headers]
-    (when-not (re-matches #"[!#$%&'*+.^_`|~0-9A-Za-z-]+" (str k))
+    (when-not (re-matches token-re (str k))
       (fail :url "bad header name" {}))
-    (when (re-find #"[\r\n\u0000]" (str v))
-      (fail :url "header value has CR, LF or NUL" {}))))
+    (when (contains? client-owned (str/lower-case (str k)))
+      (fail :url "header is set by the client" {:header (str k)}))
+    ;; every C0 control except HTAB, and DEL
+    (when (re-find #"[\u0000-\u0008\u000a-\u001f\u007f]" (str v))
+      (fail :url "header value has a control character" {}))))
 
 (defn- render-request [{:keys [method headers body]} {:keys [host port target]}]
   (check-headers! headers)
@@ -65,29 +73,34 @@
 
 (defn- write-with-deadline!
   "socket/write! with a deadline: a watchdog fiber closes the connection if
-  the write is still going after write-ms, which fails the write."
+  the write is still going after write-ms, which fails the write. Answers
+  true, false (the write failed) or :timeout (the watchdog ended it)."
   [c ^bytes bs]
   (let [done (atom false)
+        killed (atom false)
         limit (+ (conn/now-ms) write-ms)]
     (fib/spawn (fn []
                  (loop []
                    (when-not @done
                      (if (>= (conn/now-ms) limit)
-                       (socket/close! c)
+                       (do (reset! killed true) (socket/close! c))
                        (do (Thread/sleep 50) (recur)))))))
-    (try (socket/write! c bs)
+    (try (let [ok (socket/write! c bs)]
+           (if (and (not ok) @killed) :timeout ok))
          (finally (reset! done true)))))
 
 (defn- parse-head [^bytes head-bytes]
   (let [lines (str/split (String. head-bytes "ISO-8859-1") #"\r\n")
-        m (re-matches #"HTTP/1\.[01] (\d{3})(?: .*)?" (first lines))]
+        m (re-matches #"HTTP/1\.[01] (\d{3})(?: .*)?" (first lines))
+        header-re (re-pattern (str "(" (.pattern ^java.util.regex.Pattern token-re) "):(.*)"))]
     (when-not m (fail :bad-response "bad status line" {}))
     {:status (Long/parseLong (second m))
      :headers (reduce (fn [acc line]
-                        (let [i (str/index-of line ":")]
-                          (when-not (and i (pos? i)) (fail :bad-response "bad header line" {}))
-                          (let [k (str/lower-case (subs line 0 i))
-                                v (str/trim (subs line (inc i)))]
+                        (let [hm (re-matches header-re line)]
+                          ;; a name that is not a token (obs-fold included) is refused
+                          (when-not hm (fail :bad-response "bad header line" {}))
+                          (let [k (str/lower-case (second hm))
+                                v (str/trim (nth hm 2))]
                             (cond
                               (= k "link") (update acc k (fnil conj []) v)
                               (contains? acc k) acc
@@ -121,7 +134,7 @@
       (and te (str/includes? te "chunked"))
       (let [r (conn/read-chunked! rdr max-body)] (if (bytes? r) r (body-failure r)))
       cl
-      (let [n (try (Long/parseLong cl) (catch Exception _ -1))]
+      (let [n (try (if (re-matches #"\d+" cl) (Long/parseLong cl) -1) (catch Exception _ -1))]
         (when (neg? n) (fail :bad-response "bad content-length" {}))
         (if (zero? n) empty-body
             (let [r (conn/read-body! rdr n max-body)] (if (bytes? r) r (body-failure r)))))
@@ -133,10 +146,14 @@
   :headers {lower-name value} :body bytes}; a repeated header keeps its first
   value, except link, which is a vector of every value. :method is only
   :get, :head or :post, and a URL with a space or control character, a header
-  name that is not a token or a header value with CR, LF or NUL is refused
-  before anything is sent (reason :url). :timeout-ms (default 30000) is one
+  name that is not a token, a header value with a control character other than
+  HTAB, a Host, Content-Length, Connection or Transfer-Encoding header (the
+  client owns framing) or a :timeout-ms that is not a positive integer is
+  refused before anything is sent (reason :url). :timeout-ms (default 30000)
+  bounds the TCP connect (reason :timeout when it runs out) and is also one
   total deadline for the whole response, counted from the end of the write.
-  Throws ex-info
+  DNS resolution is not bounded by it. A write that outlives its own 10 s
+  deadline is reported :timeout. Throws ex-info
   \"plumeria: ACME request failed ...\" with {:acme/step :http :reason
   :url|:connect|:tls|:timeout|:closed|:bad-response}. The connection is closed
   and released on every path. Call it only on the :plumeria-acme pool."
@@ -146,20 +163,29 @@
         req (assoc req0 :method method)
         target (parse-url url)
         _ (check-headers! (:headers req))
-        sock (try (Socket. ^String (:host target) (int (:port target)))
-                  (catch Exception e
-                    (fail :connect "cannot connect" {:host (:host target) :port (:port target)
-                                                     :cause (.getMessage e)})))]
+        _ (when-not (or (nil? timeout-ms) (and (integer? timeout-ms) (pos? timeout-ms)))
+            (fail :url ":timeout-ms must be a positive integer" {}))
+        t (or timeout-ms default-timeout-ms)
+        sock (let [s (Socket.)]
+               (try (.connect s (InetSocketAddress. ^String (:host target) (int (:port target))) (int t))
+                    s
+                    (catch Exception e
+                      (try (.close s) (catch Exception _ nil))
+                      (fail (if (instance? SocketTimeoutException e) :timeout :connect)
+                            "cannot connect" {:host (:host target) :port (:port target)
+                                              :cause (.getMessage e)}))))]
     (let [c (try (tls/verified-client sock {:host (:host target) :ca-file ca-file})
-                 (catch Throwable e
+                 (catch Exception e
                    (socket/close! sock)
                    (fail :tls "TLS handshake or verification failed"
                          {:host (:host target) :cause (ex-message e)})))]
       (try
-        (when-not (write-with-deadline! c (render-request req target))
-          (fail :closed "write failed" {}))
-        (let [t (or timeout-ms default-timeout-ms)
-              now (conn/now-ms)
+        (let [w (write-with-deadline! c (render-request req target))]
+          (when-not (true? w)
+            (if (= w :timeout)
+              (fail :timeout "write timed out" {})
+              (fail :closed "write failed" {}))))
+        (let [now (conn/now-ms)
               ;; :started-at is preset, so the deadline is fixed at now + t
               rdr (conn/from-client c (atom {:idle-until (+ now t) :request-ms t :started-at now}))
               head (conn/read-head! rdr max-head)]

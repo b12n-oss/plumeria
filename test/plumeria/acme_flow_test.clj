@@ -30,7 +30,7 @@
   "Starts a fake CA with `script`, runs issue! for `domains` in a fresh (or
   given) dir. Answers {:result chain-map-or-nil :error ex-or-nil :ca ca :challenges atom :dir dir :before mtimes}."
   ([script] (run script {}))
-  ([script {:keys [dir attempts http-timeout-ms sleep now-wall prepare] :or {attempts 1}}]
+  ([script {:keys [dir attempts http-timeout-ms sleep now-wall prepare http tmp-prefix] :or {attempts 1}}]
    (let [challenges (atom {})
          ca (fake/start! {:script script
                           :validate (fn [token keyauth] (= keyauth (get @challenges token)))})
@@ -46,7 +46,9 @@
                      (try {:result (on-pool #(flow/issue! (cond-> {:cfg cfg :account acct :challenges challenges
                                                                     :sleep (or sleep (fn [_] nil))
                                                                     :now-wall (or now-wall (fn [] (System/currentTimeMillis)))}
-                                                             http-timeout-ms (assoc :http-timeout-ms http-timeout-ms))))}
+                                                             http-timeout-ms (assoc :http-timeout-ms http-timeout-ms)
+                                                             http (assoc :http http)
+                                                             tmp-prefix (assoc :tmp-prefix tmp-prefix))))}
                           (catch Exception e {:error e}))))
              rs (vec (repeatedly attempts one))]
          (merge (last rs) {:elapsed-ms (- (System/currentTimeMillis) t0) :ca ca :challenges challenges :dir dir :before before :all rs}))
@@ -126,18 +128,26 @@
     (is (empty? @challenges))
     (is (no-key? error))))
 
-(defn- chk-dirs []
-  (count (filter #(str/starts-with? % "plumeria-acme-chk")
+(defn- chk-dirs
+  "How many temp directories under java.io.tmpdir start with `prefix`."
+  [prefix]
+  (count (filter #(str/starts-with? % prefix)
                  (.list (File. (System/getProperty "java.io.tmpdir"))))))
 
 (deftest wrong-key-chain-is-rejected
-  (let [n0 (chk-dirs)
-        {:keys [error]} (run :wrong-key-chain)
+  (let [prefix (str "plumeria-flowtest-" (System/nanoTime) "-")
+        modes (atom [])
+        real store/write-atomic!
+        {:keys [error]} (with-redefs [store/write-atomic! (fn [dir name content opts]
+                                                            (when (= "key.pem" name) (swap! modes conj (:mode opts)))
+                                                            (real dir name content opts))]
+                          (run :wrong-key-chain {:tmp-prefix prefix}))
         d (ex-data error)]
     (is (= :certificate (:acme/step d)))
     (is (= :error (:acme/kind d)))
     (is (no-key? error))
-    (is (= n0 (chk-dirs)))))
+    (is (= ["rw-------"] @modes) "the temp key file is written 0600")
+    (is (zero? (chk-dirs prefix)) "its own temp directory is gone")))
 
 (deftest bad-nonce-is-retried
   (let [{:keys [result ca error]} (run :bad-nonce-once)]
@@ -162,11 +172,11 @@
     (is (no-key? error))))
 
 (deftest stalled-finalize-times-out
-  (let [{:keys [error challenges elapsed-ms]} (run :stall-finalize)
+  (let [{:keys [error challenges elapsed-ms]} (run :stall-finalize-short {:http-timeout-ms 1500})
         dt elapsed-ms]
     (is (= :finalize (:acme/step (ex-data error))))
     (is (= :error (:acme/kind (ex-data error))))
-    (is (< 29000 dt 35000) (str "elapsed " dt))
+    (is (< 1000 dt 4500) (str "elapsed " dt))
     (is (empty? @challenges))
     (is (no-key? error))))
 
@@ -189,6 +199,59 @@
     (is (= :error (:acme/kind d)))
     (is (= :order (:acme/step d)))
     (is (no-key? error))))
+
+(deftest dead-authorizations-fail-at-once
+  (doseq [st ["expired" "revoked" "deactivated"]
+          script [{:authz-status st} {:authz-status-after-challenge st}]]
+    (let [{:keys [sleeps] :as clk} (fake-clock)
+          {:keys [error challenges]} (run script clk)
+          d (ex-data error)]
+      (is (= :invalid (:acme/kind d)) (pr-str script))
+      (is (= :authorization (:acme/step d)))
+      (is (str/includes? (str (get-in d [:acme/problem "detail"])) st))
+      (is (empty? @sleeps) "no polling to the budget")
+      (is (empty? @challenges)))))
+
+(defn- head-nonces [ca]
+  (count (filter #(and (= :head (:method %)) (= "/nonce" (:uri %))) @(:requests ca))))
+
+(deftest a-missing-replay-nonce-is-refetched-once
+  (doseq [script [:no-nonce-once :blank-nonce-once]]
+    (let [{:keys [result error ca]} (run script)]
+      (is (nil? error) (str script " " (ex-data error)))
+      (is (some? result))
+      (is (= 2 (head-nonces ca)) (str script ": one refetch through newNonce")))))
+
+(deftest no-nonce-from-newnonce-either-fails-at-the-step-that-needed-it
+  (let [{:keys [error ca]} (run :no-nonce-from-account)
+        d (ex-data error)]
+    (is (= :order (:acme/step d)))
+    (is (= :error (:acme/kind d)))
+    (is (= 2 (head-nonces ca)) "one refetch, no more")
+    (is (no-key? error))))
+
+(deftest a-bare-429-is-rate-limited
+  (let [{:keys [error]} (run :rate-limited-plain)
+        d (ex-data error)]
+    (is (= :rate-limited (:acme/kind d)))
+    (is (nil? (:acme/retry-after-ms d)))
+    (is (= :order (:acme/step d)))))
+
+(deftest poll-requests-are-clamped-to-the-budget
+  (let [seen (atom [])
+        http (fn [req]
+               (when (and (= :post (:method req)) (str/includes? (:url req) "/authz/"))
+                 (swap! seen conj (:timeout-ms req)))
+               ((requiring-resolve 'plumeria.acme.http/request) req))
+        {:keys [sleeps] :as clk} (fake-clock)
+        {:keys [error]} (run :pending-forever (assoc clk :http http))]
+    (is (= :authorization (:acme/step (ex-data error))))
+    (is (str/includes? (str (get-in (ex-data error) [:acme/problem "detail"])) "last status: pending"))
+    (let [seen (remove nil? @seen)]   ; the first fetch of each authorization is not a poll
+      (is (seq seen))
+      (is (every? #(<= % 30000) seen))
+      (is (= 2000 (apply min seen)) "the last poll gets only what the budget has left"))
+    (is (= 120000 (reduce + @sleeps)))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.acme-flow-test)]
   (shutdown-agents)

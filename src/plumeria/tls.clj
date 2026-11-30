@@ -99,6 +99,8 @@
 (ffi/defcfn SSL-CTX-set-default-verify-paths "SSL_CTX_set_default_verify_paths" [:pointer] :int)
 (ffi/defcfn SSL-CTX-load-verify-locations "SSL_CTX_load_verify_locations" [:pointer :pointer :pointer] :int)
 (ffi/defcfn SSL-set1-host "SSL_set1_host" [:pointer :pointer] :int)
+(ffi/defcfn SSL-get0-param "SSL_get0_param" [:pointer] :pointer)
+(ffi/defcfn X509-VERIFY-PARAM-set1-ip-asc "X509_VERIFY_PARAM_set1_ip_asc" [:pointer :pointer] :int)
 (ffi/defcfn SSL-get-verify-result "SSL_get_verify_result" [:pointer] :int64)
 (ffi/defcfn ERR-clear-error "ERR_clear_error" [] :void)
 
@@ -484,6 +486,8 @@
   `:max-version` caps the protocol (e.g. 0x0302). Throws ex-info on failure."
   [sock {:keys [servername max-version]}]
   (let [ctx (SSL-CTX-new (TLS-client-method))]
+    (when (ffi/null? ctx)
+      (throw (ex-info "plumeria: SSL_CTX_new failed" {:reason :handshake})))
     (swap! ctx-count inc)
     (when max-version (SSL-CTX-ctrl ctx CTRL-SET-MAX-PROTO max-version ffi/null))
     (let [ssl (SSL-new ctx)]
@@ -496,10 +500,18 @@
               (throw (ex-info "plumeria: TLS client handshake failed" {:reason r})))
           c)))))
 
+(defn- ip-literal?
+  "Whether `host` is an IPv4 dotted quad or an IPv6 literal."
+  [host]
+  (boolean (or (re-matches #"\d{1,3}(\.\d{1,3}){3}" host)
+               (str/includes? host ":"))))
+
 (defn verified-client
   "A client TlsConn over connected socket `sock`, after a handshake whose
   server certificate was verified against the trust roots and checked to cover
-  `:host` (also sent as SNI). `:ca-file` is a PEM file of roots; nil uses the
+  `:host` (sent as SNI only when it is a name, not an IP literal). An IPv4/IPv6 literal `:host` is matched against
+  the certificate's IP subject alternative names, any other against its DNS
+  names. `:ca-file` is a PEM file of roots; nil uses the
   system store. `:handshake-ms` defaults to 10000. Throws ex-info
   \"plumeria: TLS verification failed ...\" with {:reason :handshake|:verify
   :verify-result n} (:verify when OpenSSL reported a certificate problem), and
@@ -509,6 +521,9 @@
     (throw (ex-info "plumeria: TLS verification failed: :host must be a non-blank string"
                     {:reason :handshake :host host})))
   (let [ctx (SSL-CTX-new (TLS-client-method))]
+    (when (ffi/null? ctx)
+      (throw (ex-info "plumeria: TLS verification failed: SSL_CTX_new"
+                      {:reason :handshake})))
     (swap! ctx-count inc)
     (let [ssl (try
                 (SSL-CTX-ctrl ctx CTRL-SET-MIN-PROTO TLS1-2 ffi/null)
@@ -525,10 +540,17 @@
                 (catch Throwable t (free-ctx! ctx) (throw t)))
           c (try
               (SSL-set-connect-state ssl)
-              (with-cstr host #(SSL-ctrl ssl CTRL-SET-TLSEXT-HOSTNAME 0 %))
-              ;; set1_host answers 0 on failure; without it any certificate
-              ;; that chains to the roots would pass, so fail closed.
-              (when-not (= 1 (with-cstr host #(SSL-set1-host ssl %)))
+              ;; RFC 6066: SNI carries a host name, never an IP literal
+              (when-not (ip-literal? host)
+                (with-cstr host #(SSL-ctrl ssl CTRL-SET-TLSEXT-HOSTNAME 0 %)))
+              ;; set1_host / set1_ip_asc answer 0 on failure; without the
+              ;; check any certificate that chains to the roots would pass,
+              ;; so fail closed. An IP literal is matched against the
+              ;; certificate's IP SANs, a name against its DNS names.
+              (when-not (= 1 (with-cstr host
+                               (if (ip-literal? host)
+                                 #(X509-VERIFY-PARAM-set1-ip-asc (SSL-get0-param ssl) %)
+                                 #(SSL-set1-host ssl %))))
                 (throw (ex-info (str "plumeria: TLS verification failed: cannot check host " (pr-str host))
                                 {:reason :handshake :host host})))
               (new-conn sock ssl {:client-ctx ctx})
@@ -648,7 +670,8 @@
         (if i
           (let [old (:ctx (nth @registry i))]
             (swap! registry assoc i np)
-            (retire! h old now))
+            (retire! h old now)
+            (free-retired! h now false))
           (swap! registry conj np))
         true))))
 

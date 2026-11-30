@@ -13,8 +13,9 @@
             [jolt.crypto.certificates :as certs]
             [jolt.crypto.x509 :as x509])
   (:import (java.io File)
-           (java.nio.file Files StandardCopyOption)
-           (java.nio.file.attribute FileAttribute PosixFilePermissions)))
+           (java.nio.channels FileChannel)
+           (java.nio.file Files LinkOption OpenOption StandardCopyOption StandardOpenOption)
+           (java.nio.file.attribute FileAttribute PosixFilePermission PosixFilePermissions)))
 
 (def ^:private no-attrs (make-array FileAttribute 0))
 
@@ -22,16 +23,30 @@
 
 (defn- path [^String dir ^String name] (.toPath (File. dir name)))
 
+(def ^:private other-bits
+  #{PosixFilePermission/GROUP_READ PosixFilePermission/GROUP_WRITE PosixFilePermission/GROUP_EXECUTE
+    PosixFilePermission/OTHERS_READ PosixFilePermission/OTHERS_WRITE PosixFilePermission/OTHERS_EXECUTE})
+
+(defn- no-links [] (make-array LinkOption 0))
+
+(defn- loose? [^String dir]
+  (boolean (some other-bits (Files/getPosixFilePermissions (.toPath (File. dir)) (no-links)))))
+
 (defn ensure-dir!
   "Creates `dir` with mode 0700 when it is missing, and gives a directory
   created in this call to the `{:uid :gid}` in `owner` when that is not nil.
-  An existing directory keeps its owner (writable-problem reports one the
-  process can't use). Answers nil."
+  An existing directory is never chmodded or chowned: writable-problem reports
+  one that is loose or not writable. Answers nil."
   [dir owner]
-  (let [f (File. ^String dir)]
-    (when-not (.exists f)
-      (Files/createDirectories (.toPath f) no-attrs)
-      (Files/setPosixFilePermissions (.toPath f) (perms "rwx------"))
+  (let [p (.toPath (File. ^String dir))]
+    (when-let [parent (.getParent (.toAbsolutePath p))]
+      (Files/createDirectories parent no-attrs))
+    ;; createDirectory, not createDirectories: it fails for an existing
+    ;; directory (or a symlink to one) that appeared since any check, and only
+    ;; a directory this call created is chmodded and chowned
+    (when (try (Files/createDirectory p no-attrs) true
+               (catch java.nio.file.FileAlreadyExistsException _ false))
+      (Files/setPosixFilePermissions p (perms "rwx------"))
       (when owner (priv/chown! dir (:uid owner) (:gid owner))))
     nil))
 
@@ -43,25 +58,45 @@
     (cond
       (not (.isDirectory f)) (str dir " is not a directory")
       (not (and (.canWrite f) (.canExecute f)))
-      (str dir " is not writable by uid " (:euid (priv/current-ids)))
+      (str dir " is not writable by uid " (:euid (priv/current-ids))
+           ": make it writable by that user")
+      (loose? dir) (str dir " is readable by others (group or other permission bits are set): run chmod 700 " dir)
       :else
       (some (fn [n] (let [k (File. f ^String n)]
                       (when (and (.exists k) (not (.canRead k)))
                         (str (.getPath k) " is not readable"))))
             ["account.key" "cert.key"]))))
 
+(defn- fsync-file!
+  "Writes `bytes` to the existing file `p`, then forces it to disk through a
+  FileChannel (jolt's FileChannel has no ByteBuffer write)."
+  [p ^bytes bytes]
+  (Files/write p bytes (make-array OpenOption 0))
+  (with-open [ch (FileChannel/open p (into-array OpenOption [StandardOpenOption/WRITE]))]
+    (.force ch true)))
+
+(defn- fsync-dir!
+  "Forces a directory entry (the rename) to disk. A platform that can't open a
+  directory for reading skips it: the rename has happened either way."
+  [^String dir]
+  (try (with-open [ch (FileChannel/open (.toPath (File. dir)) (into-array OpenOption [StandardOpenOption/READ]))]
+         (.force ch true))
+       (catch Throwable _ nil)))
+
 (defn write-atomic!
   "Writes `content` to `dir/name` through a temporary file in `dir` whose mode
   (`:mode`, \"rw-------\" or \"rw-r--r--\") is set before the content goes in,
-  then an atomic rename over the target."
+  forces the file to disk, renames it atomically over the target, then forces
+  the directory."
   [dir name ^String content {:keys [mode]}]
   (let [tmp (Files/createTempFile (.toPath (File. ^String dir)) ".tmp-" ".part" no-attrs)]
     (try
       (Files/setPosixFilePermissions tmp (perms mode))
-      (Files/write tmp (.getBytes content "UTF-8") (make-array java.nio.file.OpenOption 0))
+      (fsync-file! tmp (.getBytes content "UTF-8"))
       (Files/move tmp (path dir name)
                   (into-array java.nio.file.CopyOption
                               [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
+      (fsync-dir! dir)
       (catch Throwable t
         (Files/deleteIfExists tmp)
         (throw t)))
@@ -83,18 +118,25 @@
 (defn- file-names [base]
   {:key (str base ".key") :pub (str base ".pub") :edn (str base ".edn")})
 
-(defn- cant-read [dir name]
-  (ex-info (str "plumeria: :acme can't read " (.getPath (File. ^String dir ^String name))) {:file name}))
+(defn- cant-read
+  ([dir name] (cant-read dir name nil))
+  ([dir name cause]
+   (ex-info (str "plumeria: :acme can't read " (.getPath (File. ^String dir ^String name)))
+            {:file name} cause)))
 
 (defn- load-account [dir directory fns]
   (let [meta (read-edn dir (:edn fns))]
     (when (or (= :corrupt meta) (and (some? meta) (not (map? meta))))
       (throw (cant-read dir (:edn fns))))
+    (when (and (map? meta) (not= directory (:directory meta)))
+      (throw (ex-info (str "plumeria: :acme " (:edn fns) " belongs to another directory (" (:directory meta)
+                           "), not " directory)
+                      {:file (:edn fns)})))
     (try
       {:private (keys/str->private-key (slurp (File. ^String dir ^String (:key fns))))
        :public (keys/str->public-key (slurp (File. ^String dir ^String (:pub fns))))
        :url (:url meta) :dir dir :directory directory :files fns}
-      (catch Throwable _ (throw (cant-read dir (:key fns)))))))
+      (catch Throwable t (throw (cant-read dir (:key fns) t))))))
 
 (defn account
   "The ACME account for CA `directory` (a URL) as `{:private :public :url
@@ -148,7 +190,8 @@
       (let [loaded (try (tls/load-pair {:cert cert :key key}) (catch Throwable _ nil))
             c (when loaded
                 (try (certs/str->certificate (slurp (File. ^String cert))) (catch Throwable _ nil)))]
-        (cond
+        (try
+         (cond
           (nil? c)
           (do (when loaded (tls/free-ctx! (:ctx loaded)))
               {:pair nil :problem :bad-pair})
@@ -166,7 +209,11 @@
                  :reissue (cond
                             (not (every? #(tls/cert-matches? (:ctx loaded) %) (:domains cfg))) :names
                             (not (map? meta)) :unknown-directory
-                            (not= (:directory cfg) (:directory meta)) :directory)}))))))))
+                            (not= (:directory cfg) (:directory meta)) :directory)}))))
+         (catch Throwable t
+           ;; a throw after load-pair must not leak the context
+           (when loaded (tls/free-ctx! (:ctx loaded)))
+           (throw t)))))))
 
 ;; ---- state ----
 
