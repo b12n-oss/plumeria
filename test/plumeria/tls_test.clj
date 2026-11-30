@@ -444,6 +444,32 @@
     (is (= c0 (tls/live-ctx-count)))
     (is (= s0 (tls/open-ssl-count)))))
 
+(deftest verified-client-rejects-a-bad-host-and-frees
+  (let [c0 (tls/live-ctx-count) s0 (tls/open-ssl-count)
+        ss (socket/listen! "127.0.0.1" 0)
+        sock (client/connect "127.0.0.1" (socket/bound-port ss))]
+    (doseq [h [nil "" "  " 42]]
+      (let [e (try (tls/verified-client sock {:host h :ca-file ca-file}) nil
+                   (catch Exception e e))]
+        (is (some? e) (pr-str h))
+        (is (str/starts-with? (ex-message e) "plumeria: TLS verification failed"))))
+    (is (= c0 (tls/live-ctx-count)))
+    (is (= s0 (tls/open-ssl-count)))
+    (socket/close! sock) (socket/close! ss)))
+
+(deftest verified-client-with-an-odd-host-throws-and-frees
+  ;; OpenSSL 3 accepts a space in set1_host, so this runs the handshake against
+  ;; a silent peer; the SSL_set1_host == 0 branch has no input that reaches it
+  (let [c0 (tls/live-ctx-count) s0 (tls/open-ssl-count)
+        ss (socket/listen! "127.0.0.1" 0)
+        sock (client/connect "127.0.0.1" (socket/bound-port ss))
+        e (try (tls/verified-client sock {:host "bad host" :ca-file ca-file :handshake-ms 300}) nil
+               (catch Exception e e))]
+    (is (some? e))
+    (is (= c0 (tls/live-ctx-count)))
+    (is (= s0 (tls/open-ssl-count)))
+    (socket/close! sock) (socket/close! ss)))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.tls-test)]
   (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))
