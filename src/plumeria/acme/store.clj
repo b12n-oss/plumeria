@@ -23,14 +23,16 @@
 (defn- path [^String dir ^String name] (.toPath (File. dir name)))
 
 (defn ensure-dir!
-  "Creates `dir` with mode 0700 when it is missing, and gives it to the
-  `{:uid :gid}` in `owner` when that is not nil. Answers nil."
+  "Creates `dir` with mode 0700 when it is missing, and gives a directory
+  created in this call to the `{:uid :gid}` in `owner` when that is not nil.
+  An existing directory keeps its owner (writable-problem reports one the
+  process can't use). Answers nil."
   [dir owner]
   (let [f (File. ^String dir)]
     (when-not (.exists f)
       (Files/createDirectories (.toPath f) no-attrs)
-      (Files/setPosixFilePermissions (.toPath f) (perms "rwx------")))
-    (when owner (priv/chown! dir (:uid owner) (:gid owner)))
+      (Files/setPosixFilePermissions (.toPath f) (perms "rwx------"))
+      (when owner (priv/chown! dir (:uid owner) (:gid owner))))
     nil))
 
 (defn writable-problem

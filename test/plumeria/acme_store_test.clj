@@ -166,6 +166,19 @@
     (is (= "rwx------" (perms dir)))
     (is (nil? (store/ensure-dir! dir nil)))))
 
+(deftest ensure-dir-chowns-only-a-directory-it-creates
+  (let [dir (str (tmp-dir) "/b")
+        ids (priv/current-ids)
+        owner {:uid (:uid ids) :gid (:gid ids)}
+        calls (atom [])]
+    (with-redefs [priv/chown! (fn [p u g] (swap! calls conj [p u g]))]
+      (store/ensure-dir! dir owner)
+      (is (= [[dir (:uid ids) (:gid ids)]] @calls) "a new directory is given to the owner")
+      (store/ensure-dir! dir owner)
+      (is (= 1 (count @calls)) "an existing directory is left alone")
+      (store/ensure-dir! (tmp-dir) owner)
+      (is (= 1 (count @calls)) "so is an existing one made elsewhere"))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.acme-store-test)]
   (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))

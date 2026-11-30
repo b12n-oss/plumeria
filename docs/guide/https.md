@@ -181,9 +181,10 @@ reissue, and the staging certificate keeps serving until the real one is in.
 ### With `:run-as`
 
 Every port binds as root, then the process drops to the target user, and only
-then does the ACME task start. The directory is created as root and handed to
-that user, so the dropped process can write it. If it can't, startup fails
-with a message naming the directory. Keys never leave a 0600 file inside a
+then does the ACME task start. A missing directory is created as root and handed to
+that user, so the dropped process can write it. One that already exists keeps
+its owner and must already be writable by that user. If the process can't write
+it, startup fails with a message naming the directory. Keys never leave a 0600 file inside a
 0700 directory, and no private key appears in a log line or an `:on-error`
 event.
 
