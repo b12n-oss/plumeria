@@ -48,6 +48,7 @@ event map to `:on-error`:
 | `:accept-failed` | an accept failed and the loop is backing off |
 | `:connection-threw` | something unexpected ended a connection's loop |
 | `:async-timeout` | an async handler didn't answer within `:async-timeout-ms` |
+| `:handler-timeout` | a sync handler ran past `:handler-ms` and was killed; the client got a `503`. Has `:request` and `:handler-ms` |
 | `:websocket-threw` | a websocket listener callback threw |
 | `:tls-handshake-failed`, `:tls-reload-failed`, `:tls-reload-disabled` | see [https.md](https.md) |
 | `:acme-issued` | a certificate was issued and is now serving; has `:domains` and `:not-after` |
@@ -75,6 +76,7 @@ Events carry `:throwable`, `:request`, `:file`, `:header`, `:remote-addr` or
 can hold anything. Malformed requests, size limits, timeouts and peers that
 hang up are routine, so they aren't reported.
 
-The default, `plumeria.core/default-on-error`, prints one line to stderr, and
+The default, `plumeria.core/default-on-error`, prints one line to stderr (a
+`:handler-timeout` line ends with ` after N ms`), and
 `(fn [_])` turns reporting off. The hook runs on the connection's fiber, so it
 must not block, and a hook that throws is ignored.

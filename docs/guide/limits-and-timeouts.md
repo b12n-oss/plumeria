@@ -13,6 +13,7 @@ Every option here goes in the map that `run-server` and `http-listen` take.
 | `:write-ms` | 30000 | each 64 KB slice of a write must finish within this |
 | `:max-connections` | 1024 | past it a new connection gets `503` and is closed |
 | `:drain-ms` | 10000 | how long the stop fn lets in-flight requests finish |
+| `:handler-ms` | nil (off) | a sync handler running longer than this is killed and the client gets `503` |
 
 ## Two clocks per request
 
@@ -36,6 +37,63 @@ A write to a client that stopped reading gives up after `:write-ms` without
 progress and closes the connection. The clock is per 64 KB slice, so a slow
 but healthy client fetching a large body isn't cut off: `:write-ms` bounds
 progress, not length.
+
+## Handler deadlines
+
+A sync handler has no time limit by default, so one that never returns holds
+its connection, and its carrier or handler-pool slot, until the client gives
+up. `:handler-ms n` puts a limit on it. A handler that hasn't returned its
+response `n` ms after it started running is killed, the client gets `503`
+with the body `handler timed out` and `Connection: close`, and the connection
+closes.
+
+```clojure
+(http/run-server app {:port 18090 :handler-ms 5000})
+```
+
+The value is nil or a positive integer, and anything else throws `ex-info`
+before anything binds. So does `:handler-ms` together with `:async? true`,
+because an async handler can hand `respond` to any fiber and killing the one
+that called it stops nothing. Async handlers keep `:async-timeout-ms`.
+
+What the clock covers:
+
+- The handler from its start to its return or throw, middleware included.
+- Reading a `:stream-body` request body, since the handler does that while it
+  runs. For large uploads, set `:handler-ms` to cover the longest one, or leave
+  it off.
+- Not the time a request waits for a free slot on a busy `:handler-pool`. The
+  clock starts when the handler begins running, so a saturated pool doesn't
+  turn healthy requests into `503`s.
+- Not the response body. A `:stream` fn, an `InputStream` or a seq is produced
+  after the handler returns and stays bounded by `:write-ms` per slice.
+
+The kill can't be caught. A `catch` clause, even `catch Throwable`, never sees
+it, so a handler can't swallow it and carry on, but its `finally` blocks and
+`with-open` forms run on the way out. A handler parked in a sleep, a channel,
+a socket read or a deref dies at once, and a busy loop dies within a
+preemption quantum. On a handler pool the slot is free again right away.
+
+A handler inside a blocking C call is the exception. A call bound with
+`{:blocking true}` can't be interrupted, so the handler keeps running until
+the call returns (about 1.3 s after the kill, for a 1.5 s `usleep` in the
+tests). Plumeria still answers `503` at the deadline and stops waiting. When
+the call returns, the handler's result is thrown away, and if it is a response
+whose body needs closing, such as an `InputStream`, the body is closed. Put
+handlers that call into C on a [handler pool](handlers.md#handler-pools), so
+a stuck call holds only a pool carrier.
+
+A killed request is reported to `:on-error` as `:handler-timeout` (see
+[logging.md](logging.md#errors)), and a streamed request body is not drained,
+since the connection closes. Stopping the server is unchanged: the drain
+closes sockets, and a handler still running is killed only by its own
+deadline.
+
+With `:handler-ms` on, each request's handler runs on a fiber of its own (on
+the handler pool when `:handler-pool` picks the request) and the connection
+fiber joins it with the timeout. That costs one spawn and one join per
+request, measured in [performance.md](performance.md).
+With it off there is a nil check and nothing else.
 
 ## Request framing
 
