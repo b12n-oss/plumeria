@@ -120,7 +120,7 @@
 (def ^:private dns-name-re
   #"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
 
-(defn- dns-name? [d]
+(defn dns-name? [d]
   (and (string? d) (<= (count d) 253) (some? (re-matches dns-name-re d))))
 
 (defn csr-der
