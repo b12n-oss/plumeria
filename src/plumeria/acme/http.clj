@@ -71,20 +71,25 @@
         out)
       hb)))
 
+(defn- watchdog!
+  "A fiber that closes `c` once `limit` (conn/now-ms) passes, unless `done`
+  is set first; sets `killed` when it closes."
+  [c limit done killed]
+  (fib/spawn (fn []
+               (loop []
+                 (cond
+                   @done nil
+                   (>= (conn/now-ms) limit) (do (reset! killed true) (socket/close! c))
+                   :else (do (Thread/sleep 50) (recur)))))))
+
 (defn- write-with-deadline!
   "socket/write! with a deadline: a watchdog fiber closes the connection if
   the write is still going after write-ms, which fails the write. Answers
   true, false (the write failed) or :timeout (the watchdog ended it)."
   [c ^bytes bs]
   (let [done (atom false)
-        killed (atom false)
-        limit (+ (conn/now-ms) write-ms)]
-    (fib/spawn (fn []
-                 (loop []
-                   (when-not @done
-                     (if (>= (conn/now-ms) limit)
-                       (do (reset! killed true) (socket/close! c))
-                       (do (Thread/sleep 50) (recur)))))))
+        killed (atom false)]
+    (watchdog! c (+ (conn/now-ms) write-ms) done killed)
     (try (let [ok (socket/write! c bs)]
            (if (and (not ok) @killed) :timeout ok))
          (finally (reset! done true)))))
@@ -126,19 +131,78 @@
 
 (def ^:private empty-body (byte-array 0))
 
+(defn- bytes-or-fail [r]
+  (if (bytes? r) r (body-failure r)))
+
+(defn- no-body? [method status]
+  (or (= method :head) (= status 204) (= status 304) (<= 100 status 199)))
+
+(defn- content-length-body! [rdr cl]
+  (let [n (try (if (re-matches #"\d+" cl) (Long/parseLong cl) -1) (catch Exception _ -1))]
+    (when (neg? n) (fail :bad-response "bad content-length" {}))
+    (if (zero? n)
+      empty-body
+      (bytes-or-fail (conn/read-body! rdr n max-body)))))
+
 (defn- read-body! [rdr method {:keys [status headers]}]
   (let [te (some-> (get headers "transfer-encoding") str/lower-case)
         cl (get headers "content-length")]
     (cond
-      (or (= method :head) (= status 204) (= status 304) (<= 100 status 199)) empty-body
-      (and te (str/includes? te "chunked"))
-      (let [r (conn/read-chunked! rdr max-body)] (if (bytes? r) r (body-failure r)))
-      cl
-      (let [n (try (if (re-matches #"\d+" cl) (Long/parseLong cl) -1) (catch Exception _ -1))]
-        (when (neg? n) (fail :bad-response "bad content-length" {}))
-        (if (zero? n) empty-body
-            (let [r (conn/read-body! rdr n max-body)] (if (bytes? r) r (body-failure r)))))
+      (no-body? method status) empty-body
+      (and te (str/includes? te "chunked")) (bytes-or-fail (conn/read-chunked! rdr max-body))
+      cl (content-length-body! rdr cl)
       :else (read-to-eof! rdr))))
+
+(defn- connect!
+  "A connected Socket to the target within `t` ms, or a :connect/:timeout failure."
+  [{:keys [host port]} t]
+  (let [s (Socket.)]
+    (try (.connect s (InetSocketAddress. ^String host (int port)) (int t))
+         s
+         (catch Exception e
+           (try (.close s) (catch Exception _ nil))
+           (fail (if (instance? SocketTimeoutException e) :timeout :connect)
+                 "cannot connect" {:host host :port port :cause (.getMessage e)})))))
+
+(defn- tls-client!
+  "The verified TLS client over `sock`; closes `sock` and fails :tls otherwise."
+  [sock {:keys [host]} ca-file]
+  (try (tls/verified-client sock {:host host :ca-file ca-file})
+       (catch Exception e
+         (socket/close! sock)
+         (fail :tls "TLS handshake or verification failed"
+               {:host host :cause (ex-message e)}))))
+
+(defn- validate-request
+  "The request with a keyword :method; fails :url before anything is sent."
+  [{:keys [method timeout-ms] :as req0}]
+  (let [method (if (keyword? method) method (some-> method name keyword))]
+    (when-not (methods-allowed method) (fail :url "method must be :get, :head or :post" {}))
+    (parse-url (:url req0))
+    (check-headers! (:headers req0))
+    (when-not (or (nil? timeout-ms) (and (integer? timeout-ms) (pos? timeout-ms)))
+      (fail :url ":timeout-ms must be a positive integer" {}))
+    (assoc req0 :method method)))
+
+(defn- send-request! [c req target]
+  (let [w (write-with-deadline! c (render-request req target))]
+    (when-not (true? w)
+      (if (= w :timeout)
+        (fail :timeout "write timed out" {})
+        (fail :closed "write failed" {})))))
+
+(defn- read-response! [c method t]
+  (let [now (conn/now-ms)
+        ;; :started-at is preset, so the deadline is fixed at now + t
+        rdr (conn/from-client c (atom {:idle-until (+ now t) :request-ms t :started-at now}))
+        head (conn/read-head! rdr max-head)]
+    (when-not (bytes? head)
+      (case head
+        :eof (fail :closed "connection closed before a response" {})
+        :timeout (fail :timeout "read timed out" {})
+        (fail :bad-response "bad response head" {})))
+    (let [resp (parse-head head)]
+      (assoc resp :body (read-body! rdr method resp)))))
 
 (defn request
   "One HTTPS request: {:method :get|:head|:post :url \"https://h[:p]/path?q\"
@@ -157,45 +221,14 @@
   \"plumeria: ACME request failed ...\" with {:acme/step :http :reason
   :url|:connect|:tls|:timeout|:closed|:bad-response}. The connection is closed
   and released on every path. Call it only on the :plumeria-acme pool."
-  [{:keys [method url ca-file timeout-ms] :as req0}]
-  (let [method (if (keyword? method) method (some-> method name keyword))
-        _ (when-not (methods-allowed method) (fail :url "method must be :get, :head or :post" {}))
-        req (assoc req0 :method method)
-        target (parse-url url)
-        _ (check-headers! (:headers req))
-        _ (when-not (or (nil? timeout-ms) (and (integer? timeout-ms) (pos? timeout-ms)))
-            (fail :url ":timeout-ms must be a positive integer" {}))
-        t (or timeout-ms default-timeout-ms)
-        sock (let [s (Socket.)]
-               (try (.connect s (InetSocketAddress. ^String (:host target) (int (:port target))) (int t))
-                    s
-                    (catch Exception e
-                      (try (.close s) (catch Exception _ nil))
-                      (fail (if (instance? SocketTimeoutException e) :timeout :connect)
-                            "cannot connect" {:host (:host target) :port (:port target)
-                                              :cause (.getMessage e)}))))
-        c (try (tls/verified-client sock {:host (:host target) :ca-file ca-file})
-               (catch Exception e
-                 (socket/close! sock)
-                 (fail :tls "TLS handshake or verification failed"
-                       {:host (:host target) :cause (ex-message e)})))]
+  [req0]
+  (let [req (validate-request req0)
+        target (parse-url (:url req))
+        t (or (:timeout-ms req) default-timeout-ms)
+        c (tls-client! (connect! target t) target (:ca-file req))]
     (try
-      (let [w (write-with-deadline! c (render-request req target))]
-        (when-not (true? w)
-          (if (= w :timeout)
-            (fail :timeout "write timed out" {})
-            (fail :closed "write failed" {}))))
-      (let [now (conn/now-ms)
-            ;; :started-at is preset, so the deadline is fixed at now + t
-            rdr (conn/from-client c (atom {:idle-until (+ now t) :request-ms t :started-at now}))
-            head (conn/read-head! rdr max-head)]
-        (when-not (bytes? head)
-          (case head
-            :eof (fail :closed "connection closed before a response" {})
-            :timeout (fail :timeout "read timed out" {})
-            (fail :bad-response "bad response head" {})))
-        (let [resp (parse-head head)]
-          (assoc resp :body (read-body! rdr method resp))))
+      (send-request! c req target)
+      (read-response! c (:method req) t)
       (finally
         (socket/close! c)
         (socket/release! c)))))

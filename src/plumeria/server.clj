@@ -56,20 +56,23 @@
 ;; unexpected throw) reach (:on-error opts) as one event map. Malformed
 ;; requests, size limits, timeouts and closed peers are routine and stay out.
 
-(defn- error-suffixes
-  "The text each event field adds to the line, in print order; nil for a
-  field the event lacks."
-  [{:keys [request header file files remote-addr backoff-ms step problem
-           not-after retry-in-ms hint domains reason handler-ms throwable]}]
+(defn- connection-suffixes
+  "The text the request and connection fields add to the line, in print
+  order; nil for a field the event lacks."
+  [{:keys [request header file files remote-addr backoff-ms]}]
   [(when request
      (str " " (str/upper-case (name (:request-method request))) " " (:uri request)))
    (when header (str " header " header))
    (when file (str " file " file))
    (when (seq files) (str " files " (str/join " " files)))
    (when remote-addr (str " from " remote-addr))
-   (when backoff-ms (str " backoff " backoff-ms " ms"))
-   ;; ACME events (F.19)
-   (when (seq domains) (str " " (str/join "," domains)))
+   (when backoff-ms (str " backoff " backoff-ms " ms"))])
+
+(defn- acme-suffixes
+  "The text the ACME and failure fields add to the line, in print order; nil
+  for a field the event lacks (F.19)."
+  [{:keys [step problem not-after retry-in-ms hint domains reason handler-ms throwable]}]
+  [(when (seq domains) (str " " (str/join "," domains)))
    (when reason (str " " (name reason)))
    (when handler-ms (str " after " handler-ms " ms"))
    (when step (str " " (name step)))
@@ -79,6 +82,9 @@
    (when hint (str ", " hint))
    (when throwable
      (str ": " (.getName (class throwable)) ": " (.getMessage ^Throwable throwable)))])
+
+(defn- error-suffixes [event]
+  (concat (connection-suffixes event) (acme-suffixes event)))
 
 (defn default-on-error
   "The :on-error default: one line on *err* per event, such as
