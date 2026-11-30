@@ -6,7 +6,7 @@
   plus :body for request); the socket-derived keys are added by plumeria.connection."
   (:require [clojure.string :as str]))
 
-(declare analyze)   ; the one pass over the head (P.3, P.5), below
+(declare analyze)   ; the one pass over the head, below
 
 (defn tchar?
   "RFC-7230 §3.2.6 token char: ALPHA / DIGIT / one of !#$%&'*+-.^_`|~. By code
@@ -27,7 +27,7 @@
        (loop [i b]
          (or (= i e)
              ;; a-z first, inline: most name chars are, and the call to
-             ;; tchar? cost more than the test (P.5)
+             ;; tchar? cost more than the test
              (let [c (int (.charAt s i))]
                (and (or (<= 97 c 122) (tchar? c)) (recur (inc i))))))))
 
@@ -86,7 +86,7 @@
   path becoming \"/\" (for origin-form too: \"?x\" gives [\"/\" \"x\"])."
   [target]
   (let [^String target target
-        ;; regionMatches costs ~0.3 us and allocates in jolt (P.5), so only a
+        ;; regionMatches costs ~0.3 us and allocates in jolt, so only a
         ;; target that starts with h or H is tested for the absolute form
         h?     (and (pos? (.length target))
                     (let [c (int (.charAt target 0))] (or (= c 104) (= c 72))))
@@ -116,7 +116,7 @@
       (str/blank? h) "localhost"
       (str/starts-with? h "[") (if-let [i (str/index-of h "]")] (subs h 0 (inc i)) h)
       ;; drop a trailing :digits (the old `:[0-9]*$`), by index: the regex
-      ;; allocated 1.4 KB per request (P.5)
+      ;; allocated 1.4 KB per request
       :else (let [^String h h
                   i (.lastIndexOf h ":")]
               (if (and (>= i 0)
@@ -136,7 +136,7 @@
   on its first colon (the value OWS-trimmed, see analyze), and
   repeated header lines join with \",\" in arrival order. Malformed header lines
   (a non-tchar char in the field-name, an empty name, or no colon) are dropped
-  from the map — frame-body is the layer that rejects them with 400."
+  from the map, and frame-body is the layer that rejects them with 400."
   [head]
   (:request (analyze head)))
 
@@ -162,12 +162,12 @@
 
 (defn- bare-eol?
   "True if head string `s` contains a bare CR (a CR not immediately followed by
-  LF) or a bare LF (an LF not part of a CRLF pair) — a line-terminator smuggling
+  LF) or a bare LF (an LF not part of a CRLF pair): a line-terminator smuggling
   vector (RFC 9112 §2.2). One O(n) pass: CRLF pairs are skipped, so any CR without
   a following LF, or any LF reached directly, is bare."
   [^String s]
   ;; jumps between CRs and LFs with indexOf instead of reading every char
-  ;; (P.5): a CR must be followed by an LF, and the first LF from a position
+  ;;: a CR must be followed by an LF, and the first LF from a position
   ;; must be the one right after the first CR
   (loop [i 0]
     (let [cr (.indexOf s (int 13) (int i))
@@ -211,7 +211,7 @@
   HTTP/1.0 and HTTP/1.1) -> {:reject 505}; any well-formed
   Transfer-Encoding header -> frame-chunked's table ({:chunked true}, or a 400 or
   501 reject); two or
-  more Content-Length headers -> {:reject 400} (duplicate — a smuggling vector); a
+  more Content-Length headers -> {:reject 400} (a duplicate is a smuggling vector); a
   single Content-Length that isn't a non-negative integer -> {:reject 400}; no
   Content-Length -> {:length 0}. Scans the RAW head lines (not the deduped headers
   map) so it can see duplicates."
@@ -219,9 +219,9 @@
   (:framing (analyze head)))
 
 
-;; ---- one pass over the head (P.3, P.5) ------------------------------------
+;; ---- one pass over the head -----------------------------------------------
 ;; parse-head, frame-body and connection-tokens are views of analyze, which
-;; walks the head once by index. P.5: it used to split the head with a regex,
+;; walks the head once by index. It used to split the head with a regex,
 ;; parse each line into a vector, and then filter those vectors three times
 ;; (9.1 KB allocated per ab request); test/plumeria/parse_equiv_test.clj
 ;; compares it against that parser, kept as plumeria.parse-reference.

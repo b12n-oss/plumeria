@@ -1,5 +1,5 @@
 (ns plumeria.multipart-test
-  "F.17: Ring-shaped multipart/form-data uploads."
+  "Ring-shaped multipart/form-data uploads."
   (:require [clojure.test :refer [deftest is testing run-tests]]
             [plumeria.core :as http]
             [plumeria.multipart :as mp]
@@ -184,7 +184,7 @@
       (finally ((:stop h))))))
 
 
-;; ---- review fixes (F.17 final review) -------------------------------------------
+;; ---- review fixes ---------------------------------------------------------------
 
 (defn req-b [b body] (req body {:headers {"content-type" (str "multipart/form-data; boundary=" b)}}))
 

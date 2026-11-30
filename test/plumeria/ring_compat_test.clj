@@ -99,7 +99,7 @@
     (is (str/includes? head (str "content-length: " expected-len)))
     (is (= (alength body) expected-len))))
 
-;; ---- F.16: cookies and sessions, via jolt-lang/time's java.util.Locale ----
+;; ---- cookies and sessions, via jolt-lang/time's java.util.Locale ----------
 
 (def ^:private cookie-routes
   {"/cookies" (wrap-cookies
@@ -157,7 +157,7 @@
     (is (= "{:count 1}" body2))))
 
 ;; ALWAYS exit (the server futures never return) - 0 on success, 1 on failure.
-;; ---- F.14: gzip with ring's wrap-not-modified inside it ----
+;; ---- gzip with ring's wrap-not-modified inside it ----------
 
 (def ^:private gzip-server
   (http/run-server (wrap-gzip (wrap-not-modified
@@ -181,7 +181,7 @@
     (is (str/includes? second-head "vary: Accept-Encoding\r\n"))))
 
 (deftest ring-websocket-fns-drive-a-plumeria-socket
-  ;; F.6: a handler written for ring.websocket, unchanged: upgrade-request?,
+  ;; A handler written for ring.websocket, unchanged: upgrade-request?,
   ;; a map listener, send/ping/close and open? on the socket plumeria gives it
   (let [seen (atom []) closed (promise)
         h (http/run-server

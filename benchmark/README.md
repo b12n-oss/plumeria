@@ -54,17 +54,17 @@ an `AB-FAILED` or `TIMEOUT` cell the script prints the server's own error
 lines and, for a `plain` cell, re-runs the workload through
 `probes/plain-drop-probe.py`, a raw-socket client that classifies every
 connection on its own: every connection served, one accepted and never
-answered (a real drop), or only connects that never landed (the client's port
+answered (a real drop), or only connects that never completed (the client's port
 table). `DIAGNOSE=0` skips it.
 
 `BIG=1` adds plumeria-only cells: three timed `curl`s each of a 32 MB
 `GET /big` (a fixed byte array), a 32 MB `POST /upload` (a streamed body,
-`:stream-body`, counted as it arrives, the F.12 path) and a 32 MB
-`POST /upload-buffered` (read whole before the handler, the P.2 path). A
+`:stream-body`, counted as it arrives, the streamed path) and a 32 MB
+`POST /upload-buffered` (read whole before the handler, the in-place body read). A
 non-200, a short body or a failed curl prints `FAILED` in place of a timing.
 The references don't serve those routes.
 
-`STATIC=1` adds plumeria-only cells for `plumeria.static/wrap-static` (F.15),
+`STATIC=1` adds plumeria-only cells for `plumeria.static/wrap-static`,
 mounted at `/static` over two generated files: a 12,000-byte `app.css`
 (held in the in-memory cache) and a 64 MiB `big.bin` (sent from disk through
 the disk pool). It measures `ka` throughput for the stylesheet and for its
@@ -72,7 +72,7 @@ the disk pool). It measures `ka` throughput for the stylesheet and for its
 and `/plaintext` at c=10 alone and again while 20 clients download
 `big.bin`. `PLUMERIA_FILE_THREADS=n` sets the server's `:file-threads`.
 
-`GZIP=1` adds plumeria-only `ka` cells for `plumeria.gzip/wrap-gzip` (F.14),
+`GZIP=1` adds plumeria-only `ka` cells for `plumeria.gzip/wrap-gzip`,
 all on the same 12,863-byte JSON page (160 records):
 
 - `page` serves `GET /page` with the bare handler.
@@ -92,7 +92,7 @@ measuring bare handlers.
 `jolt bench-micro` (`benchmark/micro.clj`) times the parser and renderer on the
 exact head ab sends with `-k`, warmed, microseconds per call. `run.sh` says
 how fast a whole request is; this says where the time goes. Baseline
-(2026-11-04, jolt v0.8.23-320 nightly, before the P.3 work):
+(2026-11-04, jolt v0.8.23-320 nightly, before the first request-path pass):
 
 | fn | us per call |
 |---|---:|
@@ -106,7 +106,7 @@ A request runs all five, so about 46 us of single-core work; with ten
 connections spread over several carriers that is consistent with the 44 us
 of 1/throughput the `ka c=10` cell measures.
 
-After the P.3 pass (same date, same jolt): `analyze` 11.60 us in place of
+After that pass (same date, same jolt): `analyze` 11.60 us in place of
 the first three rows (parse-head 5.62, frame-body 6.75, connection-tokens
 4.69 as separate views), `render-bytes` 3.47, `dropped-headers` 1.04.
 
@@ -138,7 +138,7 @@ expire, is in ring-chez-adapter's `benchmark/README.md`.
 One run of `N=10000 RCA=... BIG=1 GZIP=1 TLS=1 jolt bench` on the same
 M-series Mac, host load 6.0 at the start and 12.8 at the end (other
 sessions' work), so treat it as one sample, not a range. plumeria here is
-`main` after the first `P.5` cuts, which went in after the 2026-11-11 rounds,
+`main` after the first cuts of the second request-path pass, which went in after the 2026-11-11 rounds,
 so the change against those rows is plumeria's and jolt's together.
 
 | server | plain c=10 | ka c=10 | plain c=100 | ka c=100 |
@@ -176,8 +176,8 @@ option (#61), and a carrier-count section in its README (#64).
 The host was busy: the 1-minute load was 12.9 at the start of the matrix run and 9.8 at the end (15 in between),
 from another session's jolt build, and the JVM keep-alive cells read 33-47k (32.6k to 46.6k)
 against their usual 58-69k. So this run is one snapshot, and the rotated
-comparison after it is the better evidence. plumeria at `main` after P.4
-(`fd0ff0a`) plus the 0.8.26 pin.
+comparison after it is the better evidence. plumeria at `main` (`fd0ff0a`)
+plus the 0.8.26 pin.
 
 | server | plain c=10 | ka c=10 | plain c=100 | ka c=100 |
 |---|---:|---:|---:|---:|
@@ -215,7 +215,7 @@ What it says:
   performance entry, and the v0.8.25 and v0.8.26 rows overlap.
 - **The gap is plumeria's request path, not fibers.** This section first
   said threads against fibers, because ring-chez `:fibers` with the handler
-  on the connection fiber landed in plumeria's range. Server CPU per request
+  on the connection fiber came out in plumeria's range. Server CPU per request
   says otherwise (`ps` CPU time over 40,000 keep-alive requests at c=10, three
   rotated rounds, load 20-22):
 
@@ -234,8 +234,8 @@ What it says:
   step with thread CPU time spread it over a dozen of them, a few us each:
   parsing the head, rendering the response, the read buffer's copies, the
   meter. Allocation is part of it (38 KB per request against 11 KB, the
-  collector at 9-19% of the time against under 1%). `P.5` in the ROADMAP
-  tracks the cuts.
+  collector at 9-19% of the time against under 1%). The second request-path
+  pass made the cuts.
 
 ## Findings (M-series Mac, jolt v0.8.24, JDK 25, colocated, `ab -n 10000`, 2026-11-07)
 
@@ -243,7 +243,7 @@ One run per cell, after the TIME_WAIT entries from the cell before had
 drained (no settle ran out). `N=10000` rather than ring-chez's 20000 because
 stock macOS's port table can't hold a 20000-request `plain` cell (above).
 ring-chez-adapter at its `fa0674e` checkout (v0.8.0), the same as last time.
-plumeria at `main` after H.17 (`0e021ef`). Each part started once the
+plumeria at `main` after the privilege drop went in (`0e021ef`). Each part started once the
 1-minute load was under 6; it was 5.8 to 8.7 during the runs, a little above
 the previous table's 5 to 7, from a VM and another session's jolt build.
 
@@ -270,7 +270,7 @@ The previous table (jolt v0.8.23-320 nightly, 2026-11-05, plumeria at
 cell ran six times in this session (the main run and each section below):
 27.0-31.2k at c=10 and 24.6-32.4k at c=100, so it hasn't measurably moved.
 
-**The drops in ring-chez and in gzip aren't clearly jolt's.** An interleaved
+**The drops in ring-chez and in gzip may not be jolt's.** An interleaved
 A/B on the same plumeria `main`, jolt v0.8.23 against v0.8.24, `ka c=10`,
 had one clean round (load 5.7 to 6.5; the second round's load jumped to 18
 and is discarded): plumeria 23.8k / 25.6k (v0.8.23 / v0.8.24), the bare
@@ -286,7 +286,7 @@ else differs.
 
 What the table says:
 
-- **`plain` is this host's connect ceiling, not the servers.** Every server
+- **`plain` measures this host's connect ceiling.** Every server
   lands between 2.5k and 3.4k, except ring-chez `:threads` at c=10 (1.3k,
   p99 46 ms), which ran 3.1k last time; see the caveat above.
 - **`ka` is where the servers differ.** Read as 1/throughput at c=10 (ten
@@ -296,8 +296,8 @@ What the table says:
   (its handler runs on a worker thread), 16 to 17 us for the JVM servers,
   and 81 us for ring-chez `:fibers`, whose handler runs on the connection
   fiber as plumeria's does. Earlier runs had plumeria at 31.8k / 29.1k and
-  28.3k / 29.2k, and the first run at 22.7k and 18.2k, before the `P.3`
-  pass (parser, renderer, a read buffer per connection; ROADMAP).
+  28.3k / 29.2k, and the first run at 22.7k and 18.2k, before the first
+  request-path pass (parser, renderer, a read buffer per connection).
 - **The `ka=` column shows the `:max-requests` default of 1000.** 5 of
   10000 requests reconnected at c=10 and none at c=100.
 - **ring-chez `:threads` at `ka c=100` is still unexplained.** 1.1k req/s
@@ -329,7 +329,7 @@ compressed cell at 12.3k on jolt v0.8.23 the same night, so that is the host
 on the day, not jolt; the declined path still sits within noise of the bare
 page (0.92 and 0.88).
 
-**Read the gzip rows as CPU cost, not as a verdict on gzip.** ab and the
+**The gzip rows show CPU cost.** ab and the
 server share one machine and talk over loopback, where moving 12.8 KB costs
 almost nothing. So the 10x smaller response saves no time here, and what
 the table shows is the price of compressing on every request: 11 to 36%
@@ -345,7 +345,7 @@ loop, after a warmup) gave 0.03 us for the bare handler, 24.5 us through
 `wrap-gzip` for a client with no `Accept-Encoding`, and 98 us for a gzip
 client. Of the 24.5 us, 21 us was `.getBytes` turning the 12.8 KB String
 into UTF-8, only to compare its length with `:min-size` before adding
-`Vary` (the F.14 deferred minor). PR #22 sizes a String without encoding
+`Vary`. PR #22 sizes a String without encoding
 it (`utf8-at-least?`), and the same probe now gives 2.6 us for the decline
 path, with the gzip client unchanged at about 100 us.
 
@@ -396,19 +396,19 @@ was to change it only for a size at least 10% faster on the big file in
 both rounds without hurting contended `/plaintext`, and none was. Limiting
 how many transfers run at once, or yielding between slices, would be the
 next step if contended latency matters more than raw download speed (a
-follow-up, not part of F.15).
+follow-up, not part of the static-files work).
 
 32 MB over loopback, plumeria only (`BIG=1`), three curls each. On jolt
 v0.8.24 (2026-11-08, load 5.8-5.9): `GET /big` 0.026 to 0.030 s; `POST
-/upload`, the streamed F.12 path, 0.029 to 0.036 s; `POST /upload-buffered`,
-read whole through `read-body!` (the P.2 path), 0.042 to 0.061 s. v0.8.24
+/upload`, the streamed path, 0.029 to 0.036 s; `POST /upload-buffered`,
+read whole through `read-body!` (the in-place body read), 0.042 to 0.061 s. v0.8.24
 ships the socket read fix (jolt-lang/jolt#1503), so the POSTs are 14 to 32
 times faster than the 0.88 to 0.94 s they took on v0.8.23 (2026-11-04), when
 each 64 KB chunk was copied out one element at a time. The buffered POST was
-2.3 to 2.5 s before `P.2`. Those runs had measured 0.024 to 0.037 s on a
+2.3 to 2.5 s before the in-place body read. Those runs had measured 0.024 to 0.037 s on a
 branch build of the fix, which matches.
 
-**After P.3** (2026-11-04, same host, load under 4, plumeria alone, two
+**After the first request-path pass** (2026-11-04, same host, load under 4, plumeria alone, two
 back-to-back rounds against `main` at `1472160`): `ka c=10` 17.8-20.1k on
 `main`, 24.8-27.6k after; `ka c=100` 20.2-20.8k on `main`, 25.5-26.3k after,
 p99 29-36 ms down to 18-21 ms. The bare `jolt.socket` + fibers floor
@@ -437,7 +437,7 @@ bar, so read the c=100 cells with care.
 | new connection c=10 | 2.9k (main table's `plain`) | 299 | | 3.0k | 336 | |
 
 The 2026-11-07 columns are one run on `main` at `0e021ef` (after the
-per-connection lock, PR #27, and H.17), jolt v0.8.24, load 5.7 to 7.5. At
+per-connection lock, PR #27, and the privilege drop), jolt v0.8.24, load 5.7 to 7.5. At
 c=10 the ratio is unchanged; c=100 came out lower (0.69 against 0.76) on one
 run each, which this host's spread can't separate. Handshakes are still about
 300 a second.
@@ -445,7 +445,7 @@ run each, which this host's spread can't separate. Handshakes are still about
 Once a connection is open, TLS costs 15 to 25% of keep-alive throughput over
 loopback, where nothing but CPU separates the two. New connections are the
 expensive part, but the ~300 a second in the new-connection row is ab's
-limit, not the server's (`P.4`, 2026-11-10). ab is a single-threaded client,
+limit, not the server's (measured 2026-11-10). ab is a single-threaded client,
 and timing each phase of `tls/handshake!` showed the server waiting on it:
 
 - OpenSSL's `SSL_do_handshake` took about 0.11 ms a call, two calls per
@@ -478,7 +478,7 @@ connections anyway, so most traffic rides the keep-alive rows.
 `examples/bench_server.clj` reads `PLUMERIA_HANDLER_POOL`: set to a number, it
 starts with `:handler-pool {:size n}`, so every request's handler runs on a
 pool of `n` carriers and the connection fiber parks until it answers. The A/B
-runs three servers at once: `main` at `51eee65`, the A.3 branch with the
+runs three servers at once: `main` at `51eee65`, the handler-pool branch with the
 option off, and the branch with `PLUMERIA_HANDLER_POOL=10` (one per core).
 Keep-alive `/plaintext`, `ab -k -n 10000`, six rounds with the server order
 rotated each round, after a 5,000-request warm-up of each.

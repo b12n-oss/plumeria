@@ -1,5 +1,5 @@
 (ns plumeria.response-equiv-test
-  "P.5: the renderer's fast paths must answer exactly what the 6e3bf09
+  "The renderer's fast paths must answer exactly what the 6e3bf09
   renderer (plumeria.response-reference) answered: render-bytes, render-head,
   dropped-headers, body-kind and close-body!, over generated responses with
   unsafe names and values, case-only duplicates, framing names, sequential

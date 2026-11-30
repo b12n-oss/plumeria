@@ -1,5 +1,5 @@
 (ns plumeria.csr
-  "PKCS#10 certificate signing requests over OpenSSL (F.19). Everything runs
+  "PKCS#10 certificate signing requests over OpenSSL. Everything runs
   through memory BIOs, so the calls are CPU-only (AGENTS.md invariant 1).
   Every OpenSSL object made here is freed on every path, and a failure throws
   `ex-info \"plumeria: CSR ...\"` with `{:step kw}` and no key material."

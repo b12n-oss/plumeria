@@ -4,7 +4,7 @@
   handler, answer). A rejection is data, written in one place. Also the two
   read clocks (the idle window and the request deadline, both deadlines on
   conn/now-ms), the write deadline's writer, the access-log meter, async
-  handlers (F.13b) and streamed request bodies (F.12). plumeria.server
+  handlers and streamed request bodies. plumeria.server
   accepts and registers connections; plumeria.write writes responses.
 
   The server's internal option keys keep plumeria.core's namespace
@@ -19,7 +19,7 @@
             [plumeria.write :as write]
             [jolt.fibers :as fib]))
 
-;; F.12: at most this much of a streamed body the handler left unread is
+;; At most this much of a streamed body the handler left unread is
 ;; drained before the connection can be reused.
 (def ^:private ^:const STREAM-DRAIN-LIMIT 65536)
 
@@ -55,7 +55,7 @@
 (defn- disarm-window! [window] (reset! window nil))
 (defn- request-started? [window] (boolean (:started-at @window)))
 
-;; ---- write deadline (H.12) ------------------------------------------------
+;; ---- write deadline -------------------------------------------------------
 ;; jolt.socket writes have no timeout, so a peer that stops reading would park
 ;; a write forever once the kernel buffers fill. Writes go out in slices, each
 ;; stamping a deadline in the connection's registry entry, and one reaper fiber
@@ -81,7 +81,7 @@
             (reset! write-until (+ (conn/now-ms) write-ms))
             (if (try (socket/write! client bytes off len)
                      (finally (reset! write-until nil)))
-              (do (when on-sent (on-sent len))        ; only bytes that went out (F.18)
+              (do (when on-sent (on-sent len))        ; only bytes that went out
                   (recur (+ off len)))
               false)))))))
 
@@ -90,10 +90,10 @@
    505 "http version not supported"})
 
 ;; Expect: 100-continue. The client holds its body until it sees this (curl
-;; waits 1 s), so it goes out only when the body will actually be read.
+;; waits 1 s), so it goes out only when the body will be read.
 (def ^:private continue-bytes (.getBytes "HTTP/1.1 100 Continue\r\n\r\n" "UTF-8"))
 
-;; ---- the access log and stats (F.18) ----------------------------------------
+;; ---- the access log and stats -----------------------------------------------
 ;; Every response leaves through the connection's send!, so a counting wrapper
 ;; sees it all: its bytes, and its status from the status line (a 100 Continue
 ;; is skipped; a 101 is logged at once, since the socket then lives on). One
@@ -155,9 +155,9 @@
 ;; ---- the connection loop --------------------------------------------------
 (defn- request-of
   "The Ring request map's head: the parse-head keys plus the socket-derived
-  ones, rewritten from proxy headers when the peer is a trusted proxy (F.11).
+  ones, rewritten from proxy headers when the peer is a trusted proxy.
   :body is the caller's. The port and peer are the connection's, read once
-  in connection-ctx (P.5: 1.2 KB per request read each time)."
+  in connection-ctx (1.2 KB per request read each time)."
   [parsed {:keys [server-port remote-addr opts]}]
   (proxy/forwarded-request
    (assoc parsed
@@ -169,7 +169,7 @@
    {:ranges (:plumeria.core/proxy-ranges opts)}))
 
 (defn- report-dropped-headers!
-  "Report each response header render-bytes will drop (H.11). A bad :headers
+  "Report each response header render-bytes will drop. A bad :headers
   is render-failed's to report, so a throw here is ignored."
   [report resp]
   (doseq [h (try (when (map? resp) (response/dropped-headers (:headers resp)))
@@ -182,10 +182,10 @@
   [resp kind chunked? {:keys [parsed connection opts served stopping body-keep?]
                        :or {body-keep? true}}]
   (and body-keep?
-       (not (:plumeria.core/close? resp))     ; an async timeout (F.13b)
+       (not (:plumeria.core/close? resp))     ; an async timeout
        (not @stopping)            ; a draining server closes after this response
        ;; a File has a Content-Length, so it is not "streaming"; a stream
-       ;; without chunked coding ends by closing (F.2b)
+       ;; without chunked coding ends by closing
        (or chunked? (not (or (some? (:stream resp)) (= :stream kind))))
        (keep-alive? parsed connection opts (inc served))))
 
@@ -209,7 +209,7 @@
                                     :handler-pool handler-pool})]
       (and keep sent-ok))))
 
-;; ---- async handlers (F.13b) -------------------------------------------------
+;; ---- async handlers ---------------------------------------------------------
 (defn- as-ex
   "What an async raise is rethrown as: an Exception as is, anything else wrapped."
   [e]
@@ -251,7 +251,7 @@
 
 (defn- invoke-async
   "Ring's (handler req respond raise), waiting (parked) for the first of respond
-  and raise for at most :async-timeout-ms. With a `pool` (A.3) the call is
+  and raise for at most :async-timeout-ms. With a `pool` the call is
   started there and not waited for: the timeout still bounds the wait."
   [handler req opts pool]
   ;; only the first answer counts; a later one is still accounted for
@@ -267,7 +267,7 @@
     (deliver p {:timed-out true})                ; first wins: a late answer is ignored
     (async-result @p req opts)))
 
-;; A.2: the 503 for a killed handler carries ::timed-out; its writer gets no
+;; The 503 for a killed handler carries ::timed-out; its writer gets no
 ;; handler pool, since the pool's call is over.
 (defn- pool-after
   "`pool`, or nil when `resp` is the :handler-ms timeout answer."
@@ -282,8 +282,8 @@
   pool), is rethrown here so both modes report and answer it the same way.
   Past the timeout it answers 503 with :plumeria.core/close? (the connection closes) and
   reports :async-timeout; a later respond or raise is ignored. With a `pool`
-  (A.3) the call runs there and this fiber parks until it ends. With
-  :handler-ms (A.2, not :async?) the call runs on a fiber that is killed past
+  the call runs there and this fiber parks until it ends. With
+  :handler-ms (not :async?) the call runs on a fiber that is killed past
   the deadline: the answer is 503 with :plumeria.core/close? and a reported
   :handler-timeout, and a response that arrives late has its body closed."
   [handler req opts pool]
@@ -301,7 +301,7 @@
     pool (hp/run pool #(handler req))
     :else (handler req)))
 
-;; ---- streamed request bodies (F.12) ----------------------------------------
+;; ---- streamed request bodies -----------------------------------------------
 (defn- stream-body?
   "Whether `req` (the request head, no :body) is streamed, per :stream-body. A
   predicate that throws is reported as :handler-threw and answers ::threw."
@@ -357,7 +357,7 @@
    :served served, :stopping stopping, :head? head?})
 
 (defn- streamed-outcome
-  "Run the handler on a streamed body (F.12): answers {:resp r} or {:threw e},
+  "Run the handler on a streamed body: answers {:resp r} or {:threw e},
   plus :body (conn/body-stream's), :req and :continue?."
   [{:keys [window rdr send! handler opts]} {:keys [parsed framing req0]}]
   (let [continue? (parse/expects-continue? parsed)
@@ -396,7 +396,7 @@
         (respond! send! req resp (assoc (respond-opts ctx request) :body-keep? keep? :handler-pool pool))))))
 
 (defn- serve-streamed!
-  "Run the handler on a streamed body (F.12) and write its response. Answers
+  "Run the handler on a streamed body and write its response. Answers
   whether the connection stays open."
   [{:keys [send! opts] :as ctx} {:keys [framing head?] :as request}]
   (let [clen (:length framing)]
@@ -420,7 +420,7 @@
 (defn- analyzed-request
   "The request from parse/analyze's answer, or a rejection. The access log's
   :req is set before the framing check, so a rejected request still logs its
-  request line (F.18)."
+  request line."
   [{parsed :request framing :framing connection :connection} {:keys [meter] :as ctx}]
   (if (nil? parsed)
     (reject {:status 400 :body "bad request"} false)
@@ -439,12 +439,12 @@
     (swap! meter assoc :t0 (or (:started-at @window) (conn/now-ms)))
     (if (keyword? head)
       (head-rejection head window)
-      ;; one pass over the head (P.3)
+      ;; one pass over the head
       (analyzed-request (parse/analyze (String. ^bytes head "UTF-8")) ctx))))
 
 (defn- send-continue?
   "Whether a buffered body gets its 100 Continue: asked for, and the body will
-  be read. A chunked body's size isn't known up front, so it always does (F.1)."
+  be read. A chunked body's size isn't known up front, so it always does."
   [parsed framing opts]
   (let [clen (:length framing)]
     (and (parse/expects-continue? parsed)
@@ -480,7 +480,7 @@
          {:resp {:status 500 :body "error"} :pool nil})))
 
 (defn- upgrade!
-  "F.6: 101 and the socket takes the connection (or 400/426 for a request that
+  "101 and the socket takes the connection (or 400/426 for a request that
   isn't a handshake); either way it closes after."
   [{:keys [rdr send! client window entry opts stopping server]} req resp]
   (let [open (:websockets (:stats server))]

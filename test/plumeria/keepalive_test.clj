@@ -48,7 +48,7 @@
       (is (not (str/includes? resp "served /b"))))))   ; /b NOT served -> connection closed
 
 (deftest head-and-bodyless-responses-keep-framing
-  ;; H.9: a HEAD response, a 204 whose handler set a body, a HEAD of a
+  ;; A HEAD response, a 204 whose handler set a body, a HEAD of a
   ;; streaming response, then a GET, all pipelined on one connection. A body on
   ;; any of the first three would be read as the start of the next response.
   (future (http/http-listen HEAD-PORT
@@ -77,7 +77,7 @@
       (is (= 4 (count (re-seq #"HTTP/1\.1 " resp)))))))
 
 (deftest connection-header-is-a-token-list
-  ;; H.10: "close, TE" must close, so the pipelined /b is never served; an
+  ;; "close, TE" must close, so the pipelined /b is never served; an
   ;; HTTP/1.0 "Keep-Alive, foo" must keep, so its /d is.
   (future (http/http-listen TOKENS-PORT (fn [req] {:status 200 :body (str "served " (:uri req))})
                             {:idle-ms 5000}))

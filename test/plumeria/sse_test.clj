@@ -1,5 +1,5 @@
 (ns plumeria.sse-test
-  "F.2 gate: response/sse produces correctly chunk-framed SSE events on the
+  "Response/sse produces correctly chunk-framed SSE events on the
   wire. Kept in its own file (not stream_test.clj) because stream_test.clj's
   accumulating concurrent http-listen servers (one per deftest, none ever
   stopped) hit a real test-infrastructure scaling wall once a 6th server was

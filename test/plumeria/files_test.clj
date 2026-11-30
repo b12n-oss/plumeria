@@ -1,5 +1,5 @@
 (ns plumeria.files-test
-  "F.15: plumeria.files, HTTP dates, file ETags, Range parsing and the
+  "Plumeria.files, HTTP dates, file ETags, Range parsing and the
   conditional-request logic (wrap-file-conditions)."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests]]

@@ -89,7 +89,7 @@
   (is (= 404 (:status (method-app {:request-method :options :uri "/nope"}))))
   (is (= 404 (:status (method-app {:request-method :options :uri "*"})))))                   ; asterisk-form not supported
 
-;; ---- F.4b *splat catch-all routes ----------------------------------------------
+;; ---- *splat catch-all routes ---------------------------------------------------
 (defn- echo-params [req] {:status 200 :body (pr-str (:path-params req))})
 
 (def splat-app

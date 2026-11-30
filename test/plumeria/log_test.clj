@@ -1,5 +1,5 @@
 (ns plumeria.log-test
-  "F.18: the access log and server stats."
+  "The access log and server stats."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests]]
             [plumeria.core :as http]
@@ -137,7 +137,7 @@
          (log/common-log-line {:remote-addr "1.2.3.4" :status 400 :bytes 10 :time-ms 1794099723000}))))
 
 
-;; ---- review fixes (F.18 final review) -------------------------------------------
+;; ---- review fixes ---------------------------------------------------------------
 
 (deftest the-log-line-cannot-be-forged
   (let [line (log/common-log-line {:remote-addr "1.2.3.4" :request-method :get :uri "/a\\\" X" :protocol "HTTP/1.1"

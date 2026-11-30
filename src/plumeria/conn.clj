@@ -31,7 +31,7 @@
   line (not the first CRLFCRLF) prevents a bare-LF blank line from smuggling a
   request hidden after it before a later CRLFCRLF."
   [^bytes ba ^long start]
-  ;; P.5: this runs over every head byte of every request. ^bytes makes aget
+  ;; This runs over every head byte of every request. ^bytes makes aget
   ;; the direct read; literal 13/10, because jolt doesn't fold the ^:const CR
   ;; and LF into = (3.9 us against 2.0 us for ab's 115-byte head); and one
   ;; (> b 13) skips every byte that can't start a terminator (1.0 us; 5.2 us
@@ -130,7 +130,7 @@
   bytes arrive, a fill waits at most until :idle-until; the first bytes stamp
   :started-at, and from then on fills wait at most until :started-at +
   :request-ms, for the rest of the head and the body alike. A window of
-  {:read-ms n} (a streamed body, F.12) instead gives each fill n ms from its own
+  {:read-ms n} (a streamed body) instead gives each fill n ms from its own
   start. A fill answers :timeout once its deadline has passed, and :eof when the
   peer closed."
   ([client] (reader (fn [] (socket/read! client))))
@@ -160,7 +160,7 @@
   "Head bytes up to (excl) the first blank-line terminator, remainder left
   buffered. A clean CRLFCRLF terminator returns the head byte-array; a bare-LF
   blank-line terminator (CRLF·LF / LF·CRLF / LFLF) returns :bad-terminator (the
-  caller rejects 400 — RFC 9112 §2.2). Also returns :eof (peer closed before any
+  caller rejects 400, RFC 9112 §2.2). Also returns :eof (peer closed before any
   terminator) / :timeout (the fill's deadline passed first) / :too-large (the
   head is over max-head, whether or not its terminator has arrived)."
   [rdr max-head]
@@ -168,7 +168,7 @@
     (loop []
       (let [cur @buf p @pos t (head-terminator cur p)]
         (cond
-          ;; H.16: a head that arrived whole is held to max-head as well, before
+          ;; A head that arrived whole is held to max-head as well, before
           ;; its terminator is judged
           (and t (> (- (nth t 0) p) max-head)) :too-large
           (and t (nth t 2))
@@ -182,7 +182,7 @@
             (if (keyword? r) r (recur))))))))           ; :eof or :timeout
 
 ;; A Content-Length is the client's claim, so a body buffer is sized by the
-;; bytes that have actually arrived, not by the header: it starts at 64 KB and
+;; bytes that have arrived, not by the header: it starts at 64 KB and
 ;; doubles as chunks come in, never past n. An idle client that sent only a
 ;; header holds 64 KB, not :max-body, and the copying stays linear (each byte
 ;; is moved at most twice on average) rather than fill!'s copy of every unread
@@ -235,7 +235,7 @@
                   (reset! pos want))
                 (recur out need)))))))))
 
-;; ---- chunked request bodies (F.1) -----------------------------------------
+;; ---- chunked request bodies -----------------------------------------------
 ;; The limits ring-chez-adapter uses. A body may spend more wire bytes on
 ;; framing than on payload only up to a point, and the chunk count is capped so
 ;; one body can't cost an unbounded number of allocations.
@@ -426,7 +426,7 @@
             (recur (conj pieces data) st')
             (join-pieces pieces (:decoded st'))))))))
 
-;; ---- streamed request bodies (F.12) ----------------------------------------
+;; ---- streamed request bodies -----------------------------------------------
 ;; The handler reads the body from the socket as it goes. One pull fn yields
 ;; the next decoded bytes for both framings and records the end or the first
 ;; failure in the state atom; the stream and drain! both go through it, so

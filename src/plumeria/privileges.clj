@@ -1,5 +1,5 @@
 (ns plumeria.privileges
-  "H.17: becoming an unprivileged user after binding. libc through jolt.ffi,
+  "Becoming an unprivileged user after binding. libc through jolt.ffi,
   never a raw syscall: on Linux only glibc's setuid/setgid wrappers change
   every thread, and the carriers already exist when the drop runs.
 

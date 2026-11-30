@@ -1,5 +1,5 @@
 (ns plumeria.acme
-  "The background ACME task (F.19): at start it decides whether a certificate
+  "The background ACME task: at start it decides whether a certificate
   is due, orders one on the :plumeria-acme pool (one carrier, so DNS, HTTPS,
   crypto and file writes never run on a connection carrier), installs it into
   the TLS registry and sleeps until the next check. plumeria.server reaches
@@ -233,7 +233,7 @@
 (defn start!
   "Starts the task: {:cfg :stored :tls tls-handle :challenges atom :on-error f}
   (:plumeria.acme/backoff-fn replaces proto/backoff-ms and
-  :plumeria.acme/decide-fn replaces decide, both test seams). Answers
+  :plumeria.acme/decide-fn replaces decide, both test hooks). Answers
   {:stop (fn []) :status (fn [] {:not-after inst-or-nil :next-attempt inst
   :failures n :last-problem m-or-nil})}. :stop is safe to call twice."
   [{:keys [cfg stored tls challenges on-error] :as o}]

@@ -1,6 +1,6 @@
 (ns plumeria.server
   "The server: option defaults, binding (and plumeria.tls when :tls is
-  given), the privilege drop (H.17), the accept loop with its connection cap
+  given), the privilege drop, the accept loop with its connection cap
   and backoff, the write-deadline reaper, and the draining stop. Each
   accepted connection is registered and handed to plumeria.connection on a
   fiber of its own. plumeria.core is the public face of start-server!.
@@ -33,9 +33,9 @@
 (def ^:const MAX-CONNECTIONS 1024)
 (def ^:const DRAIN-MS 10000)
 ;; how long stop waits, after the drain, for TLS connection fibers to release
-;; their SSLs before it frees the certificate contexts (F.7)
+;; their SSLs before it frees the certificate contexts
 (def ^:private ^:const STOP-WAIT-MS 1000)
-;; F.12: a body the :stream-body predicate picks is read as the handler goes,
+;; A body the :stream-body predicate picks is read as the handler goes,
 ;; under its own size cap and a per-read timeout; at most this much of what the
 ;; handler left unread is drained before the connection can be reused.
 (def ^:const MAX-STREAM-BODY 1073741824)
@@ -45,12 +45,12 @@
 (defn- default-file-threads [] (fib/carrier-count))
 (def ^:const BODY-READ-MS 30000)
 (def ^:const ASYNC-TIMEOUT-MS 30000)
-;; H.14: the accept loop's backoff after a failed accept, doubling from the
+;; The accept loop's backoff after a failed accept, doubling from the
 ;; first to the cap and reset by the next connection.
 (def ^:private ^:const ACCEPT-BACKOFF-MS 10)
 (def ^:private ^:const ACCEPT-BACKOFF-MAX-MS 1000)
 
-;; ---- the :on-error hook (F.10) ----------------------------------------------
+;; ---- the :on-error hook -----------------------------------------------------
 ;; Failures the client doesn't cause (a handler or a body that throws, a file
 ;; that can't be read, a dropped header, a stalled write, a failed accept, an
 ;; unexpected throw) reach (:on-error opts) as one event map. Malformed
@@ -70,7 +70,7 @@
 
 (defn- acme-suffixes
   "The text the ACME and failure fields add to the line, in print order; nil
-  for a field the event lacks (F.19)."
+  for a field the event lacks."
   [{:keys [step problem not-after retry-in-ms hint domains reason handler-ms throwable]}]
   [(when (seq domains) (str " " (str/join "," domains)))
    (when reason (str " " (name reason)))
@@ -118,7 +118,7 @@
          (reap-overdue-writes! conns opts)
          (when-not (and @stopping (empty? @conns)) (recur)))))))
 
-;; ---- connection cap and graceful stop (H.13) -------------------------------
+;; ---- connection cap and graceful stop --------------------------------------
 (defn- refuse!
   "Answer 503 and close, on a fiber of its own so the accept loop never waits.
   The request (if any) is never read, so a client that already sent one may
@@ -147,7 +147,7 @@
 
 (defn- tell-websockets!
   "Tell every open websocket not yet in `told` (an atom of ids) that the
-  server is going away (F.6)."
+  server is going away."
   [conns told]
   (doseq [[id e] @conns
           :let  [w (some-> (:ws e) deref)]
@@ -233,8 +233,8 @@
         (register-and-serve! client write-until acceptor)))))
 
 (def ^:private accepting
-  "How many accept loops are running (H.17's tests check that none starts
-  before the privilege drop)."
+  "How many accept loops are running (the :run-as tests check that none
+  starts before the privilege drop)."
   (atom 0))
 
 (defn accepting-count
@@ -276,13 +276,13 @@
         ;; parsed before binding, so a bad entry throws with no port taken
         opts   (try (assoc opts :plumeria.core/proxy-ranges (proxy/trusted-ranges (:trusted-proxies opts)))
                     (catch Throwable e
-                      ;; tls/server doesn't hold an ACME stored pair yet (F.19)
+                      ;; tls/server doesn't hold an ACME stored pair yet
                       ;; each free is guarded, so none can mask `e`
                       (doseq [p (:plumeria.core/acme-pairs opts)]
                         (try ((requiring-resolve 'plumeria.tls/free-ctx!) (:ctx p))
                              (catch Throwable _ nil)))
                       (throw e)))
-        ;; certificates are loaded and checked before binding too (F.7); the
+        ;; certificates are loaded and checked before binding too; the
         ;; namespace loads only here, so plaintext never loads OpenSSL
         tls    (when (:tls opts)
                  ((requiring-resolve 'plumeria.tls/server)
@@ -305,7 +305,7 @@
 (defn- accept-loop!
   "Accept on `ss` until the listener closes, admitting each connection; out of
   fds, or a connection aborted before we took it, waits and retries rather
-  than ending the loop (H.14). The pending connection stays in the kernel
+  than ending the loop. The pending connection stays in the kernel
   backlog until an accept succeeds."
   [ss {:keys [opts] :as acceptor}]
   (fib/spawn
@@ -325,7 +325,7 @@
        (finally (swap! accepting dec))))))
 
 (defn- stats-fn
-  "The handle's :stats fn over the server's counters (F.18)."
+  "The handle's :stats fn over the server's counters."
   [server]
   (fn [] {:connections (count @(:conns server))
           :websockets  @(:websockets (:stats server))
@@ -390,7 +390,7 @@
     [main red]))
 
 (defn- drop-privileges!
-  "With a :run-as `target`, become it after the last bind (H.17); a throw
+  "With a :run-as `target`, become it after the last bind; a throw
   unbinds every listener in `bound`."
   [target drop-f main bound]
   (try
@@ -407,7 +407,7 @@
 (defn- serve-redirect!
   "Serve the :redirect-http listener `red` beside the running `main-h`: the
   handle gains :redirect-port, and its :stop stops the redirect listener,
-  then the TLS server. `acme` (F.19) is https/redirect-handler's :acme map or
+  then the TLS server. `acme` is https/redirect-handler's :acme map or
   nil."
   [main-h red rd opts acme]
   (let [red-h (try (serve-one! red (https/redirect-handler
@@ -425,7 +425,7 @@
                                      b ((:stop main-h) drain-ms)]
                                  (and a b)))))))
 
-;; ---- ACME (F.19) ------------------------------------------------------------
+;; ---- ACME -------------------------------------------------------------------
 ;; plumeria.acme and plumeria.acme.store need jolt-lang/crypto, so they are
 ;; reached only through requiring-resolve and only when :tls has :acme.
 
@@ -547,15 +547,15 @@
       h)))
 
 (defn start-server!
-  "Bind every listener, drop privileges, then serve (H.17). The listeners are
+  "Bind every listener, drop privileges, then serve. The listeners are
   the server on `port` and, when :redirect-http {:port p :https-port hp} is
-  given (F.7), a plain-HTTP one answering every request with a 301 to https
+  given, a plain-HTTP one answering every request with a 301 to https
   on `hp` (default: the TLS server's bound port). :run-as is resolved before
   anything binds; after the last bind the process becomes that user and the
   drop is checked, and only then does any accept loop start. A :run-as that
   can't work (not root, not already the target) throws before any bind. A
   throw at any point after a bind, serving included, closes every listener
-  bound so far and frees the TLS contexts. :plumeria.core/drop-fn is a test seam, not API."
+  bound so far and frees the TLS contexts. :plumeria.core/drop-fn is a test hook, not API."
   [port handler opts]
   (let [rd         (:redirect-http opts)
         _          (when (and rd (not (:tls opts)))
@@ -568,12 +568,12 @@
         ;; with a bind error on 443 or a moment's bind elsewhere
         _          (some-> target privileges/assert-can-drop!)
         drop-f     (get opts :plumeria.core/drop-fn privileges/drop!)
-        ;; A.3: checked before anything binds; the pool itself starts in serve-one!
+        ;; Checked before anything binds; the pool itself starts in serve-one!
         ;; (parsed before the ACME pair is loaded, so a bad option leaks nothing)
         parsed-hp  (hp/parse (:handler-pool opts))
-        ;; A.2: nil or a positive integer, and not with :async?
+        ;; Nil or a positive integer, and not with :async?
         _          (check-handler-ms! opts)
-        ;; F.19: validated, and the :dir made, before anything binds
+        ;; Validated, and the :dir made, before anything binds
         acme       (when acme? (prepare-acme! resolve-f opts rd target))
         opts       (cond-> (-> opts
                                (assoc :plumeria.core/handler-pool parsed-hp)

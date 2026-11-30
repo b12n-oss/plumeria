@@ -1,5 +1,5 @@
 (ns plumeria.tls
-  "HTTPS for plumeria (F.7): OpenSSL 3 over memory BIOs. OpenSSL never touches
+  "HTTPS for plumeria: OpenSSL 3 over memory BIOs. OpenSSL never touches
   a file descriptor. The ciphertext moves through plumeria.socket's read!/write!,
   so every wait parks the connection's fiber, and the OpenSSL calls themselves
   are CPU-only (AGENTS.md invariant 1).
@@ -259,7 +259,7 @@
 ;; once, and a connection released by its owner answers :eof / false / nil
 ;; without touching freed memory.
 ;;
-;; A second lock, `wlock`, keeps records in order on the wire (F.6 review):
+;; A second lock, `wlock`, keeps records in order on the wire:
 ;; every path that makes ciphertext (SSL_write, and SSL_read, which writes
 ;; KeyUpdates and alerts) holds it from the OpenSSL call through the send, so
 ;; a record encrypted first is sent first even when a websocket's senders and
@@ -347,8 +347,8 @@
 ;; record is read here, its server_name parsed in Clojure, and the SSL moved to
 ;; the matching context. An OpenSSL servername callback would do the same from
 ;; C, but jolt can preempt a fiber inside a foreign callback, which abandons
-;; OpenSSL's C frames mid-handshake (reproduced in F.7's final review), so
-;; OpenSSL never calls back into Clojure here.
+;; OpenSSL's C frames mid-handshake (18 of 200 handshakes under a tight
+;; preemption quantum), so OpenSSL never calls back into Clojure here.
 
 (def ^:private MAX-RECORD (+ 5 16384 2048))
 
@@ -679,7 +679,7 @@
         out))))
 
 (defn after-drop!
-  "Run once the process has dropped privileges (H.17): try to open every
+  "Run once the process has dropped privileges: try to open every
   cert and key file as the new user. If any can't be opened, reload is
   switched off for good (a restart then loads renewed certificates) and one
   {:type :tls-reload-disabled :files [paths]} event goes to the handle's

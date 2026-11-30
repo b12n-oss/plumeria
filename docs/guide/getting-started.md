@@ -48,7 +48,7 @@ one and read the log before you move it.
 ```
 
 `run-server` returns at once with a handle `{:port :host :stop}`. `:port` is
-the port actually bound, so `{:port 0}` takes any free one. The server binds
+the port the server bound, so `{:port 0}` takes any free one. The server binds
 `127.0.0.1` unless you pass `:host "0.0.0.0"`. `stop-server` stops accepting,
 lets in-flight requests finish, closes idle connections, and returns once
 they're all gone.

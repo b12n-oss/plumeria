@@ -1,5 +1,5 @@
 (ns plumeria.gzip
-  "gzip response compression as Ring middleware (F.14): wrap-gzip compresses a
+  "gzip response compression as Ring middleware: wrap-gzip compresses a
   response when the client accepts gzip and the body is a compressible type,
   for every body kind but java.io.File, keeping each kind: a buffered body
   stays bytes, an InputStream or a seq becomes a compressing InputStream, and
@@ -439,7 +439,7 @@
                                                   (str/split inm #","))))]
                  [(if accepted? (strip-request-etags req) req)
                   (fn [resp] (if (map? resp) (gzip-response req resp accepted? gz-copy? opts) resp))]))]
-       ;; both Ring arities (F.13b)
+       ;; both Ring arities
        (fn
          ([req] (let [[req' post] (prepare req)] (post (handler req'))))
          ([req respond raise]

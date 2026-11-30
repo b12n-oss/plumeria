@@ -1,5 +1,5 @@
 (ns plumeria.async-test
-  "F.13b: Ring's three-argument handlers with :async? true."
+  "Ring's three-argument handlers with :async? true."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests]]
             [jolt.fibers :as fib]
@@ -189,7 +189,7 @@
       (finally ((:stop h))))))
 
 
-;; ---- review fixes (F.13b final review) -------------------------------------------
+;; ---- review fixes ----------------------------------------------------------------
 
 (deftest hsts-sends-a-respond-side-throw-to-raise
   (let [h (https/wrap-hsts (fn [req respond raise] (later 5 #(respond {:status 200 :headers 42}))))

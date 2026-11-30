@@ -1,5 +1,5 @@
 (ns plumeria.gzip-test
-  "F.14: plumeria.gzip, the gzip middleware. Pure helpers, wrap-gzip called
+  "Plumeria.gzip, the gzip middleware. Pure helpers, wrap-gzip called
   directly, then (further down) the same over a real server."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests]]

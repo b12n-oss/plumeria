@@ -1,5 +1,5 @@
 (ns plumeria.log
-  "Formatting for plumeria's :access-log entries (F.18). An entry is a map:
+  "Formatting for plumeria's :access-log entries. An entry is a map:
   :request-method :uri :query-string :protocol (nil when the request line
   didn't parse), :status, :bytes (written for the response, head included),
   :duration-ms, :remote-addr, :user-agent, :referer, :time-ms (the wall

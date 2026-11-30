@@ -1,5 +1,5 @@
 (ns plumeria.static
-  "Serve a directory (F.15): wrap-static resolves a request path safely under a
+  "Serve a directory: wrap-static resolves a request path safely under a
   root, answers files with a content type, validators, 304/206/416 (through
   plumeria.files/conditional), index files and an optional SPA fallback, and
   keeps small files in memory with a gzipped copy of text. Anything it doesn't
@@ -470,7 +470,7 @@
                                (or (when (and (not (string? cc)) (ifn? cc)) (cc (:rel fb))) "no-cache")
                                opts)
                 resp))]
-      ;; both Ring arities (F.13b); the 3-arity's lookup still runs on the
+      ;; both Ring arities; the 3-arity's lookup still runs on the
       ;; calling fiber, as the 1-arity's does
       (fn
         ([req]

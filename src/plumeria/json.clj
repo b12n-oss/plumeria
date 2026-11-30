@@ -13,7 +13,7 @@
 
 (defn- esc
   "A JSON string literal: wrap in quotes; escape \", \\, and all control chars
-  (< 0x20) — the named ones as \\n/\\r/\\t, the rest as \\u00XX."
+  (< 0x20): the named ones as \\n/\\r/\\t, the rest as \\u00XX."
   [s]
   (let [hex "0123456789abcdef"]
     (str \"
@@ -71,7 +71,7 @@
 (defn- num-char? [c] (or (digit? c) (contains? #{\- \+ \. \e \E} c)))
 
 (defn- non-finite?
-  "True for a double that overflowed to Infinity/-Infinity or is NaN — such a
+  "True for a double that overflowed to Infinity/-Infinity or is NaN. Such a
   value can't round-trip through encode (which would emit the bare,
   non-JSON token Infinity/NaN), so decode rejects it rather than silently
   producing an unencodable result."
@@ -82,7 +82,7 @@
   "Scan a maximal run of number-ish chars from s[i], then hand it to
   parse-long (no '.'/'e'/'E' present) or parse-double (otherwise). Relies on
   their own leniency/strictness rather than hand-validating JSON's full
-  number grammar — matches this decoder's minimal-scope philosophy."
+  number grammar, which matches this decoder's minimal-scope philosophy."
   [s i]
   (let [n (count s)]
     (loop [j i]
@@ -116,7 +116,7 @@
 
 (defn- parse-hex4
   "Parse the 4 hex digits of a \\uXXXX escape starting at s[i] (the
-  backslash). Returns the int value, or throws with {:input s :pos i} — the
+  backslash). Returns the int value, or throws with {:input s :pos i}. It is the
   single place that gives hex-val's narrow [c]->int errors real position
   context, for both the first and (when joining a surrogate pair) second
   \\u escape in a string."
@@ -137,7 +137,7 @@
   "UTF-8 encode a codepoint in 0x10000..0x10FFFF (the result of joining a
   valid surrogate pair) as a 1-codepoint Jolt string. Needed because (char
   cp) is modeled on java.lang.Character and rejects any cp > 0xFFFF even for
-  a validly-combined pair — going through raw UTF-8 bytes and the String
+  a validly-combined pair. Going through raw UTF-8 bytes and the String
   constructor bypasses that constructor-time range check. Verified against
   the runtime: the resulting string is `=` to the equivalent source-literal
   character, has count 1, and concatenates correctly via (apply str ...)
@@ -260,7 +260,7 @@
   null->nil, true/false->booleans, numbers->long or double, JSON
   strings->strings, arrays->vectors, objects->maps with STRING keys. Minimal,
   not fully RFC 8259-compliant: does not reject leading zeros in numbers, and
-  does not detect/reject duplicate object keys (last wins) — see the ns
+  does not detect/reject duplicate object keys (last wins). See the ns
   docstring for the full list. A \\uXXXX surrogate pair IS joined into the
   correct astral codepoint; an unpaired surrogate throws, as does a number
   that overflows to Infinity/NaN. Throws ex-info (message prefixed

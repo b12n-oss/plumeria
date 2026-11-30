@@ -1,5 +1,5 @@
 (ns plumeria.static-test
-  "F.15: plumeria.static, paths and mime types, then wrap-static over a real
+  "Plumeria.static, paths and mime types, then wrap-static over a real
   server (index files, redirects, Cache-Control, SPA fallback, the cache)."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests]]

@@ -1,5 +1,5 @@
 (ns plumeria.reject-test
-  "Q.1 gate: every rejection plumeria writes, compared byte for byte with what
+  "Every rejection plumeria writes, compared byte for byte with what
   response/render-bytes makes for it, so the status, the headers, the body
   text and whether it was rendered as a HEAD answer are all pinned. A
   rejection at the head stage (before the method is known) carries its body

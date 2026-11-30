@@ -47,7 +47,7 @@
 
 (defn close [^Socket s] (.close s))
 
-;; ---- byte-level responses (F.15's tests; gzip_test keeps its own copies) ----
+;; ---- byte-level responses (the static and file tests; gzip_test keeps its own) ----
 
 (defn read-line-bytes
   "One CRLF-terminated line from `in`, without the CRLF; nil at EOF."
@@ -105,7 +105,7 @@
     (set-recv-timeout! s 3000)
     [s (java.io.BufferedInputStream. (.getInputStream ^Socket s))]))
 
-;; ---- TLS (F.7) ----------------------------------------------------------------
+;; ---- TLS ----------------------------------------------------------------------
 ;; plumeria.tls is reached through requiring-resolve, so a plaintext test that
 ;; uses this namespace never loads OpenSSL.
 
@@ -154,7 +154,7 @@
   ((requiring-resolve 'plumeria.socket/close!) conn)
   ((requiring-resolve 'plumeria.socket/release!) conn))
 
-;; ---- WebSocket (F.6) ----------------------------------------------------------
+;; ---- WebSocket ----------------------------------------------------------------
 ;; A client side of RFC 6455 for the tests: every frame masked, as a client's
 ;; must be. `write` is a fn of a byte array (a plain or a TLS socket's writer).
 

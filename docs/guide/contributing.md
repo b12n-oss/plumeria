@@ -15,7 +15,7 @@ jolt test          # the whole suite; jolt test socket runs one namespace
 jolt smoke         # end-to-end curl check => HTTP-SMOKE OK
 jolt leak-check    # 200 requests, RSS must stay within 2x
 jolt emfile-check  # still accepting after running out of fds
-jolt acme-check    # F.19 against pebble (needs PEBBLE_DIR; skips without it)
+jolt acme-check    # ACME against pebble (needs PEBBLE_DIR; skips without it)
 jolt bench         # ab against plumeria and minimal Undertow/Jetty servers
 jolt bench-micro   # the request parser and renderer, microseconds per call
 jolt metrics       # jolt-metrics report (report only)
@@ -27,7 +27,7 @@ The tasks run tests with the `jolt` on your PATH. `JOLT=/path/to/jolt` picks
 another one, such as a source checkout's `bin/jolt`.
 
 `sudo env PATH="$PATH" jolt drop-check` is the one check that needs root. It
-proves `:run-as` really drops privileges (see [https.md](https.md)).
+proves `:run-as` drops privileges (see [https.md](https.md)).
 
 ## Before a pull request
 

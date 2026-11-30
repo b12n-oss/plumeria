@@ -52,7 +52,7 @@ The [guide](docs/guide/index.md) has a page per feature:
 [HTTPS](docs/guide/https.md), [WebSocket](docs/guide/websocket.md),
 [static files](docs/guide/static-files.md) and the rest, plus the
 [architecture](docs/guide/architecture.md) for anyone reading the code.
-[ROADMAP.md](ROADMAP.md) has what's next.
+HTTP/2 and HTTP/3 aren't planned: a reverse proxy in front covers them.
 
 ## Performance
 

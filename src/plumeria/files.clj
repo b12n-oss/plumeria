@@ -1,5 +1,5 @@
 (ns plumeria.files
-  "Conditional requests and byte ranges for file responses (F.15): HTTP dates
+  "Conditional requests and byte ranges for file responses: HTTP dates
   (RFC 9110 5.6.7), file ETags, Range parsing (RFC 9110 14), and `conditional`,
   which turns a 200 for a whole representation into a 304, 206 or 416 as the
   request asks. All of it is pure except wrap-file-conditions, which stats the
@@ -265,7 +265,7 @@
                                  :last-modified (or (hget hs "last-modified") (http-date mtime))
                                  :slice #(response/file-range f %1 %2)}))
         resp)))]
-    ;; both Ring arities (F.13b)
+    ;; both Ring arities
     (fn ([req] (post req (handler req)))
         ([req respond raise]
          (handler req

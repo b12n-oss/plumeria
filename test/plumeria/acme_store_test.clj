@@ -1,5 +1,5 @@
 (ns plumeria.acme-store-test
-  "F.19 Task 6: the ACME directory on disk."
+  "The ACME directory on disk."
   (:require [clojure.test :refer [deftest is run-tests]]
             [clojure.string :as str]
             [plumeria.acme.proto :as proto]

@@ -1,5 +1,5 @@
 (ns plumeria.handler-deadline-stall-test
-  "A.2 with a handler in a blocking C call, which a kill can't stop: the
+  ":handler-ms with a handler in a blocking C call, which a kill can't stop: the
   client still gets its 503 at the deadline, and the response the handler
   returns late is discarded with its body closed. Its own namespace, on one
   carrier, like handler_pool_stall_test."

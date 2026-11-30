@@ -1,5 +1,5 @@
 (ns plumeria.handler-pool
-  "A.3: the :handler-pool option. A request it picks runs its handler, and the
+  "The :handler-pool option. A request it picks runs its handler, and the
   user code producing its response body, on a jolt.fibers pool of its own, so
   a handler that blocks in a foreign call pins only that pool's carriers.
 

@@ -1,5 +1,5 @@
 (ns plumeria.handler-deadline-test
-  "A.2: :handler-ms kills a handler that runs past its deadline."
+  ":handler-ms kills a handler that runs past its deadline."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests]]
             [jolt.fibers :as fib]

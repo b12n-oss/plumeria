@@ -8,8 +8,8 @@
 
   GET /plaintext and GET /json are the ab endpoints. For the large-transfer
   cells (BIG=1 benchmark/run.sh): GET /big answers a fixed 32 MB body, POST
-  /upload counts a streamed body (F.12, nothing held in memory) and POST
-  /upload-buffered counts a body read whole before the handler (the P.2 path).
+  /upload counts a streamed body (nothing held in memory) and POST
+  /upload-buffered counts a body read whole before the handler (the in-place body read).
 
   For the gzip cells (GZIP=1 benchmark/run.sh), plumeria only: GET /page
   answers a fixed 12.6 KB JSON body as is, and GET /page-gz answers the same body
@@ -88,24 +88,24 @@
   (let [port   (Long/parseLong (or (System/getenv "PORT") "8081"))
         dir    (System/getenv "PLUMERIA_STATIC_DIR")
         ft     (some-> (System/getenv "PLUMERIA_FILE_THREADS") Long/parseLong)
-        ;; PLUMERIA_HANDLER_POOL=n (A.3): every request's handler and body on
+        ;; PLUMERIA_HANDLER_POOL=n: every request's handler and body on
         ;; an n-carrier :handler-pool, to measure the hop
         hpool  (some-> (System/getenv "PLUMERIA_HANDLER_POOL") not-empty Long/parseLong)
-        ;; HANDLER_MS=n (A.2): :handler-ms n, to measure the deadline's cost
+        ;; HANDLER_MS=n: :handler-ms n, to measure the deadline's cost
         hms    (some-> (System/getenv "HANDLER_MS") not-empty Long/parseLong)
         server (http/run-server (if dir (static/wrap-static app dir {:prefix "/static"}) app)
                                 {:port port
                                  :file-threads ft
                                  :handler-pool (when hpool {:size hpool})
                                  :handler-ms hms
-                                     ;; /upload streams its body (F.12): any size
+                                     ;; /upload streams its body: any size
                                      ;; up to :max-stream-body, nothing held;
                                      ;; /upload-buffered reads it whole, so the
                                      ;; 10 MiB default cap is raised for the 32 MB cell
                                      :stream-body (fn [req] (= "/upload" (:uri req)))
                                      :max-body (* 64 1024 1024)})]
     (println "listening on 127.0.0.1:" (:port server) "carriers:" (fib/carrier-count))
-    ;; PLUMERIA_TLS_DIR (F.7): a second server, HTTPS only, on PLUMERIA_TLS_PORT
+    ;; PLUMERIA_TLS_DIR: a second server, HTTPS only, on PLUMERIA_TLS_PORT
     ;; (default 8444; 0 for any free port) with that dir's a-cert.pem/a-key.pem
     (when-let [tls-dir (System/getenv "PLUMERIA_TLS_DIR")]
       (let [tls-port (Long/parseLong (or (System/getenv "PLUMERIA_TLS_PORT") "8444"))

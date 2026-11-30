@@ -16,7 +16,7 @@
 
   Trailing-slash note: exact matches are literal string comparison (`/foo/`
   and `/foo` are different keys), but param matching splits on `/` via
-  clojure.string/split, which drops trailing empty segments — so `/users/42/`
+  clojure.string/split, which drops trailing empty segments, so `/users/42/`
   and `/users/42` both match a `/users/:id` route. This asymmetry (param
   routes tolerate a trailing slash, exact routes don't) is a known quirk of
   the underlying split, not a deliberate normalization; don't rely on it.
@@ -24,7 +24,7 @@
   both an exact `/users/new` route and a param `/users/:id` route, a request
   to `/users/new` hits the exact handler, but `/users/new/` (trailing slash)
   MISSES the exact table and falls through to the param handler instead,
-  with `:path-params {:id \"new\"}` — a different handler entirely, not just
+  with `:path-params {:id \"new\"}`, a different handler entirely and not just
   a normalized version of the same match. A catch-all inherits the quirk:
   `/files/a/` captures \"a\", and `/files/` doesn't match `/files/*path`,
   so a shorter catch-all such as `/*all` answers `/files/` with
@@ -193,11 +193,11 @@
 
   A route that declares params (has a `:name` segment) is registered ONLY
   as a param route, never also as an exact-table entry for its own literal
-  path text — so a route always receives its declared params via
+  path text, so a route always receives its declared params via
   :path-params, even for the degenerate case of a request whose literal
   path happens to equal the route's own pattern string.
 
-  The handler it builds takes Ring's 1 or 3 arguments (F.13b): with
+  The handler it builds takes Ring's 1 or 3 arguments: with
   (req respond raise) it calls the route's handler with 3 too, and a 400,
   404, 405 or OPTIONS answer goes to respond."
   [routes]
@@ -205,7 +205,7 @@
         entries      (keep route->param-entry routes)
         tiers        [(vec (remove :splat entries)) (vec (filter :splat entries))]]
     ;; one dispatch for both arities: `call` runs the route's handler, a miss
-    ;; answers directly (F.13b: the 3-arity hands it to respond)
+    ;; answers directly (the 3-arity hands it to respond)
     (letfn [(dispatch [req call answer]
               (let [method       (:request-method req)
                     match-path   (:uri req)

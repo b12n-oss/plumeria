@@ -1,5 +1,5 @@
 (ns plumeria.acme-test
-  "F.19 Task 9: the background ACME task and its wiring into the server,
+  "The background ACME task and its wiring into the server,
   against the fake CA. The CA's :validate fetches the challenge from the
   server's own port 80 listener, so the real handler path is exercised."
   (:require [clojure.string :as str]

@@ -19,7 +19,7 @@
 
 (defn- start! []
   (future (http/http-listen PORT echo-handler {:idle-ms 5000}))
-  ;; F.11: the same handler behind a proxy on 127.0.0.1
+  ;; The same handler behind a proxy on 127.0.0.1
   (future (http/http-listen PROXY-PORT echo-handler {:idle-ms 5000 :trusted-proxies ["127.0.0.1"]}))
   (Thread/sleep 400))
 
@@ -80,7 +80,7 @@
     (is (= "localhost" (:server-name m)))
     (is (= "HTTP/1.0" (:protocol m)))))
 
-;; ---- proxy headers (F.11) ---------------------------------------------------
+;; ---- proxy headers ----------------------------------------------------------
 (def ^:private proxied-head
   (str "GET / HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 1.2.3.4\r\n"
        "X-Forwarded-Proto: https\r\nX-Forwarded-Host: ex.com\r\nConnection: close\r\n\r\n"))

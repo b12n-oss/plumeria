@@ -387,7 +387,7 @@
 ;; shutdown-agents lets the future threads that called OpenSSL exit while
 ;; System/exit runs; before OPENSSL_INIT_NO_ATEXIT that crashed about 5 exits
 ;; in 18 (OPENSSL_cleanup racing thread-exit destructors), so this tail checks it.
-;; ---- H.17: reload after the privilege drop ------------------------------
+;; ---- reload after the privilege drop ------------------------------------
 
 (def ^:private no-attrs (into-array java.nio.file.attribute.FileAttribute []))
 (defn tmp-pair
@@ -546,7 +546,7 @@
     (is (= c0 (tls/live-ctx-count)))
     (is (= s0 (tls/open-ssl-count)))))
 
-;; --- F.19: a registry that starts empty and takes an ACME pair ------------------
+;; --- a registry that starts empty and takes an ACME pair ------------------------
 
 (defn- acme-handle [] (tls/server {:acme {} :handshake-ms 100 :reload-ms 3600000} {:pairs []}))
 

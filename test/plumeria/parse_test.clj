@@ -70,21 +70,21 @@
   (is (= {:reject 400} (parse/frame-body "POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6")))
   (is (= {:chunked true} (parse/frame-body "POST / HTTP/1.1\r\nTransfer-Encoding: chunked")))
   (is (= {:reject 400} (parse/frame-body "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5")))
-  ;; H.6 — a malformed field-name (whitespace before the colon, or empty) rejects
+  ;; A malformed field-name (whitespace before the colon, or empty) rejects
   ;; 400; a whitespace-colon Transfer-Encoding is 400 (malformed), NOT 501.
   (is (= {:reject 400} (parse/frame-body "POST / HTTP/1.1\r\nTransfer-Encoding : chunked")))
   (is (= {:reject 400} (parse/frame-body "POST / HTTP/1.1\r\nContent-Length : 5")))
   (is (= {:reject 400} (parse/frame-body "POST / HTTP/1.1\r\n:leading")))
-  ;; H.6 — no space after the colon now parses (was silently dropped -> {:length 0})
+  ;; No space after the colon now parses (was silently dropped -> {:length 0})
   (is (= {:length 5}   (parse/frame-body "POST / HTTP/1.1\r\nContent-Length:5")))
-  ;; H.7 — a field-name char outside RFC-7230 tchar (1*tchar) rejects 400
+  ;; A field-name char outside RFC-7230 tchar (1*tchar) rejects 400
   (is (= {:reject 400} (parse/frame-body (str "POST / HTTP/1.1\r\nX" (char 11) "Y: v"))))  ; VT in name
   (is (= {:reject 400} (parse/frame-body (str "POST / HTTP/1.1\r\nX" (char 12) "Y: v"))))  ; FF in name
   (is (= {:reject 400} (parse/frame-body (str "POST / HTTP/1.1\r\nX" (char 0)  "Y: v"))))  ; NUL in name
   (is (= {:reject 400} (parse/frame-body "POST / HTTP/1.1\r\nX@Y: v")))                     ; separator @ in name
-  ;; H.7 regression — every tchar special (- _ ! etc.) is a VALID name char
+  ;; Regression: every tchar special (- _ ! etc.) is a VALID name char
   (is (= {:length 0}   (parse/frame-body "GET / HTTP/1.1\r\nX-Custom_Header!: v")))
-  ;; H.7 — a bare LF or bare CR anywhere in the head rejects 400 (line-terminator
+  ;; A bare LF or bare CR anywhere in the head rejects 400 (line-terminator
   ;; smuggling); the CRLFCRLF-terminated head still holds the bare byte internally.
   (is (= {:reject 400} (parse/frame-body "GET / HTTP/1.1\r\nHost: a\nb")))   ; internal bare LF
   (is (= {:reject 400} (parse/frame-body "GET / HTTP/1.1\r\nHost: a\rb")))   ; internal bare CR
@@ -102,14 +102,14 @@
   ;; OWS on both sides of the value is trimmed
   (is (= {"x-y" "z"}
          (:headers (parse/parse-head "GET / HTTP/1.1\r\nX-Y:   z  "))))
-  ;; H.7 — tchar specials are valid name chars; name is lowercased
+  ;; tchar specials are valid name chars; name is lowercased
   (is (= {"x-custom_header!" "v"}
          (:headers (parse/parse-head "GET / HTTP/1.1\r\nX-Custom_Header!: v"))))
-  ;; H.7 — a non-tchar name is dropped from the map (frame-body turns it into 400)
+  ;; A non-tchar name is dropped from the map (frame-body turns it into 400)
   (is (= {}
          (:headers (parse/parse-head "GET / HTTP/1.1\r\nX@Y: v")))))
 
-;; H.8 — the request line is exactly method SP target SP version: one space
+;; The request line is exactly method SP target SP version: one space
 ;; between three non-empty tokens, a token (tchar) method, and an HTTP/d.d version
 (deftest parse-head-strict-request-line
   (is (nil? (parse/parse-head "GET  / HTTP/1.1")))          ; two spaces
@@ -129,7 +129,7 @@
   (is (= "y=1" (:query-string (parse/parse-head "PATCH /x?y=1 HTTP/1.0"))))
   (is (= "HTTP/9.9" (:protocol (parse/parse-head "GET / HTTP/9.9")))))
 
-;; H.8 — head-level rejections: a header line with no colon (including an
+;; Head-level rejections: a header line with no colon (including an
 ;; obs-fold continuation) is 400, and a well-formed but unsupported HTTP version
 ;; is 505, checked after the structural rules (a malformed header still wins 400)
 (deftest frame-body-h8-rules
@@ -152,7 +152,7 @@
     (is (false? (parse/expects-continue? (req "HTTP/1.1" nil))))))
 
 (deftest connection-tokens
-  ;; H.10: Connection is a comma-separated token list, case-insensitive, and
+  ;; Connection is a comma-separated token list, case-insensitive, and
   ;; repeated Connection lines combine (RFC 9110 §5.3, §7.6.1)
   (is (= #{"close" "te"} (parse/connection-tokens "GET / HTTP/1.1\r\nConnection: close, TE")))
   (is (= #{"keep-alive"} (parse/connection-tokens "GET / HTTP/1.0\r\nConnection: Keep-Alive")))
@@ -190,7 +190,7 @@
   (is (= {:chunked true} (parse/frame-body "POST / HTTP/1.1\r\nTransfer-Encoding: \tchunked\t")))
   (is (= {:length 5} (parse/frame-body "POST / HTTP/1.1\r\nContent-Length: \t5 "))))
 
-;; P.3 pins: the loop rewrites of ows-trim, bare-eol? and split-target must
+;; Pins: the loop rewrites of ows-trim, bare-eol? and split-target must
 ;; answer exactly as the regex/nth versions did
 (deftest ows-trim-edges
   (is (= "" (get-in (parse/parse-head "GET / HTTP/1.1\r\nX: \t ") [:headers "x"])))
@@ -203,7 +203,7 @@
   (is (= ["/p" "q"] (parse/split-target "HtTpS://h/p?q")))
   (is (= ["/" nil] (parse/split-target "HTTP://h"))))
 
-;; P.3: analyze is one pass over the head answering what the three views do
+;; analyze is one pass over the head answering what the three views do
 (deftest analyze-agrees-with-the-views
   (doseq [h ["GET / HTTP/1.1\r\nHost: x"
              "POST /a?b HTTP/1.1\r\nContent-Length: 5\r\nConnection: close"

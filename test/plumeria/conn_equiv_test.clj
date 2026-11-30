@@ -1,5 +1,5 @@
 (ns plumeria.conn-equiv-test
-  "P.5: head-terminator, rewritten for speed, must find what the 6b6a258
+  "Head-terminator, rewritten for speed, must find what the 6b6a258
   version found, at every start offset, for arrays of CR, LF, ASCII, control
   and high (negative) bytes."
   (:require [clojure.test :refer [deftest is run-tests]]
