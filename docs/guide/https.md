@@ -88,7 +88,7 @@ throws `plumeria: :acme ...`.
   Names must be ASCII, so write an internationalized name in its `xn--` form.
 - `:directory` is required and has no default. `:staging` and `:production`
   name Let's Encrypt's two directories, and a string is any ACME directory.
-  Requiring it means a deploy can't quietly get untrusted staging
+  Requiring it means a deploy can't end up with untrusted staging
   certificates or spend production rate limits.
 - `:agree-tos` must be `true`. The account is created with the terms of
   service accepted, and plumeria won't accept them for you.

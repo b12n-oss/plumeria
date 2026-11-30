@@ -26,7 +26,7 @@
                         {:status 200
                          :headers {"Content-Type" "text/plain"}
                          :body (str "hello from jolt http — you asked for " (:uri req) "\n")}))
-                    ;; /count streams its body (F.12): an upload of any size up to
+                    ;; /count streams its body: an upload of any size up to
                     ;; :max-stream-body is counted without being held in memory
                     {:stream-body (fn [req] (= "/count" (:uri req)))})
   ;; http-listen returns at once (the server runs on fibers); keep the process up

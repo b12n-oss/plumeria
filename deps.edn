@@ -9,9 +9,9 @@
 ;;   jolt test [NS]       the whole suite, or one ns (socket | parse | response | conn | ...)
 ;;   jolt smoke           end-to-end curl gate  (=> HTTP-SMOKE OK)
 ;;   jolt leak-check      200-request RSS-stability spot-check
-;;   jolt emfile-check    the server keeps accepting after running out of fds (H.14)
-;;   jolt drop-check      as root (sudo env PATH="$PATH" jolt drop-check): :run-as really drops (H.17)
-;;   jolt acme-check      F.19 end to end against pebble (PEBBLE, PEBBLE_DIR; skips without them)
+;;   jolt emfile-check    the server keeps accepting after running out of fds
+;;   jolt drop-check      as root (sudo env PATH="$PATH" jolt drop-check): :run-as really drops
+;;   jolt acme-check      ACME end to end against pebble (PEBBLE, PEBBLE_DIR; skips without them)
 ;;   jolt bench           ab matrix vs minimal Undertow/Jetty (benchmark/README.md)
 ;;   jolt bench-micro     parser and renderer, microseconds per call
 ;;   jolt metrics         jolt-metrics report (also metrics:edn, metrics:json, metrics:html)
@@ -19,18 +19,18 @@
 ;;   jolt eval "(+ 1 2)"  evaluate a Jolt form
 ;;   jolt repl            a Jolt REPL with this project on the path
 {:paths ["src" "examples" "test"]
- ;; Ring 1.11's websocket protocols (F.6): one file of defprotocols, so a
+ ;; Ring 1.11's websocket protocols: one file of defprotocols, so a
  ;; handler written for ring.websocket runs on plumeria unchanged
  :deps {ring/ring-websocket-protocols {:git/url "https://github.com/ring-clojure/ring"
                                        :git/sha "6238fe0e2e4506e28a0ce6ade9ae514f7b02cbee"
                                        :deps/root "ring-websocket-protocols"}}
  :aliases {:test {:extra-paths ["test"]
-                  :extra-deps {;; plumeria.multipart's parser (F.17): opt-in for apps, so a
+                  :extra-deps {;; plumeria.multipart's parser: opt-in for apps, so a
                                ;; server that takes no uploads downloads nothing extra
                                jolt-lang/multipart {:git/url "https://github.com/jolt-lang/multipart"
                                                     :git/tag "v0.1.3"
                                                     :git/sha "4c9326ab7a88d4551f20c77b4135bfde4d6308a5"}
-                               ;; plumeria.acme's keys, JWS signing and thumbprints (F.19):
+                               ;; plumeria.acme's keys, JWS signing and thumbprints:
                                ;; opt-in for apps, an app that uses :acme adds it
                                jolt-lang/crypto {:git/url "https://github.com/jolt-lang/crypto"
                                                  :git/tag "v0.5.0"
@@ -40,7 +40,7 @@
                                                :deps/root "ring-core"}
                                ring/ring-codec {:git/url "https://github.com/ring-clojure/ring-codec"
                                                 :git/sha "1b2bdf11bcd057720141124e5f33c6f3e2a46790"}
-                               ;; java.util.Locale for ring's cookies and sessions (F.16)
+                               ;; java.util.Locale for ring's cookies and sessions
                                io.github.jolt-lang/time {:git/url "https://github.com/jolt-lang/time.git"
                                                          :git/tag "v0.0.19" :git/sha "5104b050e331ff4fadd7488c958bf121ca5c91d9"}}}
            ;; Code metrics report (jolt metrics): jolt-metrics' CLI. Report only.
@@ -163,7 +163,7 @@
              (System/exit exit)))}
 
   drop-check
-  {:doc "As root (sudo env PATH=\"$PATH\" jolt drop-check): :run-as nobody drops, can't regain root, still serves (H.17). Skips otherwise."
+  {:doc "As root (sudo env PATH=\"$PATH\" jolt drop-check): :run-as nobody drops, can't regain root, still serves. Skips otherwise."
    :task (do
            (check-jolt!)
            (let [run (fn [locked]
@@ -174,7 +174,7 @@
              (System/exit (if (and (zero? a) (zero? b)) 0 1))))}
 
   acme-check
-  {:doc "F.19 against pebble (Let's Encrypt's test CA): PEBBLE=<binary or on PATH>, PEBBLE_DIR=<checkout>. Skips without them."
+  {:doc "ACME end to end against pebble (Let's Encrypt's test CA): PEBBLE=<binary or on PATH>, PEBBLE_DIR=<checkout>. Skips without them."
    :task (do
            (check-jolt!)
            (let [pebble (or (System/getenv "PEBBLE") (some-> (fs/which "pebble") str))

@@ -1,5 +1,5 @@
 (ns plumeria.acme-proto-test
-  "F.19 Task 5: the pure ACME pieces (options, timing, keys, JWS)."
+  "The pure ACME pieces (options, timing, keys, JWS)."
   (:require [clojure.test :refer [deftest is run-tests]]
             [clojure.string :as str]
             [plumeria.acme.proto :as p]

@@ -1,18 +1,18 @@
 (ns plumeria.response
-  "Pure HTTP/1.1 response renderer. Data in, wire string/bytes out — no I/O.
+  "Pure HTTP/1.1 response renderer. Data in, wire string/bytes out, no I/O.
 
   render emits a complete response (headers + body) with a correct (UTF-8
   byte-count) Content-Length. render-head emits just the status line + headers
   for a response whose body is written separately: a STREAMING one
   (Transfer-Encoding: chunked in place of Content-Length, or no framing header
   for an HTTP/1.0 client, whose body ends when the connection closes) or a
-  File (Content-Length from its size) — paired with chunk (wire-encode one chunk of a
+  File (Content-Length from its size), paired with chunk (wire-encode one chunk of a
   chunked-transfer body) and chunk-end (the terminating zero-length chunk) for
   a handler that writes its body incrementally via plumeria.write's
   :stream mechanism. Both render and render-head take the framework-chosen
-  Connection value (\"close\" or \"keep-alive\", passed in by the caller —
+  Connection value (\"close\" or \"keep-alive\", passed in by the caller;
   plumeria.connection decides keep-alive vs close per HTTP/1.1 rules); header
-  names are lower-cased (valid — HTTP header names are case-insensitive), a
+  names are lower-cased (valid, since HTTP header names are case-insensitive), a
   header whose name isn't a token or whose value holds CR, LF or NUL is dropped
   (no response splitting), and framework framing headers
   (content-length/transfer-encoding, connection) always WIN over user-supplied
@@ -47,7 +47,7 @@
   [status]
   (str "HTTP/1.1 " status " " (get reasons status "") "\r\n"))
 
-;; the status line of every status with a reason phrase, built once (P.3)
+;; the status line of every status with a reason phrase, built once
 (def ^:private status-lines
   (into {} (map (fn [s] [s (status-line s)])) (keys reasons)))
 
@@ -70,7 +70,7 @@
 (defn- safe-header?
   "Whether a response header can go on the wire as given: the name a token
   (RFC 9110 §5.1) and the value free of control characters other than HTAB
-  (§5.5). CR and LF could split the response (H.11), so render drops such a
+  (§5.5). CR and LF could split the response, so render drops such a
   header, as Igropyr's header-safe? does."
   [[^String k ^String v]]
   (and (ascii-token? k) (safe-value? v)))
@@ -89,11 +89,11 @@
 
 (defn dropped-headers
   "Lower-cased names of the headers in a handler's `headers` that render drops
-  at least one line of, because safe-header? refuses it (H.11). Names only: a
+  at least one line of, because safe-header? refuses it. Names only: a
   refused value may hold anything, CR and LF included."
   [headers]
   ;; every response runs this; checking in place first skips the lower-casing
-  ;; and the pairs when every header is plainly safe (P.5)
+  ;; and the pairs when every header is plainly safe
   (if (every? (fn [[k v]] (surely-safe? k v)) headers)
     []
     (dropped-headers-slow headers)))
@@ -106,7 +106,7 @@
                    (when-not (every? (fn [x] (safe-header? [lc (str x)])) (if (sequential? v) v [v]))
                      lc)))]
     ;; every response runs this (respond! reports each drop), and almost every
-    ;; response drops nothing: answer [] without building the list (P.3)
+    ;; response drops nothing: answer [] without building the list
     (if (every? (fn [kv] (nil? (unsafe kv))) headers)
       []
       (vec (distinct (keep unsafe headers))))))
@@ -124,7 +124,7 @@
   [headers]
   ;; reduce into a transient map is what (into {} pairs) did: the same
   ;; iteration order, and a later lower-cased duplicate replaces the earlier one
-  ;; in place (P.3: the lazy keep/map/vals/cat chain cost 2 us for one header)
+  ;; in place (the lazy keep/map/vals/cat chain cost 2 us for one header)
   (let [lines-of (fn [k v]
                    (let [lc (str/lower-case (if (keyword? k) (name k) (str k)))]
                      [lc (if (sequential? v)
@@ -252,7 +252,7 @@
 (defrecord FileRange [file offset length])
 
 (defn file-range
-  "A response body of `length` bytes of `file` from byte `offset` (F.15): core
+  "A response body of `length` bytes of `file` from byte `offset`: core
   sends exactly those bytes with that Content-Length, read on the server's disk
   pool like a whole File. Throws IllegalArgumentException unless `file` is a
   java.io.File and `offset` and `length` are non-negative integers."
@@ -271,7 +271,7 @@
   else (nil, String, byte[], numbers, maps)."
   [body]
   (cond
-    ;; the common bodies first: instance? costs ~0.25 us each in jolt (P.5)
+    ;; the common bodies first: instance? costs ~0.25 us each in jolt
     (or (nil? body) (string? body) (bytes? body)) :buffered
     (instance? java.io.File body)        :file
     (instance? FileRange body)           :file
@@ -344,7 +344,7 @@
 (defn chunk
   "Wire-encode one chunk of a chunked-transfer-encoded body: hex-size CRLF,
   the bytes of `data` (data->bytes: a byte[] as is, else the UTF-8 of its str),
-  CRLF. Returns nil for empty data — NOT a zero-length chunk. A zero-length
+  CRLF. Returns nil for empty data, NOT a zero-length chunk. A zero-length
   chunk IS the wire's end-of-body terminator (see chunk-end); emitting one
   mid-stream would end the body early while the connection keeps writing after
   it, corrupting the framing for whatever comes next."

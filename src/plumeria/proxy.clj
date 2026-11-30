@@ -1,5 +1,5 @@
 (ns plumeria.proxy
-  "Proxy headers (F.11). With :trusted-proxies set, a request that arrives from
+  "Proxy headers. With :trusted-proxies set, a request that arrives from
   one of those addresses has :remote-addr, :scheme, :server-name and
   :server-port taken from its Forwarded header (RFC 7239), or failing that its
   X-Forwarded-* headers. Pure: addresses and CIDR ranges are parsed here by

@@ -1,5 +1,5 @@
 (ns plumeria.acme.proto
-  "The pure parts of ACME (F.19): option validation, renewal timing, backoff,
+  "The pure parts of ACME: option validation, renewal timing, backoff,
   Retry-After, account keys, the JWK thumbprint and JWS signing (RFC 7515,
   RFC 8555 section 6). Needs jolt-lang/crypto, which an app that uses :acme
   adds; nothing outside plumeria.acme* requires this namespace."

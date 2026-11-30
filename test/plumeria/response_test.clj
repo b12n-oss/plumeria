@@ -47,7 +47,7 @@
   (is (str/starts-with? (response/render-head {:status 299} "close") "HTTP/1.1 299 \r\n")))
 
 (deftest bodyless-statuses-and-head
-  ;; H.9: 1xx, 204 and 304 never carry a body or framing headers
+  ;; 1xx, 204 and 304 never carry a body or framing headers
   (doseq [s [204 304 101]]
     (let [out (response/render {:status s :body "stray"
                                 :headers {"Content-Length" "5" "Transfer-Encoding" "chunked"}}
@@ -79,7 +79,7 @@
   (is (not (response/bodyless-status? 404))))
 
 (deftest unsafe-response-headers-are-dropped
-  ;; H.11: a CR, LF or NUL in a header value, or a name that isn't a token,
+  ;; A CR, LF or NUL in a header value, or a name that isn't a token,
   ;; would let a handler (or the data it echoes) split the response
   (doseq [out [(response/render {:body "x" :headers {"X-Evil" "a\r\nSet-Cookie: pwned=1"
                                                      "Bad Name" "v"
@@ -148,7 +148,7 @@
     (is (not (str/includes? out "content-length")))))
 
 (deftest render-head-unchunked-for-a-close-delimited-body
-  ;; F.2b: an HTTP/1.0 stream has no framing header at all; closing the
+  ;; An HTTP/1.0 stream has no framing header at all; closing the
   ;; connection ends the body.
   (let [out (response/render-head {:status 200 :headers {"Transfer-Encoding" "chunked"
                                                          "Content-Length" "42"
@@ -242,7 +242,7 @@
     (is (str/includes? out "s: p\r\ns: q\r\n"))
     (is (not (str/includes? out "s: 1")))))
 
-;; P.3 pin: today's exact output for safe, unsafe, keyword and multi-line
+;; Pin: today's exact output for safe, unsafe, keyword and multi-line
 ;; headers and an unknown status, kept by the StringBuilder renderer
 (deftest safe-header-loop-edges
   (is (= "HTTP/1.1 200 OK\r\nx-a: v\tw\r\nx-c: 7\r\nx-d: 1\r\nx-d: 3\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"

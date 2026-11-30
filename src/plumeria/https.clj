@@ -1,5 +1,5 @@
 (ns plumeria.https
-  "Helpers for serving HTTPS (F.7), pure: they never load OpenSSL.
+  "Helpers for serving HTTPS, pure: they never load OpenSSL.
   `redirect-handler` answers the plain-HTTP listener that `:redirect-http`
   starts, and `wrap-hsts` adds Strict-Transport-Security to HTTPS responses."
   (:require [clojure.string :as str]
@@ -41,7 +41,7 @@
   and query over https on `:https-port` (no port in the URL for 443), or 400
   when the Host header is missing, blank or not a host name.
 
-  With `:acme {:challenges atom :serving? fn :retry-after-s fn}` (F.19) it
+  With `:acme {:challenges atom :serving? fn :retry-after-s fn}` it
   first answers GET/HEAD `/.well-known/acme-challenge/<token>` for any Host:
   200 with the atom's key authorization, 404 for an unknown token. While
   `(serving?)` is false every other request gets 503 with Retry-After."

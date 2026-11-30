@@ -1,5 +1,5 @@
 (ns plumeria.acme.store
-  "The ACME directory on disk (F.19): account keys per CA directory, the
+  "The ACME directory on disk: account keys per CA directory, the
   certificate pair and state.edn. Every write goes to a temporary file in the
   same directory with its permissions already set, then an atomic rename.
   Needs jolt-lang/crypto, like plumeria.acme.proto."

@@ -1,5 +1,5 @@
 (ns plumeria.stream-body-test
-  "F.12 gate: request bodies streamed to handlers that ask (:stream-body). The
+  "Request bodies streamed to handlers that ask (:stream-body). The
   handler reading before the body is all sent, round trips and pipelining, the
   lazy 100, drain-or-close, the per-read timeout, failure statuses, the
   :max-stream-body cap and the predicate. Real http-listen on background

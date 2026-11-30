@@ -6,7 +6,7 @@
 writes, its own rejects (400, 408, 413, 431, 505) included, with an entry map:
 `:request-method :uri :query-string :protocol :status :bytes :duration-ms
 :remote-addr :user-agent :referer :time-ms`, plus `:websocket?` for a `101`
-(logged when the upgrade is answered). `:bytes` is what actually went out,
+(logged when the upgrade is answered). `:bytes` is what went out,
 head included (plaintext bytes under TLS). For a request line that didn't
 parse, the method, URI and protocol are nil.
 

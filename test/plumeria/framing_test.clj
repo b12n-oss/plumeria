@@ -1,5 +1,5 @@
 (ns plumeria.framing-test
-  "H.1 gate: the request-framing rejections (400/413/431/501) asserted at the
+  "The request-framing rejections (400/413/431/501) asserted at the
   wire level, plus a valid 200. Real http-listen on a background future; each
   case is a fresh raw request via plumeria.test-client."
   (:require [clojure.test :refer [deftest is run-tests testing]]
@@ -39,24 +39,24 @@
   (Thread/sleep 400)
   (is (str/includes? (status "GET / HTTP/1.1\r\nContent-Length: abc\r\n\r\n") "400"))          ; malformed CL
   (is (str/includes? (status "GET / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n") "501")) ; TE coding other than chunked
-  (is (str/includes? (status "GET / HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n") "400")) ; WS-before-colon TE -> 400 (H.6)
-  (is (str/includes? (status (str "GET / HTTP/1.1\r\nX" (char 11) "Y: v\r\n\r\n")) "400")) ; VT field-name -> 400 (H.7)
-  (is (str/includes? (status "GET / HTTP/1.1\r\nX: a\nContent-Length: 5\r\n\r\n") "400")) ; internal bare LF -> 400 (H.7)
-  (is (str/includes? (status "GET / HTTP/1.1\nHost: x\n\n") "400")) ; pure bare-LF terminator -> 400 (H.7)
+  (is (str/includes? (status "GET / HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n") "400")) ; WS-before-colon TE -> 400
+  (is (str/includes? (status (str "GET / HTTP/1.1\r\nX" (char 11) "Y: v\r\n\r\n")) "400")) ; VT field-name -> 400
+  (is (str/includes? (status "GET / HTTP/1.1\r\nX: a\nContent-Length: 5\r\n\r\n") "400")) ; internal bare LF -> 400
+  (is (str/includes? (status "GET / HTTP/1.1\nHost: x\n\n") "400")) ; pure bare-LF terminator -> 400
   (is (str/includes? (status "GET / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n") "400")) ; dup CL
   (is (str/includes? (status "garbage\r\n\r\n") "400"))                                        ; bad request line
   (is (str/includes? (status "POST / HTTP/1.1\r\nContent-Length: 99\r\n\r\n") "413"))          ; body > max-body
   ;; an UNTERMINATED head that overflows max-head (no CRLFCRLF) -> 431
   (is (str/includes? (status (str "GET /" (apply str (repeat 90 "a")) " HTTP/1.1\r\n")) "431"))
-  ;; H.16: a TERMINATED head over max-head, sent in one write -> 431 too
+  ;; A TERMINATED head over max-head, sent in one write -> 431 too
   (is (str/includes? (status (str "GET /" (apply str (repeat 90 "a")) " HTTP/1.1\r\n\r\n")) "431"))
   (is (str/includes? (status "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") "200")) ; valid
-  ;; H.8: wire versions of the parser rules
+  ;; Wire versions of the parser rules
   (is (str/includes? (status "GET / HTTP/9.9\r\nHost: x\r\n\r\n") "505"))                 ; unsupported version
   (is (str/includes? (status "GET / HTTP/1.1\r\nbogus-line\r\n\r\n") "400"))              ; colon-less line
   (is (str/includes? (status "GET / HTTP/1.1\r\nX-A: 1\r\n folded\r\n\r\n") "400"))      ; obs-fold
   (is (str/includes? (status "GET  / HTTP/1.1\r\n\r\n") "400"))                           ; two spaces
-  ;; stalled body (H.8: now 408): a complete head declaring 5 body bytes (<=
+  ;; stalled body (now 408): a complete head declaring 5 body bytes (<=
   ;; max-body 8, so read-body! PARKS rather than 413-ing), none sent. The request
   ;; has started, so when :request-ms (900) passes the server answers 408 and
   ;; closes, well under the 2000ms client recv-timeout.

@@ -14,8 +14,8 @@
 (def ^:const READ-MIN 4096)
 
 (defprotocol Transport
-  "A connection that isn't a plain java.net.Socket (a plumeria.tls TlsConn,
-  F.7). read!, write!, close!, remote-addr and local-port dispatch to it and
+  "A connection that isn't a plain java.net.Socket (a plumeria.tls
+  TlsConn). read!, write!, close!, remote-addr and local-port dispatch to it and
   it answers by their contract: bytes | :eof, true | false, never a throw.
   `-release!` frees what the transport holds (only the owning fiber calls
   it); `-goodbye` answers the bytes to send before closing (a TLS
@@ -46,7 +46,7 @@
 (defn- top-up
   "After a read of READ-MIN bytes into the larger `buf`, read what else has
   arrived already; the new count. available() costs 1.3 KB and 2 us in jolt,
-  and a request head rarely needs it (P.5), so only a read that filled
+  and a request head rarely needs it, so only a read that filled
   READ-MIN asks, and a large body still moves in big reads."
   [^java.io.InputStream in ^bytes buf n]
   (let [more (min (- (alength buf) n) (.available in))]
@@ -63,7 +63,7 @@
   (try
     (.setSoTimeout s (int (max 0 timeout-ms)))
     ;; jolt keeps one native receive buffer per socket, grown to the largest
-    ;; read asked for, so a read asks for READ-MIN, not the whole buffer (P.3)
+    ;; read asked for, so a read asks for READ-MIN, not the whole buffer
     (let [in   (.getInputStream s)
           cap  (alength buf)
           n    (.read in buf 0 (int (min cap READ-MIN)))
@@ -89,7 +89,7 @@
   ([s timeout-ms] (read! s timeout-ms (byte-array READ-CHUNK)))
   ;; `buf` is the caller's scratch buffer, reused read after read (one per
   ;; connection: allocating 64 KB per read cost 4.6 us and fed the collector
-  ;; ~1.5 GB/s under keep-alive load, P.3). The answer is always a fresh array.
+  ;; ~1.5 GB/s under keep-alive load). The answer is always a fresh array.
   ([s timeout-ms ^bytes buf]
    (if (instance? Socket s)
      (read-socket s timeout-ms buf)

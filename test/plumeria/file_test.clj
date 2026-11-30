@@ -1,5 +1,5 @@
 (ns plumeria.file-test
-  "F.15: File and file-range response bodies in core, over a real server."
+  "File and file-range response bodies in core, over a real server."
   (:require [clojure.test :refer [deftest is run-tests]]
             [jolt.fibers :as fibers]
             [plumeria.core :as http]

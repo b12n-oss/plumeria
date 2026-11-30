@@ -1,5 +1,5 @@
 (ns plumeria.acme.http
-  "A small private HTTPS client for the ACME calls (F.19). It is not a public
+  "A small private HTTPS client for the ACME calls. It is not a public
   HTTP client: https only, Connection: close, one request per connection.
   Callers run it only on the :plumeria-acme pool, because it resolves DNS."
   (:require [clojure.string :as str]

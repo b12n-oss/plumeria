@@ -1,5 +1,5 @@
 (ns plumeria.stream-test
-  "F.2 gate: a handler that writes its response body incrementally via
+  "A handler that writes its response body incrementally via
   :stream, chunk-encoded on the wire."
   (:require [clojure.test :refer [deftest is run-tests]]
             [plumeria.core :as http]
@@ -100,7 +100,7 @@
       (is (str/includes? resp "500"))                  ; got the 500 fallback
       (is (not (str/includes? resp "served /b"))))))   ; /b NOT served -> connection closed
 
-;; ---- F.2b: HTTP/1.0 gets a close-delimited stream ---------------------------
+;; ---- HTTP/1.0 gets a close-delimited stream ---------------------------------
 (defn- http10-server [port]
   (future (http/http-listen port
                             (fn [req]
@@ -162,7 +162,7 @@
 
 (deftest http10-mid-stream-throw-just-closes
   ;; The bytes written before the throw go out, then the close; a 1.0 client
-  ;; can't tell this from a complete body (documented limit of F.2b).
+  ;; can't tell this from a complete body (a documented limit).
   (http10-server (+ PORT 14))
   (let [fd (client/connect "127.0.0.1" (+ PORT 14))]
     (client/set-recv-timeout! fd 2000)

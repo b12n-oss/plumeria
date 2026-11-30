@@ -95,7 +95,7 @@ whole, trailers checked and dropped; a malformed body is `400`, oversized
 `:server-port`, `:server-name`, `:remote-addr`; when the peer is in
 `:trusted-proxies`, `plumeria.proxy/forwarded-request` rewrites them from the
 `Forwarded` or `X-Forwarded-*` headers, taking the rightmost untrusted hop as the
-client, F.11) and wraps the bytes as `:body`, a
+client) and wraps the bytes as `:body`, a
 `ByteArrayInputStream` → the handler → a dispatch on
 `plumeria.response/body-kind` → write → either read the next request
 (keep-alive) or close. The body kind picks the writer: a `File` goes out with
@@ -134,7 +134,7 @@ Content-Length is checked against `:max-stream-body` (over it is `413`, no
 `100`), the window switches to per-read mode (below), and the handler gets as
 `:body` the `InputStream` from `conn/body-stream`, which pulls decoded bytes
 from the reader as the handler reads. A chunked body goes through the same
-step-wise decoder as `read-chunked!`, so the F.1 limits apply with
+step-wise decoder as `read-chunked!`, so the chunked-body limits apply with
 `:max-stream-body` in place of `:max-body`. The `100 Continue` is sent on the
 handler's first read rather than before the handler runs.
 
@@ -208,14 +208,14 @@ which no longer apply, because Jolt now does the parking itself:
 
 - **`without-preemption` around every `uv_run`**, so a timer interrupt couldn't
   switch fibers inside a libuv callback's C frame.
-- **A park/resume handshake** with a one-shot wakeup permit (`H.5`), so a
+- **A park/resume handshake** with a one-shot wakeup permit, so a
   callback firing before the fiber parked wasn't lost.
 - **Manual memory discipline**: every `foreign-callable`, buffer, request and
   handle freed at a defined point, handles torn down with `uv_close`.
 - **libuv's read cases** (`nread` > 0, == 0, < 0) handled explicitly.
 - **An interruptible read plus a recurring idle timer**, because closing a
   socket couldn't unblock a parked read, and a still-unexplained
-  jolt-core/libuv lost wakeup (`H.7b`) needed retries.
+  jolt-core/libuv lost wakeup needed retries.
 
 The design notes and the investigation of that lost wakeup are kept outside
 this repository.

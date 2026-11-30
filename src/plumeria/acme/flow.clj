@@ -1,5 +1,5 @@
 (ns plumeria.acme.flow
-  "One RFC 8555 certificate order, start to finish (F.19). `issue!` runs on the
+  "One RFC 8555 certificate order, start to finish. `issue!` runs on the
   :plumeria-acme pool only: it resolves DNS and does file I/O. It writes
   nothing to the ACME directory except the account URL (store/save-account-url!);
   the caller saves the returned pair. Needs jolt-lang/crypto, like proto."

@@ -5,7 +5,7 @@
   kind: write-resp! for a buffered body, the chunked (or, for HTTP/1.0,
   close-delimited) stream writer for an InputStream, a seq or a :stream fn,
   and the file transfer for a java.io.File or response/file-range, whose
-  bytes are read on the server's disk pool (F.15), never on the connection
+  bytes are read on the server's disk pool, never on the connection
   fiber. Every writer answers true only if the whole response went out, so
   the caller can decide keep-alive. No server state here: errors go to the
   `report` fn the caller passes."
@@ -18,7 +18,7 @@
   "Render `resp` with the given Connection value and write it with `send!` (a
   (fn [bytes]) answering true/false, see deadline-writer). Returns true only
   if it rendered normally AND the write succeeded; false if render threw (a
-  500/close fallback was sent) OR the write failed — in either case the caller
+  500/close fallback was sent) OR the write failed. In either case the caller
   must NOT keep the connection alive. `head?` renders the answer to a HEAD
   request (headers only)."
   ([send! resp connection] (write-resp! send! resp connection false))
@@ -88,7 +88,7 @@
   "Run `stream-fn` with a write! closure that frames each call (a chunk, or
   raw bytes when not `chunked?`) and sends it, then the chunked terminator.
   Answers true only if every send succeeded and the stream didn't throw. With
-  a `pool` (A.3: the request's :handler-pool) all of it runs there, the
+  a `pool` (the request's :handler-pool) all of it runs there, the
   connection fiber parked until it ends; `send!` is safe from any fiber. A
   pool that can't take it (shut down) is a failed stream: :stream-threw."
   [send! stream-fn chunked? report pool]
@@ -102,13 +102,13 @@
 (defn- write-stream!
   "Write a streaming response: the header block, then (:stream resp) driven
   via a write! closure that chunk-encodes each call, then the terminator.
-  Returns true only if every step succeeded — same true/false contract as
-  write-resp!, consumed identically by the keep-alive gate in plumeria.connection.
+  Returns true only if every step succeeded, the same true/false contract as
+  write-resp!, consumed identically by the keep-alive check in plumeria.connection.
   A HEAD request or a bodyless status writes the header block alone and never
   runs the stream fn. `opts`: {:connection :head? :chunked? :report
   :handler-pool}.
 
-  With :chunked? false (an HTTP/1.0 client, F.2b) each write! goes out as
+  With :chunked? false (an HTTP/1.0 client) each write! goes out as
   raw bytes with no terminator, and the caller closes the connection to end
   the body. Such a client can't tell a stream cut short by a throw from a
   complete one; HTTP/1.0 has no way to say so."
@@ -144,7 +144,7 @@
                (and (send! out) (recur (+ sent r))))
              false)))))))
 
-;; ---- File bodies on the disk pool (F.15) ----------------------------------
+;; ---- File bodies on the disk pool -----------------------------------------
 ;; A File or file-range body is read on the server's disk pool, never on the
 ;; connection fiber: one producer fiber per transfer opens the file, seeks and
 ;; reads WRITE-SLICE slices into a channel of 2; the connection fiber writes

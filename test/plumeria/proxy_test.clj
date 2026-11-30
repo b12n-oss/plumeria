@@ -1,5 +1,5 @@
 (ns plumeria.proxy-test
-  "F.11: trusted proxy addresses, Forwarded/X-Forwarded-* parsing and the
+  "Trusted proxy addresses, Forwarded/X-Forwarded-* parsing and the
   rightmost-untrusted walk. Pure; no sockets."
   (:require [clojure.test :refer [deftest is run-tests]]
             [plumeria.proxy :as proxy]))

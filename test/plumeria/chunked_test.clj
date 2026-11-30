@@ -1,5 +1,5 @@
 (ns plumeria.chunked-test
-  "F.1 gate: chunked request bodies over the wire. Decoding, pipelining after a
+  "Chunked request bodies over the wire. Decoding, pipelining after a
   chunked body, the framing rejects, 100-continue on the chunked path, and the
   request deadline. Real http-listen on a background future; raw requests via
   plumeria.test-client."

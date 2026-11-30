@@ -28,7 +28,7 @@ The keep-alive gap to the JVM servers isn't fibers. A bare `jolt.socket`
 loop costs about the same server CPU per request with a fiber per connection
 as with a thread per connection, and fewer fiber carriers didn't help.
 
-Two rounds of work (`P.3` and `P.5` in the [roadmap](../../ROADMAP.md)) cut
+Two rounds of work cut
 plumeria's own request path. On jolt 0.8.32 (2026-11-30, load 7.5-9.4)
 plumeria used 88 µs of server CPU per keep-alive request with one client and
 about 140 µs with ten. A bare loop that reads a head and writes a fixed

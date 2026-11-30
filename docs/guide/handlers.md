@@ -87,13 +87,13 @@ be blocked at once. A pool carrier stuck in a call still holds every fiber
 queued on it, so a pool that's too small queues picked requests behind each
 other, though the unpicked ones keep going. Two things the pool can't fix:
 
-- **Bind blocking C calls with `{:blocking true}`.** Without it
+- Bind blocking C calls with `{:blocking true}`. Without it
   (`(ffi/defcfn c-sleep "usleep" [:uint32] :int)`), Chez's collector waits for
   the call to return before it can run, so any thread that allocates stalls
   until then, pool or not. On jolt 0.8.25 an allocating fiber waited 1.44 s
   behind a 1.5 s `usleep` on a pool carrier, and 40 ms once the binding had
   `{:blocking true}`.
-- **Stop can't interrupt a stuck call.** The drain waits up to its timeout for
+- Stop can't interrupt a stuck call. The drain waits up to its timeout for
   a handler to answer, then the stop fn answers `false`, as for any connection
   that won't finish.
 

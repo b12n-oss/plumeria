@@ -1,4 +1,4 @@
-;; F.19 gate, run by `jolt acme-check` against pebble (Let's Encrypt's test CA).
+;; Run by `jolt acme-check` against pebble (Let's Encrypt's test CA).
 ;; The task starts pebble and passes what it made in the environment:
 ;;   ACME_CHECK_CA        pebble's minica PEM (trusted for the ACME directory)
 ;;   ACME_CHECK_ROOT      the root pebble issues from, fetched from its management API

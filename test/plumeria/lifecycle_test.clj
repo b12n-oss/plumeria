@@ -1,5 +1,5 @@
 (ns plumeria.lifecycle-test
-  "H.12/H.13/H.14 gate: the write timeout, the connection cap, the stop fn's
+  "The write timeout, the connection cap, the stop fn's
   graceful drain, and the accept loop outliving a failed accept, each against
   a real http-listen on its own port."
   (:require [clojure.test :refer [deftest is run-tests]]
@@ -40,7 +40,7 @@
     (let [resp (client/recv-all d)] (client/close d) resp)))
 
 (deftest stalled-reader-is-cut-off
-  ;; H.12: the client asks for a large body and then doesn't read. Once the
+  ;; The client asks for a large body and then doesn't read. Once the
   ;; kernel buffers fill, the server's write parks; :write-ms bounds that, so
   ;; the client finds fewer bytes than the full body when it finally reads.
   (let [b     (byte-array BIG)
@@ -58,7 +58,7 @@
       (is (< n BIG)))))
 
 (deftest a-slow-reader-that-keeps-reading-is-not-cut-off
-  ;; H.12: :write-ms bounds a write that makes no progress, not a long one. A
+  ;; :write-ms bounds a write that makes no progress, not a long one. A
   ;; client that pauses 40 ms after every read drains each 64 KB slice well
   ;; inside :write-ms, yet takes seconds over 2 MB, far past it, and still gets
   ;; all of it.
@@ -84,7 +84,7 @@
       (is (> (- (now) t0) 1000)))))                    ; and it ran well past :write-ms
 
 (deftest connection-cap-answers-503
-  ;; H.13: with :max-connections 2 and two connections open, a third gets 503
+  ;; With :max-connections 2 and two connections open, a third gets 503
   ;; and is closed; once one of the two closes, a new one is served again.
   (let [port  (+ PORT 1)
         stop! (http/http-listen port (fn [_] {:status 200 :body "ok"})
@@ -115,7 +115,7 @@
     (stop!)))
 
 (deftest stop-drains-in-flight-and-closes-idle
-  ;; H.13: stop! closes an idle keep-alive connection at once, lets an
+  ;; Stop! closes an idle keep-alive connection at once, lets an
   ;; in-flight request finish (with Connection: close), refuses new
   ;; connections, and answers true once every connection is gone.
   (let [port    (+ PORT 2)
@@ -150,7 +150,7 @@
       (is (thrown? Exception (client/connect "127.0.0.1" port))))))
 
 (deftest stop-gives-up-after-the-drain-timeout
-  ;; H.13: a handler that outlives the drain timeout gets its connection
+  ;; A handler that outlives the drain timeout gets its connection
   ;; closed, and stop! answers false instead of waiting for it.
   (let [port    (+ PORT 3)
         entered (promise)
@@ -172,7 +172,7 @@
       (is (< ms 1500)))))
 
 (deftest accept-loop-survives-failed-accepts
-  ;; H.14: accept! answering :failed (EMFILE and the like) used to end the
+  ;; Accept! answering :failed (EMFILE and the like) used to end the
   ;; accept loop, so the server never took another connection. Three failures
   ;; first, then the real accept: the request must still be served, and stop!
   ;; must still end the loop and drain.

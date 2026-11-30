@@ -252,8 +252,8 @@ run_ab() { # label port mode c [path] [header]   (mode: plain|ka)
 
 # The large-transfer cells (plumeria only: the references don't serve these
 # routes): three timed curls each of a 32 MB GET /big, a 32 MB POST /upload
-# (a streamed body, F.12) and a 32 MB POST /upload-buffered (read whole before
-# the handler, the P.2 path). A non-200, a short body or a failed curl prints
+# (a streamed body) and a 32 MB POST /upload-buffered (read whole before
+# the handler, the in-place body read). A non-200, a short body or a failed curl prints
 # FAILED with what came back instead of a timing.
 BIG_BYTES=33554432
 big_get() { # label port
@@ -370,7 +370,7 @@ fi
 # HTTPS cells (plumeria): keep-alive /plaintext over TLS next to the same
 # run's plaintext cell, and new connections (no -k: one handshake per request)
 # ab is one single-threaded client, and its TLS new-connection rate tops out
-# near 300/s on its own side (P.4: the server waits on ab between handshake
+# near 300/s on its own side (the server waits on ab between handshake
 # flights). This cell runs PROCS parallel `openssl s_time -new` clients for
 # STIME_SECS each, one new TLS 1.2 connection plus a GET /plaintext per
 # connection, and prints their summed rate.
@@ -404,7 +404,7 @@ if [ -n "${TLS:-}" ] && wants plumeria; then
   # plain-http probe can't speak to it)
   for _ in $(seq 1 60); do grep -q '^tls listening on' "$PLUMERIA_LOG" && break; sleep 1; done
   echo
-  echo "--- HTTPS (F.7): /plaintext over TLS 1.2 (ECDSA P-256), plumeria ---"
+  echo "--- HTTPS: /plaintext over TLS 1.2 (ECDSA P-256), plumeria ---"
   ab -n 2000 -c 10 -k -f TLS1.2 "https://127.0.0.1:$PLUMERIA_TLS_PORT/plaintext" >/dev/null 2>&1 || true
   for c in $C_LIST; do
     run_ab "plumeria http" "$PLUMERIA_PORT" ka "$c"

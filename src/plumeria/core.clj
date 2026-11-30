@@ -13,10 +13,10 @@
   read deadline; size limits bound the request itself. Streaming responses go
   through a handler's :stream key (see plumeria.response). A java.io.File or
   response/file-range body is opened and read on the server's disk pool
-  (:file-threads), never on a connection fiber (F.15); plumeria.static and
+  (:file-threads), never on a connection fiber; plumeria.static and
   plumeria.files serve directories and answer 304/206/416. Routing lives in
   plumeria.router. With :tls the connections are plumeria.tls TlsConns
-  (F.7), loaded only then, and :redirect-http adds a plain listener answering
+ , loaded only then, and :redirect-http adds a plain listener answering
   with plumeria.https/redirect-handler."
   (:require [plumeria.server :as server]
             [plumeria.write :as write]))
@@ -43,8 +43,8 @@
   (server/default-on-error event))
 
 (defn accepting-count
-  "How many accept loops are running (H.17's tests check that none starts
-  before the privilege drop)."
+  "How many accept loops are running (the :run-as tests check that none
+  starts before the privilege drop)."
   []
   (server/accepting-count))
 
@@ -56,67 +56,63 @@
 
 (defn http-listen
   "Listen on `port` and serve each connection with (handler req) on its own
-  fiber, keep-alive by HTTP/1.1 rules. `opts` may set :host (the interface to
-  bind, default 127.0.0.1; 0.0.0.0 serves every interface), :max-head :max-body
-  :idle-ms (wait for a request's first byte; expiry closes silently)
-  :request-ms (from a request's first byte to its last; expiry answers 408)
-  :max-requests (default 1000; the response that reaches it closes), :write-ms (how long one write may wait on a peer that isn't
-  reading; expiry closes the connection), :max-connections (past it a new
-  connection gets 503 and is closed), :drain-ms (the stop fn's default
-  grace period), :stream-body (nil, true, or a fn of the request map without
-  :body; when it says yes, a request with a body gets a :body InputStream that
-  reads from the socket as the handler goes, F.12), :max-stream-body (the 413
-  cap for such a body, default 1 GiB), :body-read-ms (how long one read of it
-  may wait for bytes; expiry answers 408), :trusted-proxies (nil, or addresses
-  and CIDR ranges such as [\"127.0.0.1\" \"10.0.0.0/8\"]; a request from one of
-  them takes :remote-addr, :scheme, :server-name and :server-port from its
-  Forwarded or X-Forwarded-* headers, F.11; a bad entry throws before binding),
-  :file-threads (carriers in the server's disk pool, default one per CPU: File
-  and response/file-range bodies are opened and read there, never on a
-  connection fiber; every request carries the pool as :plumeria/file-pool, F.15),
-  :tls (HTTPS, F.7: {:certs [{:cert pem-path :key pem-path} ...] :reload-ms
-  60000 :handshake-ms 10000}; SNI picks the first pair whose certificate covers
-  the name, the first is the default, changed files are reloaded, every pair is
-  checked before binding and a bad one throws; requests get :scheme :https;
-  F.19: {:acme {:domains [..] :directory :staging|:production|url :dir path
-  :agree-tos true :email .. :ca-file ..}} replaces :certs, needs
-  :redirect-http and jolt-lang/crypto, and gets and renews a certificate in
-  the background; the handle gains :acme-status, a fn answering
-  {:not-after :next-attempt :failures :last-problem}, and :on-error gets
-  :acme-issued, :acme-failed and :acme-no-certificate events),
-  :redirect-http (with :tls: {:port 80 :https-port <the TLS port>}, a plain
-  listener answering 301 to https; run-server's handle gains :redirect-port),
-  :access-log (F.18: a fn of one entry map, called after each response
-  plumeria writes, rejects included; see plumeria.log for the keys and
-  print-log, which writes common-log lines from one agent; the fn runs on
-  the connection's fiber, so like a handler it must not block; one that
-  throws is ignored), :async? (F.13b: true calls Ring's (handler req respond raise); respond and
-  raise may be called from any thread, the first one counts, and a handler
-  that calls neither for :async-timeout-ms, default 30000, gets 503 and
-  :async-timeout), :handler-ms (A.2: a positive integer, default nil; a handler running
-  longer is killed, the client gets 503 and the connection closes, :handler-timeout
-  is reported; not with :async?), :run-as (H.17: {:user name-or-uid :group name-or-gid}; after every listener
-  binds and before any connection is accepted, the process becomes that user,
-  from root, and checks it can't get root back; already being that user is
-  a no-op, any other non-root start throws, and a failed drop or check closes
-  the listeners and throws; root as the target is refused)
-  and :on-error, a fn of one event map
-  called when something
-  fails that the client didn't cause (default: default-on-error, one line on
-  stderr). An event has :type (:handler-threw :render-failed :stream-threw
-  :file-failed :header-dropped :write-timeout :accept-failed
-  :connection-threw :tls-handshake-failed (with :reason; not printed by the
-  default) :tls-reload-failed :tls-reload-disabled (with :files, H.17)
-  :websocket-threw (a listener's on-error or on-close threw, F.6) :async-timeout (F.13b)) and, as they apply, :throwable :request :file :files :header
-  (a name; never the value) :remote-addr :backoff-ms. The hook runs on the
-  connection's fiber, so like a handler it must not block; one that throws
-  is ignored.
+  fiber, keep-alive by HTTP/1.1 rules. Returns at once with a stop fn.
 
-  Returns at once with a stop fn. (stop!) or (stop! drain-ms) closes the
-  listening socket, closes idle keep-alive connections, lets in-flight
-  requests finish (each answered with Connection: close) for up to drain-ms,
-  then closes whatever is left. It blocks until then and answers true when
-  every connection finished in time."
+  `opts`, every key optional (defaults are the constants above; the guide
+  page in docs/guide/ says what each one does):
+
+  Binding and connections (limits-and-timeouts.md)
+    :host             interface to bind, \"127.0.0.1\"; \"0.0.0.0\" for all
+    :max-connections  1024; past it a new connection gets 503 and is closed
+    :max-requests     1000 per connection; the response that reaches it closes
+    :drain-ms         10000, the stop fn's default grace period
+
+  Request limits and clocks (limits-and-timeouts.md, requests-and-responses.md)
+    :max-head         65536 bytes (431 past it)
+    :max-body         10 MiB (413 past it)
+    :idle-ms          15000, wait for a request's first byte; closes silently
+    :request-ms       30000, first byte to last; answers 408
+    :write-ms         30000, one write to a peer that isn't reading; closes
+    :stream-body      nil, true or (fn [req-without-body]); yes gives :body as
+                      an InputStream read from the socket as the handler goes
+    :max-stream-body  1 GiB, the 413 cap for a streamed body
+    :body-read-ms     30000, one read of a streamed body; answers 408
+    :trusted-proxies  addresses and CIDR ranges, e.g. [\"10.0.0.0/8\"]; their
+                      Forwarded / X-Forwarded-* headers set :remote-addr,
+                      :scheme, :server-name, :server-port
+
+  Handlers (handlers.md)
+    :async?           true calls Ring's (handler req respond raise)
+    :async-timeout-ms 30000; an async handler silent that long gets 503
+    :handler-ms       nil; a sync handler running longer is killed, 503,
+                      connection closed (not with :async?)
+    :handler-pool     a jolt.fibers pool or {:pool p | :size n, :when pred}:
+                      run the handlers it picks off the connection fibers
+    :file-threads     disk pool size, one per CPU; File bodies are read there
+
+  HTTPS and privileges (https.md)
+    :tls              {:certs [{:cert pem :key pem} ..] :reload-ms 60000
+                      :handshake-ms 10000}, SNI picks the pair; or
+                      {:acme {:domains [..] :directory .. :dir ..
+                      :agree-tos true}} to get and renew a certificate
+    :redirect-http    {:port 80 :https-port n}: a plain listener, 301 to https
+    :run-as           {:user u :group g}: drop root after binding, before
+                      accepting; throws if the drop or its check fails
+
+  Reporting (logging.md)
+    :access-log       (fn [entry]) after each response, rejects included;
+                      see plumeria.log/print-log
+    :on-error         (fn [event]) for failures the client didn't cause,
+                      default default-on-error; logging.md lists the :type
+                      values and keys
+
+  :access-log and :on-error run on the connection's fiber, so like a handler
+  they must not block; one that throws is ignored.
+
+  (stop!) or (stop! drain-ms) closes the listening socket, closes idle
+  keep-alive connections, lets in-flight requests finish (each answered with
+  Connection: close) for up to drain-ms, then closes whatever is left. It
+  blocks until then and answers true when every connection finished in time."
   ([port handler] (http-listen port handler {}))
   ([port handler opts] (:stop (server/start-server! port handler opts))))
 
@@ -132,7 +128,7 @@
   ([handler opts] (server/start-server! (get opts :port PORT) handler (dissoc opts :port))))
 
 (defn server-stats
-  "A run-server handle's live numbers (F.18): {:connections :websockets
+  "A run-server handle's live numbers: {:connections :websockets
   :requests :responses {:1xx :2xx :3xx :4xx :5xx}}; the first two are open
   now, the rest count since start (every response plumeria wrote, its own
   rejects included). With :redirect-http, the main server's."

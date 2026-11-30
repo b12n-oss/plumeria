@@ -1,5 +1,5 @@
 (ns plumeria.acme-flow-test
-  "F.19 Task 8: one ACME order against the fake CA."
+  "One ACME order against the fake CA."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests]]
             [plumeria.acme.flow :as flow]

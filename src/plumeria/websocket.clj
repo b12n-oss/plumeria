@@ -1,5 +1,5 @@
 (ns plumeria.websocket
-  "WebSocket (RFC 6455) for plumeria (F.6), shaped for Ring 1.11: a handler
+  "WebSocket (RFC 6455) for plumeria, shaped for Ring 1.11: a handler
   answers an upgrade request with {:ring.websocket/listener l}, and the socket
   it is given satisfies ring.websocket.protocols/Socket and AsyncSocket, so
   ring.websocket's send, ping, pong, close and open? work on it.
@@ -580,7 +580,7 @@
 
 (defn- subprotocol
   "The response's :ring.websocket/protocol when it is a token, else nil: a
-  CR/LF in it would inject header lines (H.11)."
+  CR/LF in it would inject header lines."
   [resp]
   (let [v (:ring.websocket/protocol resp)]
     (when (and (string? v) (re-matches #"[!#$%&'*+.^_`|~0-9A-Za-z-]+" v)) v)))

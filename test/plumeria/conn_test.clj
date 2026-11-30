@@ -106,7 +106,7 @@
   (let [r (conn/reader (fake (b "GET /aaaaaaaaaa HTTP/1.1 no terminator here")))]
     (is (= :too-large (conn/read-head! r 8)))))
 
-;; H.16: a head that arrives whole, terminator and all, is held to max-head too
+;; A head that arrives whole, terminator and all, is held to max-head too
 (deftest head-whole-past-max-head
   (let [head "GET / HTTP/1.1\r\nX: aaaa"                                  ; 24 bytes
         n    (count head)]
@@ -147,7 +147,7 @@
                                               (atom {:idle-until (+ now 60000) :request-ms 100
                                                      :started-at (- now 1000)}))))))))
 
-;; a per-read window (F.12) times each fill from its own start; :read-ms 0
+;; a per-read window times each fill from its own start; :read-ms 0
 ;; has no time left, so the fill answers :timeout without touching the socket
 (deftest from-client-read-ms-window
   (is (= :timeout ((:fill (conn/from-client :fake-client (atom {:read-ms 0})))))))
@@ -268,7 +268,7 @@
     (is (< (alength @(:buf r)) 65536) "a large consumed prefix is dropped")
     (is (= "NEXT" (s (conn/read-body! r 4 8192))))))
 
-;; ---- streamed request bodies (F.12) ----------------------------------------
+;; ---- streamed request bodies -----------------------------------------------
 (defn- stream-of [fill framing & [opts]]
   (let [r (conn/reader fill)]
     [r (conn/body-stream r framing (merge {:max-body 1024 :on-first-read (fn [])} opts))]))

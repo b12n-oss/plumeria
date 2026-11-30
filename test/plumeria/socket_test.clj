@@ -49,7 +49,7 @@
     (socket/close! ss)))
 
 (deftest read-into-a-reused-buffer-answers-fresh-arrays
-  ;; P.3: a connection reads through one buffer of its own; each read! still
+  ;; A connection reads through one buffer of its own; each read! still
   ;; answers a new array holding exactly what arrived, never the buffer itself,
   ;; so a reader that keeps an earlier chunk doesn't see it overwritten
   (let [ss      (socket/listen! "127.0.0.1" 0)
@@ -70,7 +70,7 @@
     (socket/close! ss)))
 
 (deftest a-small-read-allocates-for-what-arrived
-  ;; P.3: jolt's InputStream.read(b off len) allocates `len` bytes of native
+  ;; Jolt's InputStream.read(b off len) allocates `len` bytes of native
   ;; memory per call, so asking for the whole 64 KB buffer cost 64 KB of heap
   ;; and ~8 us on every request. read! asks for what is there (at least 4 KB)
   (let [ss  (socket/listen! "127.0.0.1" 0)
@@ -135,7 +135,7 @@
     (socket/close! srv) (socket/close! ss)))
 
 (deftest a-failed-accept-on-an-open-listener-is-failed
-  ;; H.14: an unbound ServerSocket's accept throws while the socket is still
+  ;; An unbound ServerSocket's accept throws while the socket is still
   ;; open, which stands in for EMFILE (jolt keeps the errno to itself).
   (let [ss (ServerSocket.)]
     (is (= :failed (socket/accept! ss)))

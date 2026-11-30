@@ -1,5 +1,5 @@
 (ns plumeria.websocket-test
-  "F.6: WebSocket upgrade with Ring 1.11 listeners."
+  "WebSocket upgrade with Ring 1.11 listeners."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing run-tests]]
             [jolt.fibers :as fib]
@@ -351,7 +351,7 @@
     (is (wait-for #(= ssl0 (tls/open-ssl-count)) 3000))))
 
 
-;; ---- review fixes (F.6 final review) -------------------------------------------
+;; ---- review fixes --------------------------------------------------------------
 
 (deftest a-ping-while-the-servers-close-is-out-is-not-an-error
   (let [evs (atom []) sock (promise)

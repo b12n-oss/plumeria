@@ -1,5 +1,5 @@
 (ns plumeria.handler-pool-test
-  "A.3: :handler-pool runs picked handlers and their response bodies on a
+  ":handler-pool runs picked handlers and their response bodies on a
   jolt.fibers pool."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests]]
@@ -402,7 +402,7 @@
          (is (= :plumeria-handler (some-> @where fib/pool-name)) "the body ran on the pool")
          (finally ((:stop h))))))
 
-;; ---- A.2: run-deadline ------------------------------------------------------
+;; ---- run-deadline -----------------------------------------------------------
 
 (defmacro with-pool [[sym n] & body]
   `(let [~sym (fib/pool {:size ~n})]

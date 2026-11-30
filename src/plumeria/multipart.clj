@@ -1,5 +1,5 @@
 (ns plumeria.multipart
-  "multipart/form-data uploads (F.17), shaped like Ring's
+  "multipart/form-data uploads, shaped like Ring's
   ring.middleware.multipart-params, whose commons-fileupload doesn't run on
   Jolt. wrap-multipart-params adds :multipart-params (string keys, a repeated
   name collecting into a vector) and merges them into :params.
@@ -304,7 +304,7 @@
   memory before it goes to a temp file, default 65536). A malformed body, one
   without the closing delimiter, or a boundary RFC 2046 doesn't allow (over
   70 characters) is 400; an error that isn't a parse error propagates. Temp files are deleted once the
-  handler answers. Both Ring arities (F.13b)."
+  handler answers. Both Ring arities."
   ([handler] (wrap-multipart-params handler {}))
   ([handler opts]
    (let [opts (merge {:fallback-encoding "UTF-8" :max-field-size 1048576

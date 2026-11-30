@@ -1,5 +1,5 @@
 (ns plumeria.parse-equiv-test
-  "P.5: analyze rewritten as one index scan must answer exactly what the
+  "Analyze rewritten as one index scan must answer exactly what the
   6b6a258 parser (plumeria.parse-reference) answered, for any head. The heads
   are generated from fragments chosen around the parser's rules: case, OWS and
   other whitespace, bare CR/LF, empty and colon-less lines, repeated

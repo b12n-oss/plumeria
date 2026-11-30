@@ -1,5 +1,5 @@
 (ns plumeria.https-test
-  "F.7: HTTPS through run-server's :tls, over real sockets."
+  "HTTPS through run-server's :tls, over real sockets."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests]]
             [plumeria.core :as http]

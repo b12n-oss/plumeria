@@ -1,5 +1,5 @@
 (ns plumeria.acme-http-test
-  "F.19 Task 4: the ACME HTTPS client against a real TLS run-server."
+  "The ACME HTTPS client against a real TLS run-server."
   (:require [clojure.test :refer [deftest is run-tests]]
             [plumeria.acme.http :as ah]
             [plumeria.core :as http]

@@ -1,5 +1,5 @@
 (ns plumeria.fake-acme
-  "A small fake ACME CA for tests (F.19): a run-server over TLS on the
+  "A small fake ACME CA for tests: a run-server over TLS on the
   localhost test pair. It checks every JWS (nonce, url, signature), keeps
   orders in an atom and issues certificates signed by the test CA.
   (start! {:validate (fn [token keyauth] bool) :script kw}) answers

@@ -1,5 +1,5 @@
 (ns plumeria.handler-pool-stall-test
-  "A.3 on a single carrier. With several carriers a pinned handler rarely
+  ":handler-pool on a single carrier. With several carriers a pinned handler rarely
   lands on the carrier a fast request needs, so handler_pool_test's stall
   test passes with or without the pool. Here the default pool has one
   carrier: without :handler-pool a pinned handler stalls every connection,
