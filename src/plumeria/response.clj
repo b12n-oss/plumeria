@@ -201,7 +201,10 @@
 ;; conversion and the framing pairs in helpers it measured median 2.308 us
 ;; against 2.217 for this form (+4.1%); with only the body conversion in a
 ;; helper, 2.340 against 2.236 (+4.7%). Alternating, 6 rounds of 5x200k calls
-;; each, 2026-12-01, load 3.1-5.7.
+;; each, 2026-12-01, load 3.1-5.7. Both runs also had the safe-header? change
+;; (ascii-token? and safe-value?) in the tree, which measured +0.9% alone
+;; (2.252 against 2.232, 8 rounds, load 3.6-4.7), so the helpers' own share is
+;; about 3-4%.
 #_:jolt-metrics/ignore
 (defn render-bytes
   "Render `resp` (a map or bare string body) to the bytes of an HTTP/1.1

@@ -291,8 +291,12 @@
 ;; into header-map, framing-of and connection-set (the framing read from the
 ;; headers map, the value trim inline), it measured median 3.241 us on ab's
 ;; head against 3.179 for this form (+1.9%), alternating, 6 rounds of 5x200k
-;; calls each, 2026-12-01, load 3.1-3.7. A helper for the value trim alone
-;; cost about 0.1 us more.
+;; calls each, 2026-12-01, load 3.1-3.7; that tree also had split-target
+;; split. With split-target whole, the split alone measured 3.188 against
+;; 3.178 (+0.3%, ranges 3.151-3.247 and 3.117-3.266, 8 rounds, load 3.0-4.2),
+;; but its header-map loop is critical on its own (CC 13, cognitive 31,
+;; nesting 5), so the walk stays whole. A helper for the value trim alone cost
+;; about 0.1 us more.
 #_:jolt-metrics/ignore
 (defn analyze
   "One pass over a request head STRING: {:request (parse-head's answer)
