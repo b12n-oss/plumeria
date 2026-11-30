@@ -19,6 +19,8 @@
 (def ^:private STOP-WAIT-MS 2000)
 ;; a CA's Retry-After raises the backoff, never lowers it, and is capped here
 (def ^:private MAX-RETRY-MS (* 24 3600 1000))
+;; a rate-limited failure with no Retry-After waits at least this long
+(def ^:private RATE-LIMITED-FLOOR-MS (* 3600 1000))
 (def ^:private INVALID-HINT
   "check that every name resolves to this host and port 80 is reachable")
 
@@ -101,39 +103,52 @@
                            nb   (.getTime (certs/not-before c))
                            na   (.getTime (certs/not-after c))]
                        ;; false when the server is already stopped: nothing was installed
-                       (when (tls/install-pair! tls pair (conn/now-ms))
+                       (if (tls/install-pair! tls pair (conn/now-ms))
                          (let [st {:next-attempt-ms 0 :failures 0}]
                            (try (store/save-state! dir st) (catch Throwable _ nil))
                            (swap! cur assoc :pair? true :reissue nil :not-before nb :not-after na
-                                  :state st :last-problem nil))
-                         (emit! {:type :acme-issued :domains (:domains cfg) :not-after (Date. na)}))))
+                                  :state st :last-retry-ms nil :last-problem nil)
+                           (emit! {:type :acme-issued :domains (:domains cfg) :not-after (Date. na)})
+                           true)
+                         false)))
         fail!      (fn [e]
                      (let [d        (ex-data e)
                            failures (get-in @cur [:state :failures] 1) ; reserved by reserve!
                            retry    (min MAX-RETRY-MS
-                                 (max (backoff-fn failures (:acme/kind d))
-                                      (or (:acme/retry-after-ms d) 0)))
+                                         (max (backoff-fn failures (:acme/kind d))
+                                              (or (:acme/retry-after-ms d)
+                                                  (when (= :rate-limited (:acme/kind d))
+                                                    RATE-LIMITED-FLOOR-MS)
+                                                  0)))
                            st       {:next-attempt-ms (+ (wall) retry) :failures failures}
                            ev       (failure-event e (:not-after @cur) retry)]
                        (try (store/save-state! dir st) (catch Throwable _ nil))
-                       (swap! cur assoc :state st :last-problem (:problem ev))
+                       (swap! cur assoc :state st :last-retry-ms retry :last-problem (:problem ev))
                        (emit! ev)))
         ;; the backoff is reserved before the order, so a stop, kill or crash
         ;; mid-attempt can't make the next start order again at once; install!
         ;; resets it and fail! overwrites it with the real kind and Retry-After
         reserve!   (fn []
                      (let [failures (inc (get-in @cur [:state :failures] 0))
-                           st       {:next-attempt-ms (+ (wall) (backoff-fn failures :error))
+                           ;; a longer wait from the previous failure is kept
+                           wait     (max (backoff-fn failures :error) (get @cur :last-retry-ms 0))
+                           st       {:next-attempt-ms (+ (wall) wait)
                                      :failures failures}]
                        (try (store/save-state! dir st) (catch Throwable _ nil))
                        (swap! cur assoc :state st)))
         attempt!   (fn []
                      (try
-                       (reserve!)
-                       (let [acct (store/account dir (:directory cfg))
-                             res  (flow/issue! {:cfg cfg :account acct :challenges challenges
-                                                :sleep sleep :now-wall wall})]
-                         (install! res))
+                       (let [before (get-in @cur [:state :failures] 0)
+                             _      (reserve!)
+                             acct   (store/account dir (:directory cfg))
+                             res    (flow/issue! {:cfg cfg :account acct :challenges challenges
+                                                  :sleep sleep :now-wall wall})]
+                         ;; nothing was installed (the server stopped): keep the
+                         ;; reserved wait but don't count the attempt as a failure
+                         (when-not (install! res)
+                           (let [st (assoc (:state @cur) :failures before)]
+                             (try (store/save-state! dir st) (catch Throwable _ nil))
+                             (swap! cur assoc :state st))))
                        (catch Throwable e
                          (when-not (or (::stopped (ex-data e)) (stopped?))
                            (fail! e)))))
@@ -151,9 +166,12 @@
         ;; a throw from decide or the bookkeeping is reported and waited out, so
         ;; renewal never ends silently
         unexpected! (fn [e]
-                      (let [retry (min MAX-RETRY-MS (backoff-fn 1 :error))
-                            ev    (assoc (failure-event e (:not-after @cur) retry) :step :task)]
-                        (swap! cur assoc :last-problem (:problem ev)
+                      (let [failures (inc (get-in @cur [:state :failures] 0))
+                            retry    (min MAX-RETRY-MS (backoff-fn failures :error))
+                            st       {:next-attempt-ms (+ (wall) retry) :failures failures}
+                            ev       (assoc (failure-event e (:not-after @cur) retry) :step :task)]
+                        (try (store/save-state! dir st) (catch Throwable _ nil))
+                        (swap! cur assoc :state st :last-problem (:problem ev)
                                :next-ms (+ (wall) retry))
                         (emit! ev)
                         (= ::timeout (deref stop-p (long retry) ::timeout))))

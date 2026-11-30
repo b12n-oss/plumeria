@@ -265,9 +265,55 @@
         (let [e (first (of-type (:events s) :acme-failed))]
           (is (= :task (:step e)))
           (is (str/includes? (get-in e [:problem "detail"]) "boom")))
+        (is (= 1 (:failures (store/load-state dir))) "the unexpected failure is persisted")
         (is (wait-for #(>= @calls 2) 5000) "the loop kept going after the throw")
         (is (serving? (:h s) "a.example"))
         (finally (stop! s))))))
+
+(deftest rate-limited-without-retry-after-waits-an-hour
+  (with-env [:rate-limited-plain false]
+    (let [s (start-server ca dir red-port {})]
+      (try
+        (is (wait-for #(seq (of-type (:events s) :acme-failed)) 10000))
+        (is (>= (:retry-in-ms (first (of-type (:events s) :acme-failed))) 3600000))
+        (is (>= (- (:next-attempt-ms (store/load-state dir)) (now)) 3500000))
+        (finally (stop! s))))))
+
+(deftest a-stopped-install-is-not-counted-as-a-failure
+  (with-env [nil false]
+    (with-redefs [tls/install-pair! (fn [& _] false)]
+      (let [s (start-server ca dir red-port {})]
+        (try
+          (is (wait-for #(pos? (new-orders ca)) 10000))
+          (Thread/sleep 500)
+          (let [st (store/load-state dir)]
+            (is (zero? (:failures st)) "failures is back at the pre-attempt value")
+            (is (> (:next-attempt-ms st) (now)) "the reserved wait stays"))
+          (is (empty? (of-type (:events s) :acme-failed)))
+          (finally (stop! s)))))))
+
+(deftest reserve-keeps-a-longer-wait-from-the-previous-failure
+  (with-env [nil false]
+    (let [script (atom :rate-limited-plain)
+          ca2 (start-ca script red-port gate)
+          n (atom 0)]
+      (try
+        (let [s (start-server ca2 dir red-port
+                              {:plumeria.acme/backoff-fn (fn [_ _] 200)
+                               ;; the first two passes order at once, then wait
+                               :plumeria.acme/decide-fn (fn [_] (if (<= (swap! n inc) 2)
+                                                                  {:issue true}
+                                                                  {:wait-ms 600000}))})]
+          (try
+            (is (wait-for #(seq (of-type (:events s) :acme-failed)) 10000))
+            (reset! script :pending-forever)
+            (is (wait-for #(>= (new-orders ca2) 2) 10000))
+            (Thread/sleep 300)
+            (stop! s)
+            (is (> (- (:next-attempt-ms (store/load-state dir)) (now)) 3000000)
+                "the stopped second attempt left the hour-long wait in place")
+            (finally (stop! s))))
+        (finally ((:stop ca2)))))))
 
 (deftest stop-during-wait-is-prompt
   (with-env [nil false]
@@ -304,16 +350,26 @@
                                    :redirect-http {:port 0}})
                  nil (catch Exception e e))]
       (is (some? e) "startup throws")
-      (is (= c0 (tls/live-ctx-count))))
-    (let [c0 (tls/live-ctx-count)
-          e (try (http/run-server (fn [_] {:status 200})
-                                  {:port 0 :handler-pool 42
-                                   :tls {:acme {:domains domains :directory (:directory ca) :dir dir
-                                                :agree-tos true :ca-file (:ca-file ca)}}
-                                   :redirect-http {:port 0}})
-                 nil (catch Exception e e))]
-      (is (some? e))
       (is (= c0 (tls/live-ctx-count))))))
+
+;; (a bad :handler-pool is parsed before prepare reads the :dir, so it never
+;; holds a stored pair and says nothing about freeing one)
+
+(deftest redirect-bind-failure-frees-every-context
+  (with-env [nil false]
+    (stored-cert! dir domains 0 90 (:directory ca))
+    (let [taken (socket/listen! "127.0.0.1" 0)
+          c0 (tls/live-ctx-count)]
+      (try
+        (let [e (try (http/run-server (fn [_] {:status 200})
+                                      {:port 0 :host "127.0.0.1"
+                                       :tls {:acme {:domains domains :directory (:directory ca) :dir dir
+                                                    :agree-tos true :ca-file (:ca-file ca)}}
+                                       :redirect-http {:port (socket/bound-port taken)}})
+                     nil (catch Exception e e))]
+          (is (some? e) "the redirect listener's port is taken")
+          (is (= c0 (tls/live-ctx-count)) "the main listener's contexts were freed"))
+        (finally (socket/close! taken))))))
 
 (deftest invalid-authorization-event-has-the-hint
   (with-env [:invalid-authorization false]
@@ -375,10 +431,12 @@
         p1 (free-port) p2 (free-port)]
     ;; an existing directory the process can't write: found after binding
     (let [dir (str parent "/ro")]
-      (Files/createDirectories (.toPath (File. ^String dir)) (make-array FileAttribute 0))
+      (stored-cert! dir domains 0 90 "https://127.0.0.1:1/dir")
       (Files/setPosixFilePermissions (.toPath (File. ^String dir)) (PosixFilePermissions/fromString "r-x------"))
       (try
-        (let [e (start-bad dir p1 p2)]
+        (let [c0 (tls/live-ctx-count)
+              e (start-bad dir p1 p2)]
+          (is (= c0 (tls/live-ctx-count)) "the stored pair's context was freed")
           (is (some? e) "a read-only :dir fails startup")
           (is (str/starts-with? (ex-message e) "plumeria: :acme"))
           (is (str/includes? (ex-message e) dir))

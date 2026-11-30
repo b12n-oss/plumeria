@@ -254,8 +254,10 @@
         opts   (try (assoc opts :plumeria.core/proxy-ranges (proxy/trusted-ranges (:trusted-proxies opts)))
                     (catch Throwable e
                       ;; tls/server doesn't hold an ACME stored pair yet (F.19)
+                      ;; each free is guarded, so none can mask `e`
                       (doseq [p (:plumeria.core/acme-pairs opts)]
-                        ((requiring-resolve 'plumeria.tls/free-ctx!) (:ctx p)))
+                        (try ((requiring-resolve 'plumeria.tls/free-ctx!) (:ctx p))
+                             (catch Throwable _ nil)))
                       (throw e)))
         ;; certificates are loaded and checked before binding too (F.7); the
         ;; namespace loads only here, so plaintext never loads OpenSSL
@@ -481,6 +483,8 @@
   [resolve-f h main {:keys [cfg stored]} challenges status-box opts]
   (let [start! (acme-fn resolve-f 'plumeria.acme/start!)
         mopts  (:opts main)
+        _      (when (:problem stored)
+                 (connection/report! mopts {:type :acme-no-certificate :reason (:problem stored)}))
         task   (try (start! (cond-> {:cfg cfg :stored stored :tls (:tls main) :challenges challenges
                                      :on-error (fn [e] (connection/report! mopts e))}
                               ;; test seams, passed through when given
@@ -490,8 +494,6 @@
                               (assoc :plumeria.acme/decide-fn (:plumeria.acme/decide-fn opts))))
                     (catch Throwable e ((:stop h) 0) (throw e)))]
     (reset! status-box (:status task))
-    (when (:problem stored)
-      (connection/report! mopts {:type :acme-no-certificate :reason (:problem stored)}))
     (assoc h
            :acme-status (:status task)
            :stop (fn stop!
@@ -537,11 +539,14 @@
     (when acme (check-acme-dir! resolve-f acme bound))
     (let [challenges (atom {})
           status-box (atom nil)
+          ;; built before the main listener starts serving, so a throw here
+          ;; leaves nothing accepting
+          ah     (try (when (and acme red) (acme-handler-opts resolve-f main challenges status-box))
+                      (catch Throwable e (run! unbind! bound) (throw e)))
           main-h (try (serve-one! main handler)
                       (catch Throwable e (run! unbind! bound) (throw e)))
           h      (if red
-                   (serve-redirect! main-h red rd opts
-                                    (when acme (acme-handler-opts resolve-f main challenges status-box)))
+                   (serve-redirect! main-h red rd opts ah)
                    main-h)]
       (if acme
         (start-acme! resolve-f h main acme challenges status-box opts)
