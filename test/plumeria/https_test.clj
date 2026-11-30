@@ -332,6 +332,56 @@
     (is (= ssl0 (tls/open-ssl-count)))
     (client/close s)))
 
+;; --- Task 7: ACME challenges and the 503 before a certificate --------------------
+
+(def ^:private ch-path "/.well-known/acme-challenge/")
+
+(defn- acme-handler [serving? challenges]
+  (https/redirect-handler {:https-port 443
+                           :acme {:challenges (atom challenges)
+                                  :serving? (fn [] serving?)
+                                  :retry-after-s (fn [] 30)}}))
+
+(defn- call [h method host uri]
+  (h {:request-method method :uri uri :query-string nil :scheme :http
+      :headers (if host {"host" host} {})}))
+
+(deftest challenge-answered-for-any-host
+  (let [h (acme-handler false {"tok" "tok.thumb"})]
+    (doseq [host ["other.example" nil "bad host/"]
+            method [:get :head]]
+      (let [r (call h method host (str ch-path "tok"))]
+        (is (= 200 (:status r)) (str host method))
+        (is (= "tok.thumb" (:body r)))
+        (is (= "application/octet-stream" (get-in r [:headers "Content-Type"])))))
+    (let [p (promise)]
+      (h {:request-method :get :uri (str ch-path "tok") :headers {}} p (fn [_] nil))
+      (is (= "tok.thumb" (:body @p))))))
+
+(deftest unknown-token-is-404
+  (doseq [serving? [false true]]
+    (let [h (acme-handler serving? {"tok" "x"})]
+      (doseq [uri [(str ch-path "nope") ch-path (str ch-path "a/tok") (str ch-path "tok/")]]
+        (is (= 404 (:status (call h :get "a.test" uri))) uri)))))
+
+(deftest pending-is-503-everywhere
+  (let [h (acme-handler false {})]
+    (doseq [[m host uri] [[:get "a.test" "/"] [:get "a.test" "/index.html"]
+                          [:head "a.test" "/"] [:get "evil.com/x" "/"] [:get nil "/"]]]
+      (let [r (call h m host uri)]
+        (is (= 503 (:status r)) uri)
+        (is (= "30" (get-in r [:headers "Retry-After"])))
+        (is (= "text/plain; charset=utf-8" (get-in r [:headers "Content-Type"])))
+        (is (= "certificate pending, try again later" (:body r)))))))
+
+(deftest serving-redirects-again
+  (let [h (acme-handler true {"tok" "tok.thumb"})
+        r (call h :get "example.com" "/a")]
+    (is (= 301 (:status r)))
+    (is (= "https://example.com/a" (get-in r [:headers "Location"])))
+    (is (= 200 (:status (call h :get "example.com" (str ch-path "tok")))))
+    (is (= 400 (:status (call h :get nil "/"))))))
+
 ;; Every SSL is released once its connection ends. Checked after all tests (run-tests
 ;; order isn't definition order), allowing the last connection fibers a moment.
 (let [{:keys [fail error]} (run-tests 'plumeria.https-test)
