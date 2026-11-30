@@ -106,7 +106,7 @@
                        (emit! {:type :acme-issued :domains (:domains cfg) :not-after (Date. na)})))
         fail!      (fn [e]
                      (let [d        (ex-data e)
-                           failures (inc (get-in @cur [:state :failures] 0))
+                           failures (get-in @cur [:state :failures] 1) ; reserved by reserve!
                            retry    (min MAX-RETRY-MS
                                  (max (backoff-fn failures (:acme/kind d))
                                       (or (:acme/retry-after-ms d) 0)))
@@ -115,8 +115,18 @@
                        (try (store/save-state! dir st) (catch Throwable _ nil))
                        (swap! cur assoc :state st :last-problem (:problem ev))
                        (emit! ev)))
+        ;; the backoff is reserved before the order, so a stop, kill or crash
+        ;; mid-attempt can't make the next start order again at once; install!
+        ;; resets it and fail! overwrites it with the real kind and Retry-After
+        reserve!   (fn []
+                     (let [failures (inc (get-in @cur [:state :failures] 0))
+                           st       {:next-attempt-ms (+ (wall) (backoff-fn failures :error))
+                                     :failures failures}]
+                       (try (store/save-state! dir st) (catch Throwable _ nil))
+                       (swap! cur assoc :state st)))
         attempt!   (fn []
                      (try
+                       (reserve!)
                        (let [acct (store/account dir (:directory cfg))
                              res  (flow/issue! {:cfg cfg :account acct :challenges challenges
                                                 :sleep sleep :now-wall wall})]

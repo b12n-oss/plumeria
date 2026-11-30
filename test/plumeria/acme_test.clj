@@ -204,6 +204,21 @@
           (is (= 1 (:failures ((:acme-status (:h s2))))))
           (finally (stop! s2)))))))
 
+(deftest stop-mid-attempt-keeps-the-backoff
+  (with-env [:stall-finalize false]
+    (let [s1 (start-server ca dir red-port {})
+          finalize? #(some (fn [r] (str/starts-with? (str (:uri r)) "/finalize/")) @(:requests ca))]
+      (is (wait-for finalize? 10000) "the attempt reached finalize")
+      (stop! s1)
+      (let [orders (new-orders ca)
+            s2 (start-server ca dir red-port {})]
+        (try
+          (Thread/sleep 2000)
+          (is (= orders (new-orders ca)) "no new order after a restart mid-attempt")
+          (let [ahead (- (.getTime ^Date (:next-attempt ((:acme-status (:h s2))))) (now))]
+            (is (< 30000 ahead 90000) (str ahead)))
+          (finally (stop! s2)))))))
+
 (deftest failed-renewal-keeps-serving
   (with-env [:server-error false]
     ;; issued 70 days ago for 90: a third (30 days) is not left, so renewal is due
