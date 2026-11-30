@@ -179,6 +179,70 @@
       (store/ensure-dir! (tmp-dir) owner)
       (is (= 1 (count @calls)) "so is an existing one made elsewhere"))))
 
+(defn- chmod [p m] (Files/setPosixFilePermissions (.toPath (File. ^String p)) (PosixFilePermissions/fromString m)))
+
+(deftest ensure-dir-tightens-a-loose-directory-it-owns
+  (let [dir (tmp-dir)]
+    (chmod dir "rwxr-xr-x")
+    (is (str/includes? (store/writable-problem dir) "readable by others"))
+    (is (nil? (store/ensure-dir! dir nil)))
+    (is (= "rwx------" (perms dir)))
+    (is (nil? (store/writable-problem dir)))))
+
+(deftest ensure-dir-leaves-a-directory-it-does-not-own-and-writable-problem-reports-it
+  (when-not (zero? (:euid (priv/current-ids)))
+    (let [before (perms "/tmp")]
+      (is (nil? (store/ensure-dir! "/tmp" nil)))
+      (is (= before (perms "/tmp")))
+      (is (str/includes? (store/writable-problem "/tmp") "/tmp is readable by others")))))
+
+(deftest stored-pair-frees-the-context-when-judging-throws
+  (let [dir (tmp-dir)
+        start (tls/live-ctx-count)]
+    (store/save-cert! dir (assoc (cert-pem ["a.example"] -1 30) :directory proto/STAGING))
+    (with-redefs [certs/not-before (fn [_] (throw (ex-info "boom" {})))]
+      (is (thrown-with-msg? Exception #"boom"
+            (store/stored-pair dir (cfg ["a.example"] proto/STAGING) (System/currentTimeMillis)))))
+    (is (= start (tls/live-ctx-count)))))
+
+(deftest stored-pair-accepts-a-leaf-plus-ca-fullchain
+  (let [dir (tmp-dir)
+        leaf (cert-pem ["a.example"] -1 30)
+        chain (str (:chain-pem leaf) (x509/pem ca-cert))
+        start (tls/live-ctx-count)]
+    (store/save-cert! dir {:key-pem (:key-pem leaf) :chain-pem chain :directory proto/STAGING})
+    (is (= 2 (count (re-seq #"BEGIN CERTIFICATE" (slurp (str dir "/fullchain.pem"))))))
+    (let [r (store/stored-pair dir (cfg ["a.example"] proto/STAGING) (System/currentTimeMillis))]
+      (is (nil? (:problem r)))
+      (is (nil? (:reissue r)))
+      (is (true? (:acme? (:pair r))))
+      (is (= (.getTime (certs/not-after (certs/str->certificate (:chain-pem leaf)))) (:not-after r)) "the leaf's dates, not the CA's")
+      (tls/free-ctx! (:ctx (:pair r))))
+    (is (= start (tls/live-ctx-count)))))
+
+(deftest account-load-failure-keeps-its-cause
+  (let [dir (tmp-dir)]
+    (store/account dir proto/STAGING)
+    (spit (str dir "/account.key") "not a key")
+    (let [e (try (store/account dir proto/STAGING) (catch Exception e e))]
+      (is (str/includes? (ex-message e) "account.key"))
+      (is (some? (ex-cause e))))))
+
+(deftest hashed-account-for-another-directory-is-refused
+  (let [dir (tmp-dir)]
+    (store/account dir proto/STAGING)
+    (store/account dir proto/PRODUCTION)
+    (let [hashed (first (filter #(re-matches #"account-[0-9a-f]{8}\.edn" %) (names dir)))]
+      (spit (str dir "/" hashed) (pr-str {:directory "https://other.example/dir" :url nil}))
+      (is (thrown-with-msg? Exception #"plumeria: :acme .* another directory"
+            (store/account dir proto/PRODUCTION))))))
+
+(deftest write-atomic-survives-the-fsync-path
+  (let [dir (tmp-dir)]
+    (store/write-atomic! dir "a.txt" "héllo" {:mode "rw-------"})
+    (is (= "héllo" (slurp (str dir "/a.txt"))))
+    (is (= #{"a.txt"} (names dir)))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.acme-store-test)]
   (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))

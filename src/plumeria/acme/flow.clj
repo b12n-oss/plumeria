@@ -50,7 +50,8 @@
 
 (defn- fail-response [ctx step resp]
   (let [p (problem-of resp)
-        rate? (= "urn:ietf:params:acme:error:rateLimited" (get p "type"))]
+        rate? (or (= 429 (:status resp))
+                  (= "urn:ietf:params:acme:error:rateLimited" (get p "type")))]
     (fail step (if rate? :rate-limited :error) p
           (proto/retry-after-ms (get-in resp [:headers "retry-after"]) ((:now-wall ctx))))))
 
@@ -70,12 +71,21 @@
       (or (decode-json resp) (fail-error step "response is not a JSON object"))
       (fail-response ctx step resp))))
 
-(defn- fresh-nonce! [ctx st]
-  (let [resp (call ctx :nonce {:method :head :url (get-in st [:dir "newNonce"])})
+(defn- fresh-nonce!
+  "Fetches a nonce through newNonce and answers it (also kept in st). Failures
+  are reported at `step`, the step that needed the nonce."
+  [ctx st step]
+  (let [resp (call ctx step {:method :head :url (get-in st [:dir "newNonce"])})
         n (get-in resp [:headers "replay-nonce"])]
-    (when-not (<= 200 (:status resp) 299) (fail-response ctx :nonce resp))
-    (when-not n (fail-error :nonce "no Replay-Nonce from newNonce"))
+    (when-not (<= 200 (:status resp) 299) (fail-response ctx step resp))
+    (when (str/blank? n) (fail-error step "no Replay-Nonce from newNonce"))
     (reset! (:nonce st) n)))
+
+(defn- nonce-of
+  "The Replay-Nonce a response carried, or nil when it is missing or blank."
+  [resp]
+  (let [n (get-in resp [:headers "replay-nonce"])]
+    (when-not (str/blank? n) n)))
 
 (defn- post!
   "A signed POST (payload nil is POST-as-GET). Answers the 2xx response;
@@ -83,7 +93,7 @@
   [ctx st step url payload {:keys [accept]}]
   (let [acct (:account ctx)]
     (loop [n 0]
-      (let [nonce (or @(:nonce st) (fail-error step "no Replay-Nonce to sign with"))
+      (let [nonce (or @(:nonce st) (fresh-nonce! ctx st step))
             body (json/encode (proto/jws (cond-> {:key (:private acct) :nonce nonce
                                                   :url url :payload payload}
                                            @(:kid st) (assoc :kid @(:kid st))
@@ -92,7 +102,7 @@
                                  :headers (cond-> {"content-type" "application/jose+json"}
                                             accept (assoc "accept" accept))
                                  :body (.getBytes ^String body "UTF-8")})]
-        (reset! (:nonce st) (get-in resp [:headers "replay-nonce"]))
+        (reset! (:nonce st) (nonce-of resp))
         (cond
           (<= 200 (:status resp) 299) resp
           (and (< n max-badnonce-retries)
@@ -110,19 +120,25 @@
 
 (defn- poll!
   "POST-as-GET `url` until (done? json) answers non-nil. Sleeps between tries
-  and gives up when poll-budget-ms of the injected :now-wall clock is spent;
-  each sleep is clamped to what remains of the budget."
+  and gives up when poll-budget-ms of the injected :now-wall clock is spent
+  (without a request after the last sleep); each sleep and each request's
+  :timeout-ms is clamped to what remains of the budget."
   [ctx st step url done?]
-  (let [start ((:now-wall ctx))]
+  (let [start ((:now-wall ctx))
+        remaining #(- poll-budget-ms (- ((:now-wall ctx)) start))]
     (loop []
-      (let [[resp j] (post-json! ctx st step url nil)]
+      (let [req-ctx (assoc ctx :http-timeout-ms
+                           (long (max 1 (min (or (:http-timeout-ms ctx) 30000) (remaining)))))
+            [resp j] (post-json! req-ctx st step url nil)]
         (if-some [r (done? j)]
           r
-          (let [left (- poll-budget-ms (- ((:now-wall ctx)) start))]
-            (if (<= left 0)
-              (fail-error step "timed out waiting for the CA")
-              (do ((:sleep ctx) (min left (pause-ms ctx resp)))
-                  (recur)))))))))
+          (let [timed-out #(fail-error step (str "timed out waiting for the CA (last status: "
+                                                 (get j "status" "unknown") ")"))
+                left (remaining)]
+            (when (<= left 0) (timed-out))
+            ((:sleep ctx) (min left (pause-ms ctx resp)))
+            (when (<= (remaining) 0) (timed-out))
+            (recur)))))))
 
 ;; ---- account, order, authorizations ----
 
@@ -141,8 +157,17 @@
     (when (not= loc (:url acct)) (store/save-account-url! acct loc))
     (reset! (:kid st) loc)))
 
+(def ^:private dead-authorization #{"expired" "revoked" "deactivated"})
+
+(defn- fail-dead-authorization [status]
+  (fail :authorization :invalid
+        {"type" "plumeria:authorization" "detail" (str "the authorization is " status)}
+        nil))
+
 (defn- authorization! [ctx st added auth-url]
   (let [[_ a] (post-json! ctx st :authorization auth-url nil)]
+    (when (dead-authorization (get a "status"))
+      (fail-dead-authorization (get a "status")))
     (when-not (= "valid" (get a "status"))
       (let [c (some #(when (= "http-01" (get % "type")) %) (get a "challenges"))
             token (get c "token")
@@ -156,6 +181,7 @@
                (fn [j]
                  (case (get j "status")
                    "valid" :valid
+                   ("expired" "revoked" "deactivated") (fail-dead-authorization (get j "status"))
                    "invalid" (let [err (some #(get % "error") (get j "challenges"))]
                                (fail :authorization :invalid
                                      (or err {"type" "plumeria:invalid"
@@ -167,16 +193,18 @@
 
 (defn- check-chain!
   "The chain's first block parses and its certificate matches `key-pem`;
-  otherwise a :certificate :error. Temp files go under java.io.tmpdir."
-  [chain-pem key-pem]
-  (let [tmp (Files/createTempDirectory "plumeria-acme-chk" (make-array FileAttribute 0))
+  otherwise a :certificate :error. Temp files go in a fresh directory under
+  java.io.tmpdir named with `(:tmp-prefix ctx)` (default \"plumeria-acme-chk\");
+  the key file is written 0600."
+  [ctx chain-pem key-pem]
+  (let [tmp (Files/createTempDirectory (or (:tmp-prefix ctx) "plumeria-acme-chk") (make-array FileAttribute 0))
         cf (File. (.toFile tmp) "chain.pem")
         kf (File. (.toFile tmp) "key.pem")]
     (try
       (try (certs/str->certificate chain-pem)
            (catch Throwable _ (fail-error :certificate "the chain does not parse")))
       (spit cf chain-pem)
-      (spit kf key-pem)
+      (store/write-atomic! (.getPath (.toFile tmp)) "key.pem" key-pem {:mode "rw-------"})
       (let [p (try (tls/load-pair {:cert (.getPath cf) :key (.getPath kf)})
                    (catch Throwable _ (fail-error :certificate "the chain does not match the new key")))]
         (tls/free-ctx! (:ctx p)))
@@ -199,7 +227,7 @@
                             nil)))
         resp (post! ctx st :certificate cert-url nil {:accept "application/pem-certificate-chain"})
         chain (text (:body resp))]
-    (check-chain! chain key-pem)
+    (check-chain! ctx chain key-pem)
     {:key-pem key-pem :chain-pem chain}))
 
 ;; ---- entry point ----
@@ -207,7 +235,8 @@
 (defn issue!
   "One order for (:domains cfg): {:cfg cfg :account acct :challenges atom
   :http request-fn :sleep (fn [ms]) :now-wall (fn [] ms)}, optional
-  :http-timeout-ms. Answers {:key-pem :chain-pem}. Every token it put in
+  :http-timeout-ms (per request, default 30000) and :tmp-prefix (the name
+  prefix of the chain check's temp directory). Answers {:key-pem :chain-pem}. Every token it put in
   `challenges` is removed on every path. Failures throw ex-info
   \"plumeria: ACME <step> failed\" with :acme/step, :acme/kind
   (:invalid :rate-limited :error), :acme/problem and :acme/retry-after-ms."
@@ -223,7 +252,7 @@
             _ (doseq [k ["newNonce" "newAccount" "newOrder"]]
                 (when-not (string? (get dir k)) (fail-error :directory (str "no " k " in the directory"))))
             st (assoc st :dir dir)]
-        (fresh-nonce! ctx st)
+        (fresh-nonce! ctx st :nonce)
         (ensure-account! ctx st)
         (let [[resp order] (post-json! ctx st :order (get dir "newOrder")
                                        {"identifiers" (mapv (fn [d] {"type" "dns" "value" d})

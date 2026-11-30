@@ -5,10 +5,18 @@
   (start! {:validate (fn [token keyauth] bool) :script kw}) answers
   {:directory url :ca-file path :stop fn :requests atom :accounts atom}.
   :script is one of :bad-nonce-once :rate-limited :invalid-authorization
-  :stall-finalize :garbled-chain :wrong-key-chain :pending-forever :server-error,
+  :stall-finalize (32 s) :stall-finalize-short (5 s) :garbled-chain
+  :wrong-key-chain :pending-forever :server-error :rate-limited-plain (a 429
+  with an HTML body and no Retry-After) :no-nonce-once / :blank-nonce-once
+  (the newAccount reply has no / an empty Replay-Nonce) :no-nonce-from-account
+  (that, and every newNonce after the first answers without one),
   or {:pending-polls n :retry-after s} (:retry-after, optional, is sent as
   Retry-After on a pending authorization; the authorization shows pending for n polls after
-  the challenge, then valid). :script may also be an atom holding one of
+  the challenge, then valid), or {:authz-status s} / {:authz-status-after-challenge s}
+  (the authorization reads s always / once the challenge was answered).
+  A nonce is consumed as soon as its JWS has a known account, even when the
+  signature then fails. newAccount must carry termsOfServiceAgreed true.
+  (The CSR's names are not compared with the order's: there is no CSR reader.) :script may also be an atom holding one of
   these, read on every request, so a test can swap the CA's behavior."
   (:require [clojure.string :as str]
             [plumeria.acme.proto :as proto]
@@ -57,6 +65,8 @@
         accounts (atom {})            ; account url -> jwk
         orders (atom {})              ; id -> order map
         bad-nonce-sent (atom false)
+        nonce-hits (atom 0)
+        nonce-dropped (atom false)
         fresh! (fn [] (let [n (str "n" (swap! counter inc))] (swap! nonces conj n) n))
         url (fn [& parts] (apply str @base parts))
         verify (fn [uri req]
@@ -85,17 +95,17 @@
                      (and read? (not= "" (get body "payload")))
                      (problem 400 "malformed" "reads must be POST-as-GET")
                      :else
-                     (let [ok (try (dsa/verify (codecs/str->bytes (str (get body "protected") "." (get body "payload")))
+                     (let [_ (swap! nonces disj nonce)
+                           ok (try (dsa/verify (codecs/str->bytes (str (get body "protected") "." (get body "payload")))
                                                (ecdsa/transcode-to-der (b64u->bytes (get body "signature")))
                                                {:alg :ecdsa+sha256 :key (keys/jwk->public-key
                                                                          (into {} (map (fn [[k v]] [(keyword k) v]) j)))})
                                    (catch Throwable e ::threw))]
                        (cond
                          (= ok ::threw) (problem 400 "malformed" "the fake CA's own signature check threw")
-                         ok (do (swap! nonces disj nonce)
-                                {:payload (let [p (get body "payload")]
+                         ok {:payload (let [p (get body "payload")]
                                             (when-not (= "" p) (json/decode (b64u->str p))))
-                                 :jwk j})
+                                 :jwk j}
                          :else (problem 400 "malformed" "bad signature"))))))
         order-json (fn [id]
                      (let [o (get @orders id)
@@ -126,11 +136,21 @@
                     (= uri "/directory")
                     (reply 200 (json/encode {"newNonce" (url "/nonce") "newAccount" (url "/account")
                                              "newOrder" (url "/new-order")}))
-                    (= uri "/nonce") (reply 200 "" {"Replay-Nonce" (fresh!)})
+                    (= uri "/nonce") (reply 200 "" (if (and (= script :no-nonce-from-account) (> (swap! nonce-hits inc) 1))
+                                                     {}
+                                                     {"Replay-Nonce" (fresh!)}))
                     (not= method :post) (reply 404 "no")
                     :else
                     (let [v (verify uri req)
-                          nh {"Replay-Nonce" (fresh!)}]
+                          drop? (and (= uri "/account")
+                                     (or (= script :no-nonce-from-account)
+                                         (and (#{:no-nonce-once :blank-nonce-once} script)
+                                              (not @nonce-dropped))))
+                          _ (when drop? (reset! nonce-dropped true))
+                          nh (cond
+                               (and drop? (= script :blank-nonce-once)) {"Replay-Nonce" ""}
+                               drop? {}
+                               :else {"Replay-Nonce" (fresh!)})]
                       (if (:status v)
                         (update v :headers merge nh)
                         (let [{:keys [payload jwk]} v
@@ -138,10 +158,12 @@
                           (update
                            (case prefix
                              "account"
-                             (let [acct (url "/acct/" (proto/thumbprint (into {} (map (fn [[k v]] [(keyword k) v]) jwk))))
+                             (if-not (true? (get payload "termsOfServiceAgreed"))
+                               (problem 400 "malformed" "termsOfServiceAgreed must be true")
+                               (let [acct (url "/acct/" (proto/thumbprint (into {} (map (fn [[k v]] [(keyword k) v]) jwk))))
                                    fresh? (not (contains? @accounts acct))]
                                (swap! accounts assoc acct jwk)
-                               (reply (if fresh? 201 200) "{\"status\":\"valid\"}" {"Location" acct}))
+                               (reply (if fresh? 201 200) "{\"status\":\"valid\"}" {"Location" acct})))
 
                              "new-order"
                              (cond
@@ -149,6 +171,8 @@
                                (reply 500 "<html><body>Internal Server Error</body></html>" {"Content-Type" "text/html"})
                                (= script :server-error-retry-zero)
                                (problem 500 "serverInternal" "try later" {"Retry-After" "0"})
+                               (= script :rate-limited-plain)
+                               (reply 429 "<html>slow down</html>" {"Content-Type" "text/html"})
                                (= script :rate-limited)
                                (problem 429 "rateLimited" "too many new orders" {"Retry-After" "3600"})
                                (and (= script :bad-nonce-once) (not @bad-nonce-sent))
@@ -167,7 +191,12 @@
                                      n (if (= script :pending-forever) ##Inf (when (map? script) (:pending-polls script)))
                                      seen (when (and n (= real "valid"))
                                             (get-in (swap! orders update-in [id :polls i] (fnil inc 0)) [id :polls i]))
-                                     shown (if (and seen (<= seen n)) "pending" real)]
+                                     shown (cond
+                                             (and (map? script) (:authz-status script)) (:authz-status script)
+                                             (and (map? script) (:authz-status-after-challenge script) (not= real "pending"))
+                                             (:authz-status-after-challenge script)
+                                             (and seen (<= seen n)) "pending"
+                                             :else real)]
                                  (reply 200 (authz-json id i shown)
                                        (when (and (= shown "pending") (map? script) (:retry-after script))
                                          {"Retry-After" (:retry-after script)}))))
@@ -185,6 +214,7 @@
                              "finalize"
                              (let [id (parse-long rest-id)]
                                (when (= script :stall-finalize) (Thread/sleep 32000))
+                               (when (= script :stall-finalize-short) (Thread/sleep 5000))
                                (let [der (b64u->bytes (get payload "csr"))
                                      pem (if (= script :garbled-chain)
                                            "-----BEGIN CERTIFICATE-----\nnot a certificate\n-----END CERTIFICATE-----\n"
