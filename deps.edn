@@ -11,6 +11,7 @@
 ;;   jolt leak-check      200-request RSS-stability spot-check
 ;;   jolt emfile-check    the server keeps accepting after running out of fds (H.14)
 ;;   jolt drop-check      as root (sudo env PATH="$PATH" jolt drop-check): :run-as really drops (H.17)
+;;   jolt acme-check      F.19 end to end against pebble (PEBBLE, PEBBLE_DIR; skips without them)
 ;;   jolt bench           ab matrix vs minimal Undertow/Jetty (benchmark/README.md)
 ;;   jolt bench-micro     parser and renderer, microseconds per call
 ;;   jolt metrics         jolt-metrics report (also metrics:edn, metrics:json, metrics:html)
@@ -172,6 +173,51 @@
                  b (if (zero? a) (run "1") a)]
              (System/exit (if (and (zero? a) (zero? b)) 0 1))))}
 
+  acme-check
+  {:doc "F.19 against pebble (Let's Encrypt's test CA): PEBBLE=<binary or on PATH>, PEBBLE_DIR=<checkout>. Skips without them."
+   :task (do
+           (check-jolt!)
+           (let [pebble (or (System/getenv "PEBBLE") (some-> (fs/which "pebble") str))
+                 pdir   (System/getenv "PEBBLE_DIR")
+                 minica (when pdir (str pdir "/test/certs/pebble.minica.pem"))
+                 conf   (when pdir (str pdir "/test/config/pebble-config.json"))]
+             (if-not (and pebble (fs/exists? pebble) pdir (fs/exists? minica) (fs/exists? conf))
+               (println "acme-check: SKIP (install pebble: go install github.com/letsencrypt/pebble/v2/cmd/pebble@latest; set PEBBLE to its path and PEBBLE_DIR to a pebble checkout)")
+               (let [tmp   (str (fs/create-temp-dir {:prefix "plumeria-acme-check"}))
+                     rport (with-open [s (java.net.ServerSocket. 0)] (.getLocalPort s))
+                     cfg   (str/replace (slurp conf) #"\"httpPort\":\s*\d+" (str "\"httpPort\": " rport))
+                     cfile (str tmp "/pebble-config.json")
+                     env   {"PEBBLE_VA_NOSLEEP" "1"}
+                     proc  (do (spit cfile cfg)
+                               (process {:dir pdir :extra-env env :out (fs/file tmp "pebble.out") :err :out
+                                         :env (dissoc (into {} (System/getenv)) "HTTPS_PROXY" "HTTP_PROXY" "https_proxy" "http_proxy")}
+                                        pebble "-config" cfile))
+                     curl  (fn [& args]
+                             (apply shell {:continue true :out :string :err :string
+                                           :env (dissoc (into {} (System/getenv)) "HTTPS_PROXY" "HTTP_PROXY" "https_proxy" "http_proxy")}
+                                    "curl" "-sS" "--cacert" minica args))]
+                 (try
+                   (loop [n 0]                          ; wait up to ~20 s for pebble's directory
+                     (let [{:keys [exit]} (curl "-o" "/dev/null" "https://localhost:14000/dir")]
+                       (when (and (not (zero? exit)) (< n 40))
+                         (Thread/sleep 500)
+                         (recur (inc n)))))
+                   (let [{:keys [out exit]} (curl "https://localhost:15000/roots/0")
+                         rfile (str tmp "/root.pem")]
+                     (when-not (zero? exit)
+                       (println "acme-check: FAILED (pebble's management API did not answer; see" (str tmp "/pebble.out") ")")
+                       (System/exit 1))
+                     (spit rfile out)
+                     (println "acme-check: pebble up, redirect listener on" rport ", nonce rejection left at pebble's default (5%)")
+                     (let [{:keys [exit]} (shell {:extra-env (merge jolt-env {"ACME_CHECK_CA" minica "ACME_CHECK_ROOT" rfile
+                                                                              "ACME_CHECK_REDIRECT" (str rport)})
+                                                  :env (dissoc (into {} (System/getenv)) "HTTPS_PROXY" "HTTP_PROXY" "https_proxy" "http_proxy")
+                                                  :continue true}
+                                                 jolt-bin "-A:test" "run" (str project-dir "/test/plumeria/acme_check.clj"))]
+                       (System/exit exit)))
+                   (finally
+                     (destroy-tree proc)))))))}
+
   bench
   {:doc "ab matrix: plumeria vs minimal Undertow/Jetty (RCA=<ring-chez checkout> adds it). See benchmark/README.md."
    :task (do
@@ -253,7 +299,7 @@
                line   (fn [t] (println (format "  jolt %-12s %s" t (brief t))))
                groups [["Verify"     ["doctor"]]
                        ["Test"       ["test"]]
-                       ["HTTP"       ["smoke" "leak-check" "emfile-check" "drop-check" "bench" "bench-micro" "serve"]]
+                       ["HTTP"       ["smoke" "leak-check" "emfile-check" "drop-check" "acme-check" "bench" "bench-micro" "serve"]]
                        ["Quality"    ["metrics" "metrics:edn" "metrics:json" "metrics:html"]]
                        ["Dev"        ["eval" "repl"]]
                        ["Info"       ["info"]]]]
