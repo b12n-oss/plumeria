@@ -75,13 +75,16 @@ a socket read or a deref dies at once, and a busy loop dies within a
 preemption quantum. On a handler pool the slot is free again right away.
 
 A handler inside a blocking C call is the exception. A call bound with
-`{:blocking true}` can't be interrupted, so the handler keeps running until
-the call returns (about 1.3 s after the kill, for a 1.5 s `usleep` in the
-tests). Plumeria still answers `503` at the deadline and stops waiting. When
-the call returns, the handler's result is thrown away, and if it is a response
-whose body needs closing, such as an `InputStream`, the body is closed. Put
-handlers that call into C on a [handler pool](handlers.md#handler-pools), so
-a stuck call holds only a pool carrier.
+`{:blocking true}` isn't interrupted: a 1.5 s call runs to its end, and the
+client still gets the `503` at the deadline. The kill lands once the call
+returns, at the handler's next park or preemption, and its `finally` blocks
+run then. If the handler returns before reaching such a point, its result is
+thrown away, and a response whose body needs closing, such as an
+`InputStream`, has the body closed. Put handlers that call into C on a
+[handler pool](handlers.md#handler-pools), so a stuck call holds only a pool
+carrier. Without a pool the handler runs on the default carriers, and time it
+waits there behind a carrier pinned by a blocking C call isn't counted either,
+which the same advice covers.
 
 A killed request is reported to `:on-error` as `:handler-timeout` (see
 [logging.md](logging.md#errors)), and a streamed request body is not drained,
@@ -93,7 +96,7 @@ With `:handler-ms` on, each request's handler runs on a fiber of its own (on
 the handler pool when `:handler-pool` picks the request) and the connection
 fiber joins it with the timeout. That costs one spawn and one join per
 request, measured in [performance.md](performance.md).
-With it off there is a nil check and nothing else.
+With it off there is a nil check and a map lookup per response, and nothing else.
 
 ## Request framing
 

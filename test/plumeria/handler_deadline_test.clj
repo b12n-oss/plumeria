@@ -68,6 +68,17 @@
       (is (= 503 (:status (req! in s "/"))))
       (client/close s))))
 
+(deftest busy-loop-with-catch-gets-503-and-close
+  (let [n (atom 0)]
+    (with-server [h (fn [_] (loop [] (try (swap! n inc) (catch Throwable _)) (recur)))
+                  {:handler-ms 200}]
+      (let [[s in] (client/open (:port h)) t0 (now)
+            r (req! in s "/")]
+        (is (= 503 (:status r)))
+        (is (< (- (now) t0) 1000))
+        (is (eof? s))
+        (client/close s)))))
+
 (deftest fast-handler-keeps-alive
   (with-server [h (fn [_] {:status 200 :body "ok"}) {:handler-ms 500}]
     (let [[s in] (client/open (:port h))]

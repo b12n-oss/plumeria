@@ -84,10 +84,13 @@
   `ms`, or answers ::timed-out after killing the fiber with an ex-info
   (fib/kill!, which no catch can swallow; its finally blocks run). `on-late`
   is called at most once, on a fiber of its own, with the value (f) returned
-  after the deadline: a fiber in a blocking foreign call isn't stopped by the
-  kill and finishes normally, and a value returned just before the kill landed
-  is kept (recorded in a masked region, where the kill waits). It isn't called
-  when the kill stopped (f) before it returned."
+  after the deadline: a fiber in a blocking foreign call isn't stopped during
+  the call; the kill lands at its next safe point (a park or a preemption)
+  after the call returns, so a value arrives only when (f) returns before
+  reaching one. A value returned just before the kill landed is kept (recorded
+  in a masked region, where the kill waits). It isn't called when the kill
+  stopped (f) before it returned. A throw after the deadline is dropped (the
+  503 and :handler-timeout are already reported), and `on-late` must not throw."
   [pool f ms on-late]
   (let [started (promise)
         out     (volatile! nil)
