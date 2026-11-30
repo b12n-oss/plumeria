@@ -281,6 +281,13 @@
   [data]
   (if (bytes? data) data (.getBytes (str data) "UTF-8")))
 
+(defn respond-with
+  "Call RESPOND with the value of (f), or RAISE with what f throws. RESPOND
+  runs outside the try, so an error it throws is not sent to RAISE."
+  [f respond raise]
+  (let [out (try {:ok (f)} (catch Throwable e {:err e}))]
+    (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+
 (defn close-body!
   "Close `body` if it is an InputStream; a no-op for anything else. Never
   throws. Answers nil."

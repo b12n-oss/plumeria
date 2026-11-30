@@ -218,13 +218,6 @@
                        :headers (hset hs "content-range" "Content-Range"
                                       (str "bytes " start "-" end "/" size)))))))))))
 
-(defn- respond-with
-  "Call RESPOND with the value of (f), or RAISE with what f throws. RESPOND
-  runs outside the try, so an error it throws is not sent to RAISE."
-  [f respond raise]
-  (let [out (try {:ok (f)} (catch Throwable e {:err e}))]
-    (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
-
 (defn wrap-file-conditions
   "Ring middleware: a GET or HEAD answered 200 with a java.io.File body gets
   ETag, Last-Modified and Accept-Ranges, and 304, 206 or 416 as the request's
@@ -253,5 +246,5 @@
     (fn ([req] (post req (handler req)))
         ([req respond raise]
          (handler req
-                  (fn [resp] (respond-with #(post req resp) respond raise))
+                  (fn [resp] (response/respond-with #(post req resp) respond raise))
                   raise)))))
