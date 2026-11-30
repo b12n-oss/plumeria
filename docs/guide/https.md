@@ -142,8 +142,9 @@ closes each connection at once, and port 80 answers the challenge path for
 pending tokens and 503 with a `Retry-After` for everything else, so the site
 is never served over plain HTTP. When the certificate arrives, 443 starts
 handshaking and port 80 goes back to the 301 redirect, with no restart and no
-connection disturbed. The first failure of a first start reaches `:on-error`
-as `:acme-no-certificate`, and the order runs in the background.
+connection disturbed. At start, when there's no usable certificate, `:on-error` gets one
+`:acme-no-certificate` event with the reason, and the order runs in the
+background. Failures arrive as `:acme-failed`.
 
 A certificate that's on disk and valid is served at once. It is still
 replaced in the background when it doesn't cover every name in `:domains`,
