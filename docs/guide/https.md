@@ -118,10 +118,9 @@ is needed as for any `:tls`.
 
 The directory is created with mode 0700 if it's missing. Every write goes to
 a temporary file with its permissions already set and is then renamed into
-place, so a crash never leaves a half-written key. An existing directory that
-the process owns and that has group or other permission bits is tightened to
-0700. One owned by someone else is left alone and startup fails, naming it as
-"readable by others".
+place, so a crash never leaves a half-written key. An existing directory is
+never changed. One with group or other permission bits makes startup fail,
+naming it as "readable by others" and telling you to run `chmod 700` on it.
 
 | file | holds |
 |---|---|

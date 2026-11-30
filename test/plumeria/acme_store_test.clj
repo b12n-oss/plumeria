@@ -181,13 +181,14 @@
 
 (defn- chmod [p m] (Files/setPosixFilePermissions (.toPath (File. ^String p)) (PosixFilePermissions/fromString m)))
 
-(deftest ensure-dir-tightens-a-loose-directory-it-owns
+(deftest ensure-dir-never-chmods-an-existing-directory
   (let [dir (tmp-dir)]
     (chmod dir "rwxr-xr-x")
-    (is (str/includes? (store/writable-problem dir) "readable by others"))
     (is (nil? (store/ensure-dir! dir nil)))
-    (is (= "rwx------" (perms dir)))
-    (is (nil? (store/writable-problem dir)))))
+    (is (= "rwxr-xr-x" (perms dir)) "a loose existing directory is not tightened")
+    (let [problem (store/writable-problem dir)]
+      (is (str/includes? problem "readable by others"))
+      (is (str/includes? problem (str "chmod 700 " dir))))))
 
 (deftest ensure-dir-leaves-a-directory-it-does-not-own-and-writable-problem-reports-it
   (when-not (zero? (:euid (priv/current-ids)))

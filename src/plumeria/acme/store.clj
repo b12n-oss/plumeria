@@ -32,24 +32,17 @@
 (defn- loose? [^String dir]
   (boolean (some other-bits (Files/getPosixFilePermissions (.toPath (File. dir)) (no-links)))))
 
-(defn- owned-by-me? [^String dir]
-  (= (long (Files/getAttribute (.toPath (File. dir)) "unix:uid" (no-links)))
-     (long (:euid (priv/current-ids)))))
-
 (defn ensure-dir!
   "Creates `dir` with mode 0700 when it is missing, and gives a directory
   created in this call to the `{:uid :gid}` in `owner` when that is not nil.
-  An existing directory keeps its owner. One that the process owns and that
-  has group or other permission bits is tightened to 0700; one it doesn't own
-  is left alone, and writable-problem reports it. Answers nil."
+  An existing directory is never chmodded or chowned: writable-problem reports
+  one that is loose or not writable. Answers nil."
   [dir owner]
   (let [f (File. ^String dir)]
     (if-not (.exists f)
       (do (Files/createDirectories (.toPath f) no-attrs)
           (Files/setPosixFilePermissions (.toPath f) (perms "rwx------"))
-          (when owner (priv/chown! dir (:uid owner) (:gid owner))))
-      (when (and (.isDirectory f) (loose? dir) (owned-by-me? dir))
-        (Files/setPosixFilePermissions (.toPath f) (perms "rwx------"))))
+          (when owner (priv/chown! dir (:uid owner) (:gid owner)))))
     nil))
 
 (defn writable-problem
@@ -60,8 +53,9 @@
     (cond
       (not (.isDirectory f)) (str dir " is not a directory")
       (not (and (.canWrite f) (.canExecute f)))
-      (str dir " is not writable by uid " (:euid (priv/current-ids)))
-      (loose? dir) (str dir " is readable by others (group or other permission bits are set)")
+      (str dir " is not writable by uid " (:euid (priv/current-ids))
+           ": make it writable by that user")
+      (loose? dir) (str dir " is readable by others (group or other permission bits are set): run chmod 700 " dir)
       :else
       (some (fn [n] (let [k (File. f ^String n)]
                       (when (and (.exists k) (not (.canRead k)))
