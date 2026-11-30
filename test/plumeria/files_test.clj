@@ -50,7 +50,9 @@
                     ["bytes=10-" [10 255]] ["bytes=-10" [246 255]] ["bytes=-999" [0 255]]
                     ["bytes=-0" :unsatisfiable] ["bytes=256-" :unsatisfiable]
                     ["bytes=20-10" nil] ["bytes=0-1,5-6" nil] ["items=0-1" nil]
-                    ["bytes=" nil] ["bytes=a-b" nil] [nil nil] [" bytes = 1 - 2 " [1 2]]]]
+                    ["bytes=" nil] ["bytes=a-b" nil] [nil nil] [" bytes = 1 - 2 " [1 2]]
+                    ["bytes=5-1" nil] ["bytes=-5" [251 255]] ["bytes=-" nil]
+                    ["garbage" nil] ["bytes=1-2-3" nil] ["bytes=x" nil]]]
     (is (= want (files/parse-range h 256)) (pr-str h)))
   (is (= :unsatisfiable (files/parse-range "bytes=0-" 0))))
 

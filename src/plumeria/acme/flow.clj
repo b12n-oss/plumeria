@@ -164,30 +164,47 @@
         {"type" "plumeria:authorization" "detail" (str "the authorization is " status)}
         nil))
 
+(defn- invalid-authorization [j]
+  (let [err (some #(get % "error") (get j "challenges"))]
+    (fail :authorization :invalid
+          (or err {"type" "plumeria:invalid"
+                   "detail" "the CA marked the authorization invalid"})
+          nil)))
+
+(defn- authorization-done
+  "The poll predicate: :valid when the authorization is valid, a failure when
+  it is dead or invalid, nil while it is pending."
+  [j]
+  (case (get j "status")
+    "valid" :valid
+    ("expired" "revoked" "deactivated") (fail-dead-authorization (get j "status"))
+    "invalid" (invalid-authorization j)
+    nil))
+
+(defn- usable-challenge
+  "The http-01 challenge of authorization `a` with its token; otherwise an
+  :authorization :error."
+  [a]
+  (let [c (some #(when (= "http-01" (get % "type")) %) (get a "challenges"))
+        token (get c "token")]
+    (when-not (and c (string? token) (re-matches #"[A-Za-z0-9_-]+" token) (get c "url"))
+      (fail-error :authorization "no usable http-01 challenge"))
+    [c token]))
+
+(defn- authorize-challenge! [ctx st added auth-url a]
+  (let [thumb (proto/thumbprint (proto/jwk (:public (:account ctx))))
+        [c token] (usable-challenge a)]
+    (swap! (:challenges ctx) assoc token (proto/key-authorization token thumb))
+    (swap! added conj token)
+    (post-json! ctx st :challenge (get c "url") {})
+    (poll! ctx st :authorization auth-url authorization-done)))
+
 (defn- authorization! [ctx st added auth-url]
   (let [[_ a] (post-json! ctx st :authorization auth-url nil)]
     (when (dead-authorization (get a "status"))
       (fail-dead-authorization (get a "status")))
     (when-not (= "valid" (get a "status"))
-      (let [c (some #(when (= "http-01" (get % "type")) %) (get a "challenges"))
-            token (get c "token")
-            thumb (proto/thumbprint (proto/jwk (:public (:account ctx))))]
-        (when-not (and c (string? token) (re-matches #"[A-Za-z0-9_-]+" token) (get c "url"))
-          (fail-error :authorization "no usable http-01 challenge"))
-        (swap! (:challenges ctx) assoc token (proto/key-authorization token thumb))
-        (swap! added conj token)
-        (post-json! ctx st :challenge (get c "url") {})
-        (poll! ctx st :authorization auth-url
-               (fn [j]
-                 (case (get j "status")
-                   "valid" :valid
-                   ("expired" "revoked" "deactivated") (fail-dead-authorization (get j "status"))
-                   "invalid" (let [err (some #(get % "error") (get j "challenges"))]
-                               (fail :authorization :invalid
-                                     (or err {"type" "plumeria:invalid"
-                                              "detail" "the CA marked the authorization invalid"})
-                                     nil))
-                   nil)))))))
+      (authorize-challenge! ctx st added auth-url a))))
 
 ;; ---- the certificate ----
 
@@ -232,6 +249,29 @@
 
 ;; ---- entry point ----
 
+(defn- open-session!
+  "Reads the directory, fetches the first nonce and makes sure the account
+  exists; answers the session map {:nonce :kid :dir}."
+  [ctx]
+  (let [dir (get-json! ctx :directory (get-in ctx [:cfg :directory]))]
+    (doseq [k ["newNonce" "newAccount" "newOrder"]]
+      (when-not (string? (get dir k)) (fail-error :directory (str "no " k " in the directory"))))
+    (let [st {:nonce (atom nil) :kid (atom nil) :dir dir}]
+      (fresh-nonce! ctx st :nonce)
+      (ensure-account! ctx st)
+      st)))
+
+(defn- place-order!
+  "Posts the order for the configured domains; answers [order-url order]."
+  [ctx st]
+  (let [[resp order] (post-json! ctx st :order (get-in st [:dir "newOrder"])
+                                 {"identifiers" (mapv (fn [d] {"type" "dns" "value" d})
+                                                      (get-in ctx [:cfg :domains]))})
+        order-url (get-in resp [:headers "location"])]
+    (when-not (and order-url (string? (get order "finalize")) (sequential? (get order "authorizations")))
+      (fail-error :order "the order is incomplete"))
+    [order-url order]))
+
 (defn issue!
   "One order for (:domains cfg): {:cfg cfg :account acct :challenges atom
   :http request-fn :sleep (fn [ms]) :now-wall (fn [] ms)}, optional
@@ -245,24 +285,13 @@
                     :sleep (fn [ms] (Thread/sleep (long ms)))
                     :now-wall (fn [] (System/currentTimeMillis))}
                    ctx0)
-        st {:nonce (atom nil) :kid (atom nil)}
         added (atom [])]
     (try
-      (let [dir (get-json! ctx :directory (get-in ctx [:cfg :directory]))
-            _ (doseq [k ["newNonce" "newAccount" "newOrder"]]
-                (when-not (string? (get dir k)) (fail-error :directory (str "no " k " in the directory"))))
-            st (assoc st :dir dir)]
-        (fresh-nonce! ctx st :nonce)
-        (ensure-account! ctx st)
-        (let [[resp order] (post-json! ctx st :order (get dir "newOrder")
-                                       {"identifiers" (mapv (fn [d] {"type" "dns" "value" d})
-                                                            (get-in ctx [:cfg :domains]))})
-              order-url (get-in resp [:headers "location"])]
-          (when-not (and order-url (string? (get order "finalize")) (sequential? (get order "authorizations")))
-            (fail-error :order "the order is incomplete"))
-          (doseq [a (get order "authorizations")]
-            (authorization! ctx st added a))
-          (finalize-and-fetch! ctx st order-url order)))
+      (let [st (open-session! ctx)
+            [order-url order] (place-order! ctx st)]
+        (doseq [a (get order "authorizations")]
+          (authorization! ctx st added a))
+        (finalize-and-fetch! ctx st order-url order))
       (finally
         (when (seq @added)
           (apply swap! (:challenges ctx) dissoc @added))))))

@@ -132,9 +132,9 @@
       (is (str/starts-with? resp "HTTP/1.1 413") resp)
       (is (not (str/includes? resp "100 Continue")) resp)))
   (testing "no 100 without a body, without the header, or to HTTP/1.0"
-    (doseq [raw [(str "GET / HTTP/1.1\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n")
-                 (str "POST / HTTP/1.1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
-                 (str "POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello")]]
+    (doseq [raw ["GET / HTTP/1.1\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+                 "POST / HTTP/1.1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                 "POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello"]]
       (let [[a b] (continue-exchange raw nil)
             resp  (str a b)]
         (is (not (str/includes? resp "100 Continue")) (pr-str raw))

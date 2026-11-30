@@ -54,6 +54,29 @@
 
 (defn- hex-digit [c] (Character/digit (char c) 16))
 
+(defn- escape-byte
+  "The byte of the %XX escape at index i of s (length n), or nil when it is
+  truncated or not hex."
+  [^String s i n]
+  (when (< (+ i 2) n)
+    (let [hi (hex-digit (.charAt s (inc i)))
+          lo (hex-digit (.charAt s (+ i 2)))]
+      (when (and (>= hi 0) (>= lo 0))
+        (int (+ (* 16 hi) lo))))))
+
+(defn- decode-step!
+  "Write the byte(s) of the character or %XX escape at index i of s (length n)
+  to `out` and answer the next index, or nil for a malformed escape."
+  [^java.io.ByteArrayOutputStream out ^String s i n]
+  (let [c (.charAt s i)]
+    (if (= \% c)
+      (when-let [b (escape-byte s i n)]
+        (.write out ^int b)
+        (+ i 3))
+      (let [bs (.getBytes (str c) "UTF-8")]
+        (.write out bs 0 (alength bs))
+        (inc i)))))
+
 (defn- decode-segment
   "Percent-decode one path segment as UTF-8, or nil for a malformed escape."
   [^String s]
@@ -64,17 +87,8 @@
       (loop [i 0]
         (if (>= i n)
           (String. (.toByteArray out) "UTF-8")
-          (let [c (.charAt s i)]
-            (if (= \% c)
-              (let [ok? (< (+ i 2) n)
-                    hi  (when ok? (hex-digit (.charAt s (inc i))))
-                    lo  (when ok? (hex-digit (.charAt s (+ i 2))))]
-                (if (and ok? (>= hi 0) (>= lo 0))
-                  (do (.write out (int (+ (* 16 hi) lo))) (recur (+ i 3)))
-                  nil))
-              (let [bs (.getBytes (str c) "UTF-8")]
-                (.write out bs 0 (alength bs))
-                (recur (inc i))))))))))
+          (when-let [next-i (decode-step! out s i n)]
+            (recur next-i)))))))
 
 (defn- unsafe-segment? [^String seg first?]
   (or (= "" seg) (= "." seg) (= ".." seg)
@@ -83,6 +97,24 @@
       ;; /.well-known/ (ACME, security.txt) stays reachable
       (and (str/starts-with? seg ".") (not (and first? (= ".well-known" seg))))))
 
+(defn- under-prefix
+  "`uri` with the mount `prefix` cut off (\"\" for the mount's root without its
+  slash), or nil when it isn't under the prefix."
+  [^String uri prefix]
+  (cond
+    (str/blank? prefix) uri
+    (= uri prefix) ""
+    (str/starts-with? uri (str prefix "/")) (subs uri (count prefix))
+    :else nil))
+
+(defn- safe-segments
+  "`parts` percent-decoded, or nil when any is malformed or unsafe."
+  [parts]
+  (let [decoded (mapv decode-segment parts)]
+    (when-not (or (some nil? decoded)
+                  (some true? (map-indexed (fn [i s] (unsafe-segment? s (zero? i))) decoded)))
+      decoded)))
+
 (defn request-segments
   "The request path `uri` (no query) under the mount `prefix` (nil mounts at
   /): nil when it isn't under the prefix, :unsafe when it must not be resolved,
@@ -90,22 +122,13 @@
   a slash. \"/assets\" with prefix \"/assets\" is the mount's root without its
   slash ({:segments [] :dir? false})."
   [^String uri prefix]
-  (let [raw (cond
-              (str/blank? prefix) uri
-              (= uri prefix) ""
-              (str/starts-with? uri (str prefix "/")) (subs uri (count prefix))
-              :else nil)]
-    (when raw
-      (let [dir?  (or (str/ends-with? raw "/") (and (str/blank? prefix) (= "" raw)))
-            inner (-> raw (str/replace #"^/" "") (str/replace #"/$" ""))
-            parts (if (= "" inner) [] (str/split inner #"/" -1))]
-        (if (some #(= "" %) parts)
-          :unsafe
-          (let [decoded (mapv decode-segment parts)]
-            (if (or (some nil? decoded)
-                    (some true? (map-indexed (fn [i s] (unsafe-segment? s (zero? i))) decoded)))
-              :unsafe
-              {:segments decoded :dir? dir?})))))))
+  (when-let [raw (under-prefix uri prefix)]
+    (let [dir?  (or (str/ends-with? raw "/") (and (str/blank? prefix) (= "" raw)))
+          inner (-> raw (str/replace #"^/" "") (str/replace #"/$" ""))
+          parts (if (= "" inner) [] (str/split inner #"/" -1))]
+      (if-let [decoded (when-not (some #(= "" %) parts) (safe-segments parts))]
+        {:segments decoded :dir? dir?}
+        :unsafe))))
 
 (def ^:private no-link-opts (into-array java.nio.file.LinkOption []))
 
@@ -166,6 +189,28 @@
                         :last-modified (files/http-date mtime)
                         :slice #(response/file-range f %1 %2)})))
 
+(defn- index-hit
+  "The first of `index-files` that exists as a regular file in the directory
+  named by `segments`: {:file g :rel \"a/b/index.html\"}, or nil."
+  [root-real segments opts]
+  (some (fn [ix]
+          (let [ss (conj segments ix)
+                ^java.io.File g (resolve-file root-real ss opts)]
+            (when (and g (.isFile g)) {:file g :rel (str/join "/" ss)})))
+        (:index-files opts)))
+
+(defn- locate-in
+  "locate for a safe path: `f` is what its `segments` resolve to (or nil)."
+  [req root-real opts {:keys [segments dir?]} ^java.io.File f]
+  (cond
+    (nil? f) nil
+    (.isDirectory f)
+    (if dir?
+      (index-hit root-real segments opts)
+      {:redirect (str (:uri req) "/" (when-let [q (:query-string req)] (str "?" q)))})
+    dir? nil
+    :else {:file f :rel (str/join "/" segments)}))
+
 (defn- locate
   "What a request names under the mount: nil (not ours: hand it on),
   {:redirect location} for a directory asked for without its slash, or
@@ -174,20 +219,7 @@
   (when (#{:get :head} (:request-method req))
     (let [r (request-segments (:uri req) (:prefix opts))]
       (when (map? r)
-        (let [{:keys [segments dir?]} r
-              ^java.io.File f (resolve-file root-real segments opts)]
-          (cond
-            (nil? f) nil
-            (.isDirectory f)
-            (if dir?
-              (some (fn [ix]
-                      (let [ss (conj segments ix)
-                            ^java.io.File g (resolve-file root-real ss opts)]
-                        (when (and g (.isFile g)) {:file g :rel (str/join "/" ss)})))
-                    (:index-files opts))
-              {:redirect (str (:uri req) "/" (when-let [q (:query-string req)] (str "?" q)))})
-            dir? nil
-            :else {:file f :rel (str/join "/" segments)}))))))
+        (locate-in req root-real opts r (resolve-file root-real (:segments r) opts))))))
 
 (defn- spa-request?
   "A navigation the SPA fallback answers: GET or HEAD, Accept includes
@@ -322,39 +354,47 @@
 
 (defn- byte-slice [^bytes b] #(java.util.Arrays/copyOfRange b (int %1) (int (+ %1 %2))))
 
+(defn- gzip-entry?
+  "Whether entry `e` is held to be served gzipped: a compressible type at
+  least :gzip-min-size long, with its bytes in memory."
+  [e opts]
+  (boolean (and (:gzip? opts) (:bytes e) (gzip/compressible? (:content-type e))
+                (>= (:size e) (:gzip-min-size opts)))))
+
+(defn- gzip-body-response
+  "Conditional response for the gzipped copy `gzb` of entry `e`, with headers
+  `hs`. wrap-gzip around this strips -gz from If-None-Match before calling in,
+  so the plain tag must revalidate the copy too."
+  [req e hs base gzb]
+  (let [gz-tag (gzip/gz-etag (:etag e))
+        inm    (get-in req [:headers "if-none-match"])
+        req    (if (and inm (files/none-match? inm (:etag e)))
+                 (assoc-in req [:headers "if-none-match"] gz-tag)
+                 req)]
+    (files/conditional req {:status 200 :headers (assoc hs "Content-Encoding" "gzip") :body gzb}
+                       (assoc base :size (alength ^bytes gzb) :etag gz-tag :slice (byte-slice gzb)))))
+
 (defn- entry-response
   "The response for cache entry `e`: its bytes (or a gzipped copy, for a
   compressible entry and a client that takes gzip without a Range), or the
   File for one too large to hold; conditional (304/206/416) either way."
   [req e cc opts]
-  (let [gz?   (and (:gzip? opts) (:bytes e) (gzip/compressible? (:content-type e))
-                   (>= (:size e) (:gzip-min-size opts)))
+  (let [gz?   (gzip-entry? e opts)
         hs    (cond-> {"Content-Type" (:content-type e)}
                 cc  (assoc "Cache-Control" cc)
                 gz? (assoc "Vary" "Accept-Encoding"))
         rh    (:headers req)
         gzb   (when (and gz? (nil? (get rh "range")) (gzip/accepts-gzip? (get rh "accept-encoding")))
                 (gzip-copy e (:plumeria/file-pool req)))
-        base  {:mtime (:mtime e) :last-modified (:last-modified e)}]
+        base  {:mtime (:mtime e) :last-modified (:last-modified e)
+               :size (:size e) :etag (:etag e)}]
     (cond
-      gzb
-      (let [gz-tag (gzip/gz-etag (:etag e))
-            inm    (get rh "if-none-match")
-            ;; wrap-gzip around this strips -gz from If-None-Match before
-            ;; calling in, so the plain tag must revalidate the copy too
-            req    (if (and inm (files/none-match? inm (:etag e)))
-                     (assoc-in req [:headers "if-none-match"] gz-tag)
-                     req)]
-        (files/conditional req {:status 200 :headers (assoc hs "Content-Encoding" "gzip") :body gzb}
-                           (assoc base :size (alength gzb) :etag gz-tag :slice (byte-slice gzb))))
-      (:bytes e)
-      (files/conditional req {:status 200 :headers hs :body (:bytes e)}
-                         (assoc base :size (:size e) :etag (:etag e) :slice (byte-slice (:bytes e))))
-      :else
-      (let [f (:file e)]
-        (files/conditional req {:status 200 :headers hs :body f}
-                           (assoc base :size (:size e) :etag (:etag e)
-                                  :slice #(response/file-range f %1 %2)))))))
+      gzb (gzip-body-response req e hs base gzb)
+      (:bytes e) (files/conditional req {:status 200 :headers hs :body (:bytes e)}
+                                    (assoc base :slice (byte-slice (:bytes e))))
+      :else (let [f (:file e)]
+              (files/conditional req {:status 200 :headers hs :body f}
+                                 (assoc base :slice #(response/file-range f %1 %2)))))))
 
 (defn wrap-static
   "Ring middleware serving the directory `root` (a path or java.io.File; it
@@ -439,6 +479,5 @@
          (if-let [r (try (served req (lookup req)) (catch Throwable e (raise e) ::raised))]
            (when-not (= r ::raised) (respond r))
            (handler req
-                    (fn [resp] (let [out (try {:ok (fallback req resp)} (catch Throwable e {:err e}))]
-                                 (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+                    (fn [resp] (response/respond-with #(fallback req resp) respond raise))
                     raise)))))))

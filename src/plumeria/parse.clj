@@ -74,6 +74,11 @@
                    (http-version? version))
           [method target version])))))
 
+;; Kept as one function: it runs on every request's target. Split into
+;; absolute-prefix and origin-form, analyze on ab's head measured median
+;; 3.297 us against 3.182 for this form (+3.6%), base and split alternating,
+;; 6 rounds of 5x200k calls each, 2026-12-01, load 3.5-5.7.
+#_:jolt-metrics/ignore
 (defn split-target
   "Split a request TARGET into [uri query-string]. Splits on the first `?`;
   query-string is nil without one and \"\" for a bare `?`. An absolute-form
@@ -96,10 +101,10 @@
                          q                              (str "/" (subs rest-of q))
                          :else                          "/"))
                  target)
-        q      (str/index-of target "?")]
-    (let [path (if q (subs target 0 q) target)
-          path (if (= "" path) "/" path)]
-      [path (when q (subs target (inc q)))])))
+        q      (str/index-of target "?")
+        path   (if q (subs target 0 q) target)
+        path   (if (= "" path) "/" path)]
+    [path (when q (subs target (inc q)))]))
 
 (defn server-name
   "The Ring :server-name for a Host header value HOST (nil allowed): \"localhost\"
@@ -282,6 +287,17 @@
 ;; RFC 9112 §5.1), or when it has no colon at all, which includes an obs-fold
 ;; continuation (RFC 9112 §5.2: rejected here). Malformed lines are left out of
 ;; :headers and :connection.
+;; Kept as one walk: it runs once per request over every header line. Split
+;; into header-map, framing-of and connection-set (the framing read from the
+;; headers map, the value trim inline), it measured median 3.241 us on ab's
+;; head against 3.179 for this form (+1.9%), alternating, 6 rounds of 5x200k
+;; calls each, 2026-12-01, load 3.1-3.7; that tree also had split-target
+;; split. With split-target whole, the split alone measured 3.188 against
+;; 3.178 (+0.3%, ranges 3.151-3.247 and 3.117-3.266, 8 rounds, load 3.0-4.2),
+;; but its header-map loop is critical on its own (CC 13, cognitive 31,
+;; nesting 5), so the walk stays whole. A helper for the value trim alone cost
+;; about 0.1 us more.
+#_:jolt-metrics/ignore
 (defn analyze
   "One pass over a request head STRING: {:request (parse-head's answer)
   :framing (frame-body's answer) :connection (connection-tokens' set)}. Lines

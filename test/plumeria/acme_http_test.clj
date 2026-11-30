@@ -216,6 +216,28 @@
       (fn [c] (wire c (str "HTTP/1.1 200 OK\r\nContent-Length: " v "\r\n\r\nhello")))
       (fn [base] (is (= :bad-response (thrown-reason #(get-raw base))) (pr-str v))))))
 
+(deftest body-framing-branches
+  (let [body (fn [resp & [opts]]
+               (let [out (atom nil)]
+                 (with-raw-server (fn [c] (wire c resp))
+                   (fn [base] (reset! out (try (get-raw base opts)
+                                               (catch Exception e (:reason (ex-data e)))))))
+                 @out))]
+    ;; Content-Length 0 and a 1xx status carry no body
+    (is (zero? (alength ^bytes (:body (body "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")))))
+    (is (zero? (alength ^bytes (:body (body "HTTP/1.1 101 Switching\r\nContent-Length: 5\r\n\r\nhello")))))
+    ;; a chunked body wins over Content-Length, and the token is case-insensitive
+    (is (= "abc" (text (:body (body (str "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nContent-Length: 1\r\n\r\n"
+                                         "3\r\nabc\r\n0\r\n\r\n"))))))
+    ;; a bad chunk size and a truncated content-length body
+    (is (= :bad-response (body "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")))
+    (is (= :closed (body "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")))
+    ;; a HEAD request never reads a body
+    (let [out (atom nil)]
+      (with-raw-server (fn [c] (wire c "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n") (socket/read! c 3000))
+        (fn [base] (reset! out (get-raw base {:method :head :timeout-ms 5000}))))
+      (is (zero? (alength ^bytes (:body @out)))))))
+
 (deftest bad-request-options-throw-url
   (doseq [o [{:headers {"Host" "evil"}} {:headers {"content-length" "3"}}
              {:headers {"CONNECTION" "keep-alive"}} {:headers {"Transfer-Encoding" "chunked"}}

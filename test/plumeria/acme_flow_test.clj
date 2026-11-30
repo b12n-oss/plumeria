@@ -3,7 +3,6 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests]]
             [plumeria.acme.flow :as flow]
-            [plumeria.acme.proto :as proto]
             [plumeria.acme.store :as store]
             [plumeria.fake-acme :as fake]
             [plumeria.tls :as tls]

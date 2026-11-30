@@ -170,37 +170,101 @@
 
 ;; ---- streamed bodies ----
 
+;; a pull-style InputStream keeps `{k bytes, :pos n}` in an atom: `k` holds the
+;; bytes handed out next and :pos how many of them are gone
+
+(defn- pending?
+  "Whether the bytes under `k` in `state` have any left to hand out."
+  [state k]
+  (let [{:keys [pos] :as m} @state
+        ^bytes buf (get m k)]
+    (boolean (and buf (< pos (alength buf))))))
+
+(defn- copy-pending!
+  "Copy up to `len` of the bytes left under `k` in `state` into `out` at
+  `off`, advance :pos, and answer the count."
+  [state k ^bytes out off len]
+  (let [{:keys [pos] :as m} @state
+        ^bytes buf (get m k)
+        n (min len (- (alength buf) pos))]
+    (System/arraycopy buf pos out off n)
+    (swap! state assoc :pos (+ pos n))
+    n))
+
+(defn- read-one
+  "One byte (0-255) through the bulk reader `rd`, or -1 at the end."
+  [rd]
+  (let [b (byte-array 1)]
+    (if (= 1 (rd b 0 1)) (bit-and (aget b 0) 0xff) -1)))
+
+(defn- puller
+  "The bulk read fn `(rd out off len)` over `fill!`, which answers whether
+  bytes are pending under `k` in `state`: 0 for a zero length, -1 at the end."
+  [state k fill!]
+  (fn [^bytes out off len]
+    (cond
+      (zero? len) 0
+      (not (fill!)) -1
+      :else (copy-pending! state k out off len))))
+
 (defn- seq-stream
   "An InputStream over the elements of `xs` (response/data->bytes each), one
   element per read at most, so a reader pulling from it sees each element as
   soon as it is realised. Empty elements are skipped; close is a no-op."
   [xs]
   (let [state (atom {:xs (seq xs) :buf nil :pos 0})
+        ;; answers true when bytes are pending, false at the end
         fill! (fn []
-                ;; answers true when bytes are pending, false at the end
                 (loop []
-                  (let [{:keys [xs ^bytes buf pos]} @state]
-                    (cond
-                      (and buf (< pos (alength buf))) true
-                      (nil? xs) false
-                      :else (let [b (response/data->bytes (first xs))]
-                              (reset! state {:xs (next xs) :buf b :pos 0})
-                              (recur))))))
-        rd    (fn [^bytes out off len]
-                (cond
-                  (zero? len) 0
-                  (not (fill!)) -1
-                  :else (let [{:keys [^bytes buf pos]} @state
-                              n (min len (- (alength buf) pos))]
-                          (System/arraycopy buf pos out off n)
-                          (swap! state assoc :pos (+ pos n))
-                          n)))]
+                  (cond
+                    (pending? state :buf) true
+                    (nil? (:xs @state)) false
+                    :else (let [xs (:xs @state)
+                                b  (response/data->bytes (first xs))]
+                            (reset! state {:xs (next xs) :buf b :pos 0})
+                            (recur)))))
+        rd    (puller state :buf fill!)]
     (proxy [java.io.InputStream] []
       (read
-        ([] (let [b (byte-array 1)] (if (= 1 (rd b 0 1)) (bit-and (aget b 0) 0xff) -1)))
+        ([] (read-one rd))
         ([out] (rd out 0 (alength ^bytes out)))
         ([out off len] (rd out off len)))
       (close [] nil))))
+
+(defn- open-compressor!
+  "The state's compressor, creating it (over `bo`, sync-flushing) on first use."
+  ^java.util.zip.GZIPOutputStream [state bo]
+  (or (:gz @state)
+      (let [g (java.util.zip.GZIPOutputStream. bo true)]
+        (swap! live inc)
+        (swap! state assoc :gz g)
+        g)))
+
+(defn- end-state-compressor!
+  "End the state's compressor, if it still has one."
+  [state]
+  (when-let [gz (:gz @state)]
+    (swap! state assoc :gz nil)
+    (end-compressor! gz)))
+
+(defn- hand-over!
+  "Move what `bo` holds into the state as the pending bytes."
+  [state ^java.io.ByteArrayOutputStream bo]
+  (let [b (.toByteArray bo)]
+    (.reset bo)
+    (swap! state assoc :pending b :pos 0)))
+
+(defn- compress-next!
+  "Pull up to 64 KB from `src` through the compressor and leave what it
+  produced pending. 0 ends the body too, as response/body-writer does: looping
+  on it would spin the carrier forever."
+  [state bo ^java.io.InputStream src ^bytes inbuf]
+  (let [gz (open-compressor! state bo)
+        n  (.read src inbuf 0 SLICE)]
+    (if (pos? n)
+      (do (.write gz inbuf 0 n) (.flush gz) (hand-over! state bo))
+      (do (.finish gz) (hand-over! state bo) (end-state-compressor! state)
+          (swap! state assoc :done true)))))
 
 (defn- compressing-stream
   "An InputStream of `src` gzipped. Each pull reads up to 64 KB from `src`,
@@ -213,48 +277,23 @@
         inbuf   (byte-array SLICE)
         ;; :gz nil before the first read; :done once the trailer is out
         state   (atom {:gz nil :done false :pending nil :pos 0})
-        end!    (fn [] (let [{:keys [gz]} @state]
-                         (when gz
-                           (swap! state assoc :gz nil)
-                           (end-compressor! gz))))
-        drain!  (fn [] (let [b (.toByteArray bo)] (.reset bo) (swap! state assoc :pending b :pos 0)))
+        ;; answers true when compressed bytes are pending, false at the end
         fill!   (fn []
-                  ;; answers true when compressed bytes are pending, false at the end
                   (loop []
-                    (let [{:keys [gz done ^bytes pending pos]} @state]
-                      (cond
-                        (and pending (< pos (alength pending))) true
-                        done false
-                        :else
-                        (let [^java.util.zip.GZIPOutputStream gz
-                              (or gz (let [g (java.util.zip.GZIPOutputStream. bo true)]
-                                       (swap! live inc)
-                                       (swap! state assoc :gz g)
-                                       g))
-                              n (.read src inbuf 0 SLICE)]
-                          ;; 0 ends the body too, as response/body-writer does:
-                          ;; looping on it would spin the carrier forever
-                          (if (not (pos? n))
-                            (do (.finish gz) (drain!) (end!) (swap! state assoc :done true))
-                            (do (.write gz inbuf 0 n) (.flush gz) (drain!)))
-                          (recur))))))
-        rd      (fn [^bytes out off len]
-                  (cond
-                    (zero? len) 0
-                    (not (fill!)) -1
-                    :else (let [{:keys [^bytes pending pos]} @state
-                                n (min len (- (alength pending) pos))]
-                            (System/arraycopy pending pos out off n)
-                            (swap! state assoc :pos (+ pos n))
-                            n)))]
+                    (cond
+                      (pending? state :pending) true
+                      (:done @state) false
+                      :else (do (compress-next! state bo src inbuf)
+                                (recur)))))
+        rd      (puller state :pending fill!)]
     (proxy [java.io.InputStream] []
       (read
-        ([] (let [b (byte-array 1)] (if (= 1 (rd b 0 1)) (bit-and (aget b 0) 0xff) -1)))
+        ([] (read-one rd))
         ([out] (rd out 0 (alength ^bytes out)))
         ([out off len] (rd out off len)))
       (available [] (let [{:keys [^bytes pending pos]} @state]
                       (if pending (- (alength pending) pos) 0)))
-      (close [] (end!) (.close src)))))
+      (close [] (end-state-compressor! state) (.close src)))))
 
 (defn- gzip-stream-fn
   "A :stream fn that runs `f` with a write! that compresses each write and
@@ -338,6 +377,27 @@
             (fn [v] (if (sequential? v) (mapv (fn [x] (gz-etag (str x))) v) (gz-etag (str v)))))
     resp))
 
+(defn- revalidated-304
+  "A 304 for a compressed copy gets the -gz ETag and Vary a compressed 200
+  would have carried; any other 304 passes."
+  [resp accepted? revalidated-gz? encoded? no-xform?]
+  (if (and accepted? revalidated-gz? (not encoded?) (not no-xform?))
+    (-> resp with-gz-etag with-vary)
+    resp))
+
+(defn- compress-or-vary
+  "Compress `resp` when its body is one this middleware handles (`compress`
+  is its compressor fn, or nil) and the client accepts gzip; else only add Vary."
+  [resp compress accepted?]
+  (cond
+    (nil? compress) resp
+    accepted?       (-> (compress)
+                        (update :headers hdissoc "content-length")
+                        (update :headers hupdate "content-encoding" "Content-Encoding" (constantly "gzip"))
+                        with-gz-etag
+                        with-vary)
+    :else           (with-vary resp)))
+
 (defn- gzip-response
   "`revalidated-gz?` is whether the 304 the handler may answer is for a
   compressed copy: the client sent no If-None-Match, or one with a -gz tag."
@@ -348,23 +408,11 @@
         no-xform? (str/includes? (str/lower-case (str (hget hs "cache-control"))) "no-transform")]
     (cond
       (not (compress? req resp)) resp
-      (= 304 status)
-      (if (and accepted? revalidated-gz? (not encoded?) (not no-xform?))
-        (-> resp with-gz-etag with-vary)
-        resp)
+      (= 304 status) (revalidated-304 resp accepted? revalidated-gz? encoded? no-xform?)
       (or (bodyless-or-partial? status) encoded? no-xform?
           (not (compressible? (hget hs "content-type"))))
       resp
-      :else
-      (if-let [compress (compressor-for resp min-size)]
-        (if accepted?
-          (-> (compress)
-              (update :headers hdissoc "content-length")
-              (update :headers hupdate "content-encoding" "Content-Encoding" (constantly "gzip"))
-              with-gz-etag
-              with-vary)
-          (with-vary resp))
-        resp))))
+      :else (compress-or-vary resp (compressor-for resp min-size) accepted?))))
 
 (defn wrap-gzip
   "Ring middleware: gzip the response when the client accepts it. Options:
@@ -397,6 +445,5 @@
          ([req respond raise]
           (let [[req' post] (prepare req)]
             (handler req'
-                     (fn [resp] (let [out (try {:ok (post resp)} (catch Throwable e {:err e}))]
-                                  (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+                     (fn [resp] (response/respond-with #(post resp) respond raise))
                      raise))))))))

@@ -289,8 +289,20 @@
   (doseq [h ["evil.com/x" "a@b.com" "a b" "[::1]x" "exa_mple.com" "[zz]"]]
     (is (= 400 (:status (redirect {:https-port 443} h "/" nil))) h)))
 
+(defn- settled-accepting-count
+  "accepting-count once two reads 50 ms apart agree, or after about 3 s: an
+  earlier test's accept loop can still decrement it just after its stop
+  returns."
+  []
+  (let [end (+ (System/currentTimeMillis) 3000)]
+    (loop [n (http/accepting-count)]
+      (Thread/sleep 50)
+      (let [m (http/accepting-count)]
+        (if (or (= n m) (> (System/currentTimeMillis) end)) m (recur m))))))
+
 (deftest redirect-listener-wire
-  (let [srv (start {:redirect-http {:port 0}})
+  (let [before (settled-accepting-count)
+        srv (start {:redirect-http {:port 0}})
         rp  (:redirect-port srv)
         s   (client/connect "127.0.0.1" rp)
         _   (client/set-recv-timeout! s 3000)
@@ -300,10 +312,18 @@
     (is (not= rp (:port srv)))
     (is (= 301 (:status r)))
     (is (= (str "https://a.test:" (:port srv) "/p?q=1") (client/head-value (:head r) "location")))
+    (is (= (+ before 2) (http/accepting-count)) "both accept loops running")
     (client/close s)
-    (http/stop-server srv)
-    (doseq [p [rp (:port srv)]]
-      (is (thrown? Exception (client/connect "127.0.0.1" p)) (str "port " p " still open")))))
+    (is (true? (http/stop-server srv)))
+    ;; plumeria's own state, not a connect to the freed ports: an ephemeral
+    ;; port can be taken by another process the moment it is released
+    ;; an accept loop decrements the count as it exits, just after stop returns
+    (let [end (+ (System/currentTimeMillis) 3000)]
+      (loop []
+        (when (and (not= before (http/accepting-count)) (< (System/currentTimeMillis) end))
+          (Thread/sleep 10)
+          (recur))))
+    (is (= before (http/accepting-count)) "both accept loops ended")))
 
 (deftest redirect-without-tls-throws
   (is (thrown? Exception (http/run-server app {:port 0 :redirect-http {:port 0}}))))

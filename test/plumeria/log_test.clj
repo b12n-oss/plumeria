@@ -1,7 +1,7 @@
 (ns plumeria.log-test
   "F.18: the access log and server stats."
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is testing run-tests]]
+            [clojure.test :refer [deftest is run-tests]]
             [plumeria.core :as http]
             [plumeria.log :as log]
             [plumeria.test-client :as client]))

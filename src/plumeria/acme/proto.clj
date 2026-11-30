@@ -35,6 +35,23 @@
 (defn- ipv4-literal? [d]
   (boolean (re-matches #"\d{1,3}(?:\.\d{1,3}){3}" d)))
 
+(defn- check-domains! [domains]
+  (when-not (and (sequential? domains) (seq domains))
+    (bad ":domains must be a non-empty vector of DNS names"))
+  (doseq [d domains]
+    (when-not (and (csr/dns-name? d) (not (ipv4-literal? d)))
+      (bad (str ":domains takes plain DNS names (no wildcards or IP addresses), got " (pr-str d))))))
+
+(defn- check-settings! [{:keys [agree-tos dir email ca-file]}]
+  (when-not (true? agree-tos)
+    (bad ":agree-tos must be true"))
+  (when-not (and (string? dir) (not (str/blank? dir)))
+    (bad ":dir must be a directory path"))
+  (when-not (or (nil? email) (string? email))
+    (bad ":email must be a string"))
+  (when-not (or (nil? ca-file) (string? ca-file))
+    (bad ":ca-file must be a path")))
+
 (defn parse-opts
   "Validates the :acme map and the server's :redirect-http. Answers
   {:domains :directory :dir :email :ca-file}; throws ex-info
@@ -43,21 +60,10 @@
   (when-not (map? acme) (bad "must be a map"))
   (when-let [extra (seq (remove known-keys (keys acme)))]
     (bad (str "has unknown option(s) " (pr-str (vec extra)))))
-  (let [{:keys [domains directory dir agree-tos email ca-file]} acme]
-    (when-not (and (sequential? domains) (seq domains))
-      (bad ":domains must be a non-empty vector of DNS names"))
-    (doseq [d domains]
-      (when-not (and (csr/dns-name? d) (not (ipv4-literal? d)))
-        (bad (str ":domains takes plain DNS names (no wildcards or IP addresses), got " (pr-str d)))))
+  (let [{:keys [domains directory dir email ca-file]} acme]
+    (check-domains! domains)
     (let [directory (parse-directory directory)]
-      (when-not (true? agree-tos)
-        (bad ":agree-tos must be true"))
-      (when-not (and (string? dir) (not (str/blank? dir)))
-        (bad ":dir must be a directory path"))
-      (when-not (or (nil? email) (string? email))
-        (bad ":email must be a string"))
-      (when-not (or (nil? ca-file) (string? ca-file))
-        (bad ":ca-file must be a path"))
+      (check-settings! acme)
       (when (nil? redirect-http)
         (bad "needs :redirect-http"))
       {:domains (vec domains) :directory directory :dir dir :email email :ca-file ca-file})))

@@ -118,25 +118,38 @@
 
 ;; ---- Range -------------------------------------------------------------------
 
+(defn- range-spec
+  "The \"a-b\" part of a single-range `bytes=` header, or nil for anything
+  else (not a string, another unit, several ranges)."
+  [header]
+  (when (string? header)
+    (let [[_ spec] (re-matches #"(?i)^\s*bytes\s*=\s*(.*?)\s*$" header)]
+      (when (and spec (not (str/includes? spec ",")))
+        spec))))
+
+(defn- range-bounds
+  "[a b] from \"a-b\" (each a long or nil), or nil when malformed."
+  [spec]
+  (when-let [[_ a b] (re-matches #"^(\d*)\s*-\s*(\d*)$" spec)]
+    [(when (seq a) (parse-long a)) (when (seq b) (parse-long b))]))
+
+(defn- clamp-range [a b size]
+  (cond
+    (and (nil? a) (nil? b)) nil
+    (nil? a) (if (or (zero? b) (zero? size)) :unsatisfiable [(max 0 (- size b)) (dec size)])
+    (>= a size) :unsatisfiable
+    (nil? b) [a (dec size)]
+    (< b a) nil
+    :else [a (min b (dec size))]))
+
 (defn parse-range
   "A Range `header` against a representation of `size` bytes: [start end]
   (inclusive) for one satisfiable byte range, :unsatisfiable (416), or nil to
   ignore the header (absent, another unit, malformed, or more than one range,
   which RFC 9110 lets a server answer with the whole representation)."
   [header size]
-  (when (string? header)
-    (when-let [[_ spec] (re-matches #"(?i)^\s*bytes\s*=\s*(.*?)\s*$" header)]
-      (when-not (str/includes? spec ",")
-        (when-let [[_ a b] (re-matches #"^(\d*)\s*-\s*(\d*)$" spec)]
-          (let [a (when (seq a) (parse-long a))
-                b (when (seq b) (parse-long b))]
-            (cond
-              (and (nil? a) (nil? b)) nil
-              (nil? a) (if (or (zero? b) (zero? size)) :unsatisfiable [(max 0 (- size b)) (dec size)])
-              (>= a size) :unsatisfiable
-              (nil? b) [a (dec size)]
-              (< b a) nil
-              :else [a (min b (dec size))])))))))
+  (when-let [[a b] (some-> header range-spec range-bounds)]
+    (clamp-range a b size)))
 
 ;; ---- conditional responses ---------------------------------------------------
 
@@ -166,6 +179,31 @@
     :else (let [a (parse-http-date (str/trim if-range)) b (parse-http-date last-modified)]
             (boolean (and a b (= a b))))))
 
+(defn- not-modified?
+  "Whether the request's If-None-Match (weak comparison), or without one its
+  If-Modified-Since, says the client's copy is current."
+  [rh etag mtime]
+  (let [inm (get rh "if-none-match")]
+    (if (some? inm)
+      (none-match? inm etag)
+      (when-let [ims (parse-http-date (get rh "if-modified-since"))]
+        (<= (quot mtime 1000) (quot ims 1000))))))
+
+(defn- range-response
+  "`resp` as a 206 or 416 for a satisfiable or unsatisfiable `r` (from
+  parse-range), else as it was."
+  [resp hs r size slice]
+  (cond
+    (nil? r) resp
+    (= :unsatisfiable r)
+    (assoc resp :status 416 :body nil
+           :headers (hset hs "content-range" "Content-Range" (str "bytes */" size)))
+    :else
+    (let [[start end] r]
+      (assoc resp :status 206 :body (slice start (inc (- end start)))
+             :headers (hset hs "content-range" "Content-Range"
+                            (str "bytes " start "-" end "/" size))))))
+
 (defn conditional
   "Answer request `req` from `resp`, a 200 whose body is the whole
   representation, as its conditional and Range headers ask. `meta`:
@@ -189,14 +227,9 @@
                      (hset "last-modified" "Last-Modified" last-modified)
                      (hset "accept-ranges" "Accept-Ranges" "bytes"))
             resp (assoc resp :headers hs)
-            rh   (or (:headers req) {})
-            inm  (get rh "if-none-match")
-            not-modified? (if (some? inm)
-                            (none-match? inm etag)
-                            (when-let [ims (parse-http-date (get rh "if-modified-since"))]
-                              (<= (quot mtime 1000) (quot ims 1000))))]
+            rh   (or (:headers req) {})]
         (cond
-          not-modified?
+          (not-modified? rh etag mtime)
           {:status 304
            :headers (into {} (filter (fn [[k _]] (kept-by-304 (str/lower-case (name k)))) hs))
            :body nil}
@@ -206,17 +239,7 @@
           resp
 
           :else
-          (let [r (parse-range (get rh "range") size)]
-            (cond
-              (nil? r) resp
-              (= :unsatisfiable r)
-              (assoc resp :status 416 :body nil
-                     :headers (hset hs "content-range" "Content-Range" (str "bytes */" size)))
-              :else
-              (let [[start end] r]
-                (assoc resp :status 206 :body (slice start (inc (- end start)))
-                       :headers (hset hs "content-range" "Content-Range"
-                                      (str "bytes " start "-" end "/" size)))))))))))
+          (range-response resp hs (parse-range (get rh "range") size) size slice))))))
 
 (defn wrap-file-conditions
   "Ring middleware: a GET or HEAD answered 200 with a java.io.File body gets
@@ -246,6 +269,5 @@
     (fn ([req] (post req (handler req)))
         ([req respond raise]
          (handler req
-                  (fn [resp] (let [out (try {:ok (post req resp)} (catch Throwable e {:err e}))]
-                               (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+                  (fn [resp] (response/respond-with #(post req resp) respond raise))
                   raise)))))

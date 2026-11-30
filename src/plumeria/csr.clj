@@ -99,10 +99,10 @@
               (when (ffi/null? k) (fail :read-key))
               (try (f k) (finally (EVP-PKEY-free k))))))))))
 
-(defn- build-req! [req pkey domains]
-  (check! (X509-REQ-set-version req 0) :version)
-  ;; X509_NAME bounds a CN at 64 bytes; a longer first domain leaves the
-  ;; subject empty and the SAN carries every name.
+(defn- set-subject-cn!
+  "X509_NAME bounds a CN at 64 bytes; a longer first domain leaves the
+  subject empty and the SAN carries every name."
+  [req domains]
   (when (<= (count (.getBytes ^String (first domains) "UTF-8")) 64)
     (let [name (X509-REQ-get-subject-name req)]
       (when (ffi/null? name) (fail :subject))
@@ -110,7 +110,12 @@
                 (fn [cn]
                   (with-cstr (first domains)
                     (fn [v] (X509-NAME-add-entry-by-txt name cn MBSTRING-ASC v -1 -1 0)))))
-              :subject)))
+              :subject))))
+
+(defn- add-san!
+  "A subjectAltName extension of DNS: entries, added to `req` through a stack
+  that is freed on every path."
+  [req domains]
   (let [sk (OPENSSL-sk-new-null)]
     (when (ffi/null? sk) (fail :san))
     (try
@@ -122,7 +127,12 @@
           ;; add_extensions copies, so the extension is freed here either way
           (check! (X509-REQ-add-extensions req sk) :extensions)
           (finally (X509-EXTENSION-free ext))))
-      (finally (OPENSSL-sk-free sk))))
+      (finally (OPENSSL-sk-free sk)))))
+
+(defn- build-req! [req pkey domains]
+  (check! (X509-REQ-set-version req 0) :version)
+  (set-subject-cn! req domains)
+  (add-san! req domains)
   (check! (X509-REQ-set-pubkey req pkey) :pubkey)
   (when-not (pos? (X509-REQ-sign req pkey (EVP-sha256))) (fail :sign)))
 

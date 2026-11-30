@@ -299,6 +299,31 @@
   ;; a name length that runs past the extension
   (is (nil? (tls/client-hello-sni (hello [[0 [0 9 0 0 50 97 98]]])))))
 
+(deftest client-hello-sni-rejects-malformed-records
+  (let [h (hello [(sni-ext "a.test")])
+        with (fn [i v] (let [c (aclone ^bytes h)] (aset c (int i) (unchecked-byte v)) c))]
+    (is (= "a.test" (tls/client-hello-sni h)))
+    ;; not a handshake record (application data), same bytes otherwise
+    (is (nil? (tls/client-hello-sni (with 0 0x17))))
+    ;; a handshake that isn't a ClientHello (ServerHello)
+    (is (nil? (tls/client-hello-sni (with 5 2))))
+    ;; record length far past the bytes that arrived (the high byte 0x7f makes it
+    ;; about 32 KB; client-hello-sni does not check MAX-RECORD, only what arrived)
+    (is (nil? (tls/client-hello-sni (with 4 (+ 1 (bit-and 0xff (aget ^bytes h 4)))))))
+    (is (nil? (tls/client-hello-sni (with 3 0x7f))))
+    ;; handshake length longer than its record (a split ClientHello)
+    (is (nil? (tls/client-hello-sni (with 8 (+ 1 (bit-and 0xff (aget ^bytes h 8)))))))
+    ;; the server_name list's first entry is not name_type 0 (host_name)
+    (let [n (vec (.getBytes "a.test" "UTF-8"))
+          ext [0 (vec (concat (u16 (+ 3 (count n))) [1] (u16 (count n)) n))]]
+      (is (nil? (tls/client-hello-sni (hello [ext])))))
+    ;; an empty host_name
+    (is (nil? (tls/client-hello-sni (hello [[0 [0 3 0 0 0]]]))))
+    ;; a list length that overruns its extension
+    (is (nil? (tls/client-hello-sni (hello [[0 [0 99 0 0 1 97]]]))))
+    ;; a server_name extension with an empty body
+    (is (nil? (tls/client-hello-sni (hello [[10 [0 2]] [0 []]]))))))
+
 (deftest record-length
   (is (= (+ 5 0x01fc) (tls/record-length (u8s 0x16 3 1 1 0xfc))))
   (is (nil? (tls/record-length (u8s 0x16 3 1))))

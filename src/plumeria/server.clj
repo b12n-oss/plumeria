@@ -56,35 +56,45 @@
 ;; unexpected throw) reach (:on-error opts) as one event map. Malformed
 ;; requests, size limits, timeouts and closed peers are routine and stay out.
 
+(defn- connection-suffixes
+  "The text the request and connection fields add to the line, in print
+  order; nil for a field the event lacks."
+  [{:keys [request header file files remote-addr backoff-ms]}]
+  [(when request
+     (str " " (str/upper-case (name (:request-method request))) " " (:uri request)))
+   (when header (str " header " header))
+   (when file (str " file " file))
+   (when (seq files) (str " files " (str/join " " files)))
+   (when remote-addr (str " from " remote-addr))
+   (when backoff-ms (str " backoff " backoff-ms " ms"))])
+
+(defn- acme-suffixes
+  "The text the ACME and failure fields add to the line, in print order; nil
+  for a field the event lacks (F.19)."
+  [{:keys [step problem not-after retry-in-ms hint domains reason handler-ms throwable]}]
+  [(when (seq domains) (str " " (str/join "," domains)))
+   (when reason (str " " (name reason)))
+   (when handler-ms (str " after " handler-ms " ms"))
+   (when step (str " " (name step)))
+   (when problem (str ": " (get problem "type") " " (get problem "detail")))
+   (when not-after (str ", certificate expires " (.toInstant ^java.util.Date not-after)))
+   (when retry-in-ms (str ", retry in " retry-in-ms " ms"))
+   (when hint (str ", " hint))
+   (when throwable
+     (str ": " (.getName (class throwable)) ": " (.getMessage ^Throwable throwable)))])
+
+(defn- error-suffixes [event]
+  (concat (connection-suffixes event) (acme-suffixes event)))
+
 (defn default-on-error
   "The :on-error default: one line on *err* per event, such as
   plumeria: handler-threw GET /users/7: java.lang.IllegalStateException: boom"
-  [{:keys [type throwable request header file files remote-addr backoff-ms
-           step problem not-after retry-in-ms hint domains reason handler-ms]}]
+  [{:keys [type] :as event}]
   ;; a failed TLS handshake is routine on the open internet (scanners, plain
   ;; HTTP on the TLS port), so it reaches :on-error but isn't printed
   (when-not (= type :tls-handshake-failed)
-   (binding [*out* *err*]
-    (println
-     (str "plumeria: " (name type)
-          (when request
-            (str " " (str/upper-case (name (:request-method request))) " " (:uri request)))
-          (when header (str " header " header))
-          (when file (str " file " file))
-          (when (seq files) (str " files " (str/join " " files)))
-          (when remote-addr (str " from " remote-addr))
-          (when backoff-ms (str " backoff " backoff-ms " ms"))
-          ;; ACME events (F.19)
-          (when (seq domains) (str " " (str/join "," domains)))
-          (when reason (str " " (name reason)))
-          (when handler-ms (str " after " handler-ms " ms"))
-          (when step (str " " (name step)))
-          (when problem (str ": " (get problem "type") " " (get problem "detail")))
-          (when not-after (str ", certificate expires " (.toInstant ^java.util.Date not-after)))
-          (when retry-in-ms (str ", retry in " retry-in-ms " ms"))
-          (when hint (str ", " hint))
-          (when throwable
-            (str ": " (.getName (class throwable)) ": " (.getMessage ^Throwable throwable))))))))
+    (binding [*out* *err*]
+      (println (apply str "plumeria: " (name type) (error-suffixes event))))))
 
 (defn- reap-overdue-writes! [conns opts]
   (let [now (conn/now-ms)]
@@ -515,6 +525,27 @@
                    ([] (stop! (get opts :drain-ms DRAIN-MS)))
                    ([drain-ms] ((:stop task)) ((:stop h) drain-ms))))))
 
+(defn- serve-bound!
+  "After the drop: build the ACME handler options (when the redirect listener
+  serves challenges), start the main listener, then the redirect one, then
+  the ACME task. A throw before the task starts unbinds every listener."
+  [handler opts resolve-f acme [main red :as listeners] rd]
+  (let [bound      (filterv some? listeners)
+        challenges (atom {})
+        status-box (atom nil)
+        ;; built before the main listener starts serving, so a throw here
+        ;; leaves nothing accepting
+        ah     (try (when (and acme red) (acme-handler-opts resolve-f main challenges status-box))
+                    (catch Throwable e (run! unbind! bound) (throw e)))
+        main-h (try (serve-one! main handler)
+                    (catch Throwable e (run! unbind! bound) (throw e)))
+        h      (if red
+                 (serve-redirect! main-h red rd opts ah)
+                 main-h)]
+    (if acme
+      (start-acme! resolve-f h main acme challenges status-box opts)
+      h)))
+
 (defn start-server!
   "Bind every listener, drop privileges, then serve (H.17). The listeners are
   the server on `port` and, when :redirect-http {:port p :https-port hp} is
@@ -554,17 +585,4 @@
         bound      (filterv some? [main red])]
     (drop-privileges! target drop-f main bound)
     (when acme (check-acme-dir! resolve-f acme bound))
-    (let [challenges (atom {})
-          status-box (atom nil)
-          ;; built before the main listener starts serving, so a throw here
-          ;; leaves nothing accepting
-          ah     (try (when (and acme red) (acme-handler-opts resolve-f main challenges status-box))
-                      (catch Throwable e (run! unbind! bound) (throw e)))
-          main-h (try (serve-one! main handler)
-                      (catch Throwable e (run! unbind! bound) (throw e)))
-          h      (if red
-                   (serve-redirect! main-h red rd opts ah)
-                   main-h)]
-      (if acme
-        (start-acme! resolve-f h main acme challenges status-box opts)
-        h))))
+    (serve-bound! handler opts resolve-f acme [main red] rd)))

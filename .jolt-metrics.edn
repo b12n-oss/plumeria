@@ -1,7 +1,10 @@
 ;; jolt-metrics config for `jolt metrics` (report only, never a gate).
 ;; test, script, benchmark and examples are measured but kept out of the
 ;; refactoring queue. Left out: the JVM reference servers under benchmark/
-;; (not plumeria code), tool caches, worktrees and the docs.
+;; (not plumeria code), tool caches, worktrees and the docs, and
+;; test/plumeria/parse_reference.clj, a frozen copy of an older parser that
+;; parse_equiv_test compares against, kept unchanged on purpose.
 {:exclude ["benchmark/minimal-ring-*/**" ".claude/**" ".superpowers/**"
+           "test/plumeria/parse_reference.clj"
            ".remember/**" ".cpcache/**" ".jolt/**" ".clj-kondo/**" "docs/**"]
  :test-paths ["test" "script" "benchmark" "examples"]}

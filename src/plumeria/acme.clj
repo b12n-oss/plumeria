@@ -75,6 +75,161 @@
              :retry-in-ms retry-ms}
       (= :invalid kind) (assoc :hint INVALID-HINT))))
 
+(defn- save-state-quietly! [dir st]
+  (try (store/save-state! dir st) (catch Throwable _ nil)))
+
+(defn- emit!
+  "Hands an event to the server's :on-error; a throw from it is dropped."
+  [{:keys [on-error]} e]
+  (try (on-error e) (catch Throwable _ nil)))
+
+(defn- stop-requested? [{:keys [stop-p]}] (realized? stop-p))
+
+(defn- sleep!
+  "Waits `ms` or until stop; throws the stopped marker when stop came first."
+  [{:keys [stop-p]} ms]
+  (when-not (= ::timeout (deref stop-p (long ms) ::timeout))
+    (throw (stopped-ex))))
+
+(defn- wait-or-stop!
+  "Waits `ms`; true when the wait ran out, false when stop ended it."
+  [{:keys [stop-p]} ms]
+  (= ::timeout (deref stop-p (long ms) ::timeout)))
+
+(defn- stopped-throw? [ctx e]
+  (or (::stopped (ex-data e)) (stop-requested? ctx)))
+
+(defn- cert-times
+  "[not-before-ms not-after-ms] of the first certificate in `chain-pem`."
+  [chain-pem]
+  (let [c (certs/str->certificate chain-pem)]
+    [(.getTime (certs/not-before c)) (.getTime (certs/not-after c))]))
+
+(defn- install!
+  "Saves the order's certificate and installs it. False when the server is
+  already stopped: nothing was installed."
+  [{:keys [cfg dir tls cur] :as ctx} res]
+  (store/save-cert! dir {:key-pem (:key-pem res) :chain-pem (:chain-pem res)
+                         :directory (:directory cfg)})
+  (let [pair (tls/load-pair {:cert (str dir "/fullchain.pem") :key (str dir "/cert.key")})
+        [nb na] (cert-times (:chain-pem res))]
+    (if (tls/install-pair! tls pair (conn/now-ms))
+      (let [st {:next-attempt-ms 0 :failures 0}]
+        (save-state-quietly! dir st)
+        (swap! cur assoc :pair? true :reissue nil :not-before nb :not-after na
+               :state st :last-retry-ms nil :last-problem nil)
+        (emit! ctx {:type :acme-issued :domains (:domains cfg) :not-after (Date. na)})
+        true)
+      false)))
+
+(defn- fail-retry-ms
+  "The backoff after a failed order: the backoff for its kind, raised by the
+  CA's Retry-After (or the rate-limit floor), capped at MAX-RETRY-MS."
+  [backoff-fn failures d]
+  (min MAX-RETRY-MS
+       (max (backoff-fn failures (:acme/kind d))
+            (or (:acme/retry-after-ms d)
+                (when (= :rate-limited (:acme/kind d))
+                  RATE-LIMITED-FLOOR-MS)
+                0))))
+
+(defn- fail!
+  "Records a failed order: the real backoff replaces the reserved one."
+  [{:keys [cur dir backoff-fn] :as ctx} e]
+  (let [d        (ex-data e)
+        failures (get-in @cur [:state :failures] 1) ; reserved by reserve!
+        retry    (fail-retry-ms backoff-fn failures d)
+        st       {:next-attempt-ms (+ (wall) retry) :failures failures}
+        ev       (failure-event e (:not-after @cur) retry)]
+    (save-state-quietly! dir st)
+    (swap! cur assoc :state st :last-retry-ms retry :last-problem (:problem ev))
+    (emit! ctx ev)))
+
+;; the backoff is reserved before the order, so a stop, kill or crash
+;; mid-attempt can't make the next start order again at once; install!
+;; resets it and fail! overwrites it with the real kind and Retry-After
+(defn- reserve! [{:keys [cur dir backoff-fn]}]
+  (let [failures (inc (get-in @cur [:state :failures] 0))
+        ;; a longer wait from the previous failure is kept
+        wait     (max (backoff-fn failures :error) (get @cur :last-retry-ms 0))
+        st       {:next-attempt-ms (+ (wall) wait)
+                  :failures failures}]
+    (save-state-quietly! dir st)
+    (swap! cur assoc :state st)))
+
+(defn- attempt!
+  "One order: reserve the backoff, run the flow, install the result."
+  [{:keys [cfg cur dir challenges] :as ctx}]
+  (try
+    (let [_    (reserve! ctx)
+          acct (store/account dir (:directory cfg))
+          res  (flow/issue! {:cfg cfg :account acct :challenges challenges
+                             :sleep (partial sleep! ctx) :now-wall wall})]
+      ;; nothing was installed (the server stopped) but the new
+      ;; certificate is on disk: keep the reserved wait and
+      ;; don't count the attempt as a failure
+      (when-not (install! ctx res)
+        (let [st (assoc (:state @cur) :failures 0)]
+          (save-state-quietly! dir st)
+          (swap! cur assoc :state st))))
+    (catch Throwable e
+      (when-not (stopped-throw? ctx e)
+        (fail! ctx e)))))
+
+;; one pass of the loop: true to go round again, false once stopped
+(defn- step! [{:keys [cur decide*] :as ctx}]
+  (let [c @cur
+        d (decide* (assoc (select-keys c [:pair? :reissue :not-before :not-after :state])
+                          :now-wall (wall) :jitter-ms (rand-int JITTER-MS)))]
+    (if (:issue d)
+      (do (swap! cur assoc :next-ms (wall))
+          (attempt! ctx)
+          true)
+      (do (swap! cur assoc :next-ms (+ (wall) (:wait-ms d)))
+          (wait-or-stop! ctx (:wait-ms d))))))
+
+;; a throw from decide or the bookkeeping is reported and waited out, so
+;; renewal never ends silently
+(defn- unexpected! [{:keys [cur dir backoff-fn] :as ctx} e]
+  (let [failures (inc (get-in @cur [:state :failures] 0))
+        retry    (min MAX-RETRY-MS (backoff-fn failures :error))
+        st       {:next-attempt-ms (+ (wall) retry) :failures failures}
+        ev       (assoc (failure-event e (:not-after @cur) retry) :step :task)]
+    (save-state-quietly! dir st)
+    (swap! cur assoc :state st :last-problem (:problem ev)
+           :next-ms (+ (wall) retry))
+    (emit! ctx ev)
+    (wait-or-stop! ctx retry)))
+
+(defn- guarded-step!
+  "`step!`, with a throw from it reported and waited out; false once stopped."
+  [ctx]
+  (try (step! ctx)
+       (catch Throwable e
+         (if (stopped-throw? ctx e)
+           false
+           (unexpected! ctx e)))))
+
+(defn- run-loop! [{:keys [done-p] :as ctx}]
+  (try
+    (loop []
+      (when-not (stop-requested? ctx)
+        (when (guarded-step! ctx)
+          (recur))))
+    (finally (deliver done-p true))))
+
+(defn- initial-state [stored dir]
+  {:pair? (some? (:pair stored)) :reissue (:reissue stored)
+   :not-before (:not-before stored) :not-after (:not-after stored)
+   :state (store/load-state dir) :next-ms (wall) :last-problem nil})
+
+(defn- status-of [cur]
+  (let [c @cur]
+    {:not-after    (some-> (:not-after c) (Date.))
+     :next-attempt (Date. (long (:next-ms c)))
+     :failures     (get-in c [:state :failures] 0)
+     :last-problem (:last-problem c)}))
+
 (defn start!
   "Starts the task: {:cfg :stored :tls tls-handle :challenges atom :on-error f}
   (:plumeria.acme/backoff-fn replaces proto/backoff-ms and
@@ -82,118 +237,17 @@
   {:stop (fn []) :status (fn [] {:not-after inst-or-nil :next-attempt inst
   :failures n :last-problem m-or-nil})}. :stop is safe to call twice."
   [{:keys [cfg stored tls challenges on-error] :as o}]
-  (let [backoff-fn (get o :plumeria.acme/backoff-fn proto/backoff-ms)
-        decide*    (get o :plumeria.acme/decide-fn decide)
-        dir        (:dir cfg)
-        pool       (fib/pool {:name :plumeria-acme :size 1})
-        stop-p     (promise)
-        done-p     (promise)
-        cur        (atom {:pair? (some? (:pair stored)) :reissue (:reissue stored)
-                          :not-before (:not-before stored) :not-after (:not-after stored)
-                          :state (store/load-state dir) :next-ms (wall) :last-problem nil})
-        stopped?   #(realized? stop-p)
-        sleep      (fn [ms] (when-not (= ::timeout (deref stop-p (long ms) ::timeout))
-                              (throw (stopped-ex))))
-        emit!      (fn [e] (try (on-error e) (catch Throwable _ nil)))
-        install!   (fn [res]
-                     (store/save-cert! dir {:key-pem (:key-pem res) :chain-pem (:chain-pem res)
-                                            :directory (:directory cfg)})
-                     (let [pair (tls/load-pair {:cert (str dir "/fullchain.pem") :key (str dir "/cert.key")})
-                           c    (certs/str->certificate (:chain-pem res))
-                           nb   (.getTime (certs/not-before c))
-                           na   (.getTime (certs/not-after c))]
-                       ;; false when the server is already stopped: nothing was installed
-                       (if (tls/install-pair! tls pair (conn/now-ms))
-                         (let [st {:next-attempt-ms 0 :failures 0}]
-                           (try (store/save-state! dir st) (catch Throwable _ nil))
-                           (swap! cur assoc :pair? true :reissue nil :not-before nb :not-after na
-                                  :state st :last-retry-ms nil :last-problem nil)
-                           (emit! {:type :acme-issued :domains (:domains cfg) :not-after (Date. na)})
-                           true)
-                         false)))
-        fail!      (fn [e]
-                     (let [d        (ex-data e)
-                           failures (get-in @cur [:state :failures] 1) ; reserved by reserve!
-                           retry    (min MAX-RETRY-MS
-                                         (max (backoff-fn failures (:acme/kind d))
-                                              (or (:acme/retry-after-ms d)
-                                                  (when (= :rate-limited (:acme/kind d))
-                                                    RATE-LIMITED-FLOOR-MS)
-                                                  0)))
-                           st       {:next-attempt-ms (+ (wall) retry) :failures failures}
-                           ev       (failure-event e (:not-after @cur) retry)]
-                       (try (store/save-state! dir st) (catch Throwable _ nil))
-                       (swap! cur assoc :state st :last-retry-ms retry :last-problem (:problem ev))
-                       (emit! ev)))
-        ;; the backoff is reserved before the order, so a stop, kill or crash
-        ;; mid-attempt can't make the next start order again at once; install!
-        ;; resets it and fail! overwrites it with the real kind and Retry-After
-        reserve!   (fn []
-                     (let [failures (inc (get-in @cur [:state :failures] 0))
-                           ;; a longer wait from the previous failure is kept
-                           wait     (max (backoff-fn failures :error) (get @cur :last-retry-ms 0))
-                           st       {:next-attempt-ms (+ (wall) wait)
-                                     :failures failures}]
-                       (try (store/save-state! dir st) (catch Throwable _ nil))
-                       (swap! cur assoc :state st)))
-        attempt!   (fn []
-                     (try
-                       (let [_      (reserve!)
-                             acct   (store/account dir (:directory cfg))
-                             res    (flow/issue! {:cfg cfg :account acct :challenges challenges
-                                                  :sleep sleep :now-wall wall})]
-                         ;; nothing was installed (the server stopped) but the new
-                         ;; certificate is on disk: keep the reserved wait and
-                         ;; don't count the attempt as a failure
-                         (when-not (install! res)
-                           (let [st (assoc (:state @cur) :failures 0)]
-                             (try (store/save-state! dir st) (catch Throwable _ nil))
-                             (swap! cur assoc :state st))))
-                       (catch Throwable e
-                         (when-not (or (::stopped (ex-data e)) (stopped?))
-                           (fail! e)))))
-        ;; one pass of the loop: true to go round again, false once stopped
-        step!      (fn []
-                     (let [c @cur
-                           d (decide* (assoc (select-keys c [:pair? :reissue :not-before :not-after :state])
-                                             :now-wall (wall) :jitter-ms (rand-int JITTER-MS)))]
-                       (if (:issue d)
-                         (do (swap! cur assoc :next-ms (wall))
-                             (attempt!)
-                             true)
-                         (do (swap! cur assoc :next-ms (+ (wall) (:wait-ms d)))
-                             (= ::timeout (deref stop-p (long (:wait-ms d)) ::timeout))))))
-        ;; a throw from decide or the bookkeeping is reported and waited out, so
-        ;; renewal never ends silently
-        unexpected! (fn [e]
-                      (let [failures (inc (get-in @cur [:state :failures] 0))
-                            retry    (min MAX-RETRY-MS (backoff-fn failures :error))
-                            st       {:next-attempt-ms (+ (wall) retry) :failures failures}
-                            ev       (assoc (failure-event e (:not-after @cur) retry) :step :task)]
-                        (try (store/save-state! dir st) (catch Throwable _ nil))
-                        (swap! cur assoc :state st :last-problem (:problem ev)
-                               :next-ms (+ (wall) retry))
-                        (emit! ev)
-                        (= ::timeout (deref stop-p (long retry) ::timeout))))
-        run        (fn []
-                     (try
-                       (loop []
-                         (when-not (stopped?)
-                           (when (try (step!)
-                                      (catch Throwable e
-                                        (if (or (::stopped (ex-data e)) (stopped?))
-                                          false
-                                          (unexpected! e))))
-                             (recur))))
-                       (finally (deliver done-p true))))]
-    (fib/spawn run {:pool pool})
+  (let [dir  (:dir cfg)
+        pool (fib/pool {:name :plumeria-acme :size 1})
+        cur  (atom (initial-state stored dir))
+        ctx  {:cfg cfg :tls tls :challenges challenges :on-error on-error
+              :dir dir :cur cur :stop-p (promise) :done-p (promise)
+              :backoff-fn (get o :plumeria.acme/backoff-fn proto/backoff-ms)
+              :decide*    (get o :plumeria.acme/decide-fn decide)}]
+    (fib/spawn #(run-loop! ctx) {:pool pool})
     {:stop   (fn []
-               (deliver stop-p true)
-               (deref done-p STOP-WAIT-MS nil)
+               (deliver (:stop-p ctx) true)
+               (deref (:done-p ctx) STOP-WAIT-MS nil)
                (fib/shutdown! pool)
                nil)
-     :status (fn [] (let [c @cur]
-                      {:not-after    (some-> (:not-after c) (Date.))
-                       :next-attempt (Date. (long (:next-ms c)))
-                       :failures     (get-in c [:state :failures] 0)
-                       :last-problem (:last-problem c)}))}))
+     :status (fn [] (status-of cur))}))

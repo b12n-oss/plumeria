@@ -19,6 +19,16 @@
         (ifn? w) w
         :else (bad v "needs :when to be a predicate or true")))
 
+(defn- parse-map [v]
+  (let [{:keys [pool size]} v
+        extra (seq (remove #{:pool :size :when} (keys v)))]
+    (cond
+      extra (bad v (str "has unknown keys " (vec extra)))
+      (= (some? pool) (some? size)) (bad v "needs exactly one of :pool and :size")
+      (and pool (not (fib/pool? pool))) (bad v "needs :pool to be a jolt.fibers pool")
+      (and size (not (and (int? size) (pos? size)))) (bad v "needs :size to be a positive int")
+      :else {:pool pool :size size :when (check-when v (:when v))})))
+
 (defn parse
   "Validate a :handler-pool value, before anything binds. nil is off. A pool
   runs every request on it; a map takes exactly one of :pool (a pool the app
@@ -30,15 +40,7 @@
     (nil? v) nil
     (fib/pool? v) {:pool v :size nil :when nil}
     (not (map? v)) (bad v "must be a jolt.fibers pool or a map")
-    :else
-    (let [{:keys [pool size]} v
-          extra (seq (remove #{:pool :size :when} (keys v)))]
-      (cond
-        extra (bad v (str "has unknown keys " (vec extra)))
-        (= (some? pool) (some? size)) (bad v "needs exactly one of :pool and :size")
-        (and pool (not (fib/pool? pool))) (bad v "needs :pool to be a jolt.fibers pool")
-        (and size (not (and (int? size) (pos? size)))) (bad v "needs :size to be a positive int")
-        :else {:pool pool :size size :when (check-when v (:when v))}))))
+    :else (parse-map v)))
 
 (defn start
   "Start a parsed value: answers nil or {:pool :when :owned?}, making the

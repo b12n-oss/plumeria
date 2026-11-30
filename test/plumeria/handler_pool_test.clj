@@ -2,7 +2,7 @@
   "A.3: :handler-pool runs picked handlers and their response bodies on a
   jolt.fibers pool."
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is testing run-tests]]
+            [clojure.test :refer [deftest is run-tests]]
             [jolt.ffi :as ffi]
             [jolt.fibers :as fib]
             [plumeria.core :as http]
@@ -47,6 +47,20 @@
     (doseq [v [true 4 {} {:size 0} {:size -1} {:size 1.5} {:pool :x}
                {:pool p :size 2} {:size 2 :when "yes"} {:size 2 :bogus 1}]]
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^plumeria: :handler-pool" (hp/parse v)) (pr-str v)))
+    (fib/shutdown! p)))
+
+(deftest parse-messages
+  (let [p (fib/pool {:size 1})
+        msg (fn [v] (try (hp/parse v) nil (catch clojure.lang.ExceptionInfo e (ex-message e))))]
+    (is (= "plumeria: :handler-pool must be a jolt.fibers pool or a map" (msg true)))
+    (is (= "plumeria: :handler-pool needs exactly one of :pool and :size" (msg {})))
+    (is (= "plumeria: :handler-pool needs exactly one of :pool and :size" (msg {:pool p :size 2})))
+    (is (= "plumeria: :handler-pool needs :size to be a positive int" (msg {:size 0})))
+    (is (= "plumeria: :handler-pool needs :pool to be a jolt.fibers pool" (msg {:pool :x})))
+    (is (= "plumeria: :handler-pool needs :when to be a predicate or true" (msg {:size 2 :when "yes"})))
+    (is (= "plumeria: :handler-pool has unknown keys [:bogus]" (msg {:size 2 :bogus 1})))
+    ;; an unknown key is reported before the pool/size checks
+    (is (= "plumeria: :handler-pool has unknown keys [:bogus]" (msg {:bogus 1})))
     (fib/shutdown! p)))
 
 (deftest a-bad-option-throws-before-binding

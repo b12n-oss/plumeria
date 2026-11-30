@@ -52,22 +52,6 @@
   (into {} (map (fn [s] [s (status-line s)])) (keys reasons)))
 
 
-(defn- safe-header?
-  "Whether a response header can go on the wire as given: the name a token
-  (RFC 9110 §5.1) and the value free of control characters other than HTAB
-  (§5.5). CR and LF could split the response (H.11), so render drops such a
-  header, as Igropyr's header-safe? does."
-  [[^String k ^String v]]
-  (let [nk (.length k) nv (.length v)]
-    (and (pos? nk)
-         (loop [i 0] (or (= i nk) (and (parse/tchar? (.charAt k i)) (recur (inc i)))))
-         (loop [i 0]
-           (or (= i nv)
-               (let [c (int (.charAt v i))]
-                 (and (or (>= c 32) (= c 9)) (not= c 127) (recur (inc i)))))))))
-
-(declare dropped-headers-slow)
-
 (defn- ascii-token? [^String s]
   (let [n (.length s)]
     (and (pos? n)
@@ -82,6 +66,16 @@
       (or (= i n)
           (let [c (int (.charAt v i))]
             (and (or (>= c 32) (= c 9)) (not= c 127) (recur (inc i))))))))
+
+(defn- safe-header?
+  "Whether a response header can go on the wire as given: the name a token
+  (RFC 9110 §5.1) and the value free of control characters other than HTAB
+  (§5.5). CR and LF could split the response (H.11), so render drops such a
+  header, as Igropyr's header-safe? does."
+  [[^String k ^String v]]
+  (and (ascii-token? k) (safe-value? v)))
+
+(declare dropped-headers-slow)
 
 (defn- surely-safe?
   "True when header `k` `v` is certainly kept whole: an ASCII token name (its
@@ -203,6 +197,15 @@
                     :else                     [["content-length" (str framing)]])
                   connection))))
 
+;; Kept as one function: every buffered response runs it. With the body
+;; conversion and the framing pairs in helpers it measured median 2.308 us
+;; against 2.217 for this form (+4.1%); with only the body conversion in a
+;; helper, 2.340 against 2.236 (+4.7%). Alternating, 6 rounds of 5x200k calls
+;; each, 2026-12-01, load 3.1-5.7. Both runs also had the safe-header? change
+;; (ascii-token? and safe-value?) in the tree, which measured +0.9% alone
+;; (2.252 against 2.232, 8 rounds, load 3.6-4.7), so the helpers' own share is
+;; about 3-4%.
+#_:jolt-metrics/ignore
 (defn render-bytes
   "Render `resp` (a map or bare string body) to the bytes of an HTTP/1.1
   response with a buffered body. `connection` is the framework-controlled
@@ -280,6 +283,13 @@
   "`data` as bytes: a byte[] as is, anything else the UTF-8 of its str."
   [data]
   (if (bytes? data) data (.getBytes (str data) "UTF-8")))
+
+(defn respond-with
+  "Call RESPOND with the value of (f), or RAISE with what f throws. RESPOND
+  runs outside the try, so an error it throws is not sent to RAISE."
+  [f respond raise]
+  (let [out (try {:ok (f)} (catch Throwable e {:err e}))]
+    (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
 
 (defn close-body!
   "Close `body` if it is an InputStream; a no-op for anything else. Never

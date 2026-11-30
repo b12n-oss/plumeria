@@ -2,7 +2,7 @@
   "F.10 gate: the :on-error hook. Each case runs a real http-listen on its own
   port with a hook that collects events, makes one thing go wrong, and checks
   both what the client saw and what the hook was told."
-  (:require [clojure.test :refer [deftest is testing run-tests]]
+  (:require [clojure.test :refer [deftest is run-tests]]
             [plumeria.core :as http]
             [plumeria.socket :as socket]
             [plumeria.conn :as conn]
@@ -160,6 +160,21 @@
       (is (= "plumeria: handler-threw GET /users/7: java.lang.IllegalStateException: boom"
              (first lines)))
       (is (str/starts-with? (second lines) "plumeria: accept-failed")))))
+
+(deftest default-on-error-text-for-every-field
+  (let [text (fn [e] (let [w (java.io.StringWriter.)]
+                       (binding [*err* w] (http/default-on-error e))
+                       (str w)))]
+    (is (= "plumeria: x\n" (text {:type :x})))
+    (is (= "plumeria: x POST /a header h file f files a b from 1.2.3.4 backoff 5 ms\n"
+           (text {:type :x :request {:request-method :post :uri "/a"} :header "h" :file "f"
+                  :files ["a" "b"] :remote-addr "1.2.3.4" :backoff-ms 5})))
+    (is (= "plumeria: x\n" (text {:type :x :files []})))
+    (is (= "plumeria: x a.com,b.com boom after 7 ms renew: t d, certificate expires 1970-01-01T00:00:01Z, retry in 9 ms, hint!: java.lang.IllegalStateException: bad\n"
+           (text {:type :x :domains ["a.com" "b.com"] :reason :boom :handler-ms 7 :step :renew
+                  :problem {"type" "t" "detail" "d"} :not-after (java.util.Date. 1000)
+                  :retry-in-ms 9 :hint "hint!" :throwable (IllegalStateException. "bad")})))
+    (is (= "" (text {:type :tls-handshake-failed :reason :boom})))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.error-test)]
   (System/exit (if (pos? (+ fail error)) 1 0)))

@@ -3,7 +3,8 @@
   `redirect-handler` answers the plain-HTTP listener that `:redirect-http`
   starts, and `wrap-hsts` adds Strict-Transport-Security to HTTPS responses."
   (:require [clojure.string :as str]
-            [plumeria.parse :as parse]))
+            [plumeria.parse :as parse]
+            [plumeria.response :as response]))
 
 ;; A Host the redirect copies into Location: a DNS name (a trailing dot
 ;; allowed), an IPv4 address, or a bracketed IPv6 literal, then an optional
@@ -65,8 +66,7 @@
     (fn ([req] (answer req))
         ([req respond raise]
          ;; serving? and retry-after-s are caller code: a throw goes to raise
-         (let [out (try {:ok (answer req)} (catch Throwable e {:err e}))]
-           (if (contains? out :err) (raise (:err out)) (respond (:ok out))))))))
+         (response/respond-with #(answer req) respond raise)))))
 
 (defn- has-header? [headers ^String name]
   (some #(.equalsIgnoreCase name (str (if (keyword? %) (clojure.core/name %) %))) (keys headers)))
@@ -90,6 +90,5 @@
        (fn ([req] (add req (handler req)))
            ([req respond raise]
             (handler req
-                     (fn [resp] (let [out (try {:ok (add req resp)} (catch Throwable e {:err e}))]
-                                  (if (contains? out :err) (raise (:err out)) (respond (:ok out)))))
+                     (fn [resp] (response/respond-with #(add req resp) respond raise))
                      raise)))))))

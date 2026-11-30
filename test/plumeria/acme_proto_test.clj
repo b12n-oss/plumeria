@@ -61,6 +61,30 @@
   (try (p/parse-opts example {:redirect-http nil})
        (catch Exception e (is (= "plumeria: :acme needs :redirect-http" (ex-message e))))))
 
+(deftest parse-opts-messages-and-order
+  (let [msg (fn [a r] (try (p/parse-opts a {:redirect-http r}) nil (catch Exception e (ex-message e))))]
+    (is (= "plumeria: :acme must be a map" (msg 1 rd)))
+    (is (= "plumeria: :acme has unknown option(s) [:bogus]" (msg (assoc example :bogus 1) rd)))
+    (is (= "plumeria: :acme :domains must be a non-empty vector of DNS names" (msg (dissoc example :domains) rd)))
+    (is (= "plumeria: :acme :domains takes plain DNS names (no wildcards or IP addresses), got \"a_b\""
+           (msg (assoc example :domains ["a_b"]) rd)))
+    (is (= "plumeria: :acme :directory must be :staging, :production or an https:// URL"
+           (msg (assoc example :directory :x) rd)))
+    (is (= "plumeria: :acme :agree-tos must be true" (msg (assoc example :agree-tos 1) rd)))
+    (is (= "plumeria: :acme :dir must be a directory path" (msg (assoc example :dir " ") rd)))
+    (is (= "plumeria: :acme :email must be a string" (msg (assoc example :email 1) rd)))
+    (is (= "plumeria: :acme :ca-file must be a path" (msg (assoc example :ca-file 1) rd)))
+    (is (= "plumeria: :acme needs :redirect-http" (msg example nil)))
+    ;; with several faults the first in this order is the one reported
+    (is (= "plumeria: :acme :directory must be :staging, :production or an https:// URL"
+           (msg (assoc example :directory :x :agree-tos 1 :dir " " :email 1 :ca-file 1) nil)))
+    (is (= "plumeria: :acme :agree-tos must be true"
+           (msg (assoc example :agree-tos 1 :dir " " :email 1 :ca-file 1) nil)))
+    (is (= "plumeria: :acme :dir must be a directory path"
+           (msg (assoc example :dir " " :email 1 :ca-file 1) nil)))
+    (is (= "plumeria: :acme :email must be a string" (msg (assoc example :email 1 :ca-file 1) nil)))
+    (is (= "plumeria: :acme :ca-file must be a path" (msg (assoc example :ca-file 1) nil)))))
+
 (deftest renewal-at-a-third-left
   (let [day 86400000]
     (is (= (* 60 day) (p/renew-at-ms 0 (* 90 day))))
