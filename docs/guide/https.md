@@ -85,6 +85,7 @@ is allowed. Every option is checked before anything binds, and a bad one
 throws `plumeria: :acme ...`.
 
 - `:domains` is a non-empty vector of DNS names, all on the one certificate.
+  Names must be ASCII, so write an internationalized name in its `xn--` form.
 - `:directory` is required and has no default. `:staging` and `:production`
   name Let's Encrypt's two directories, and a string is any ACME directory.
   Requiring it means a deploy can't quietly get untrusted staging

@@ -13,10 +13,15 @@
         ["/opt/homebrew/opt/openssl@3/bin/openssl" "/usr/local/opt/openssl@3/bin/openssl"
          "/usr/bin/openssl" "/usr/local/bin/openssl" "/opt/homebrew/bin/openssl"]))
 
+(defn- skip-no-cli
+  "Report a test skipped for want of the openssl CLI; under CI that is a failure."
+  [test-name]
+  (println (str "SKIPPED " test-name ": no openssl CLI"))
+  (is (nil? (System/getenv "CI")) (str test-name ": openssl CLI required under CI")))
 
 (deftest csr-names-every-domain
   (if-not openssl
-    (println "csr-names-every-domain: skipped, no openssl CLI")
+    (skip-no-cli "csr-names-every-domain")
     (let [der (csr/csr-der {:key-pem (slurp key-path) :domains ["a.example" "b.example"]})
           f (File/createTempFile "plumeria-csr" ".der")]
       (try
@@ -34,7 +39,7 @@
 
 (deftest csr-key-matches
   (if-not openssl
-    (println "csr-key-matches: skipped, no openssl CLI")
+    (skip-no-cli "csr-key-matches")
     (let [der (csr/csr-der {:key-pem (slurp key-path) :domains ["a.example"]})
           want (:out ((requiring-resolve 'clojure.java.shell/sh)
                       openssl "pkey" "-in" key-path "-pubout"))]
@@ -58,7 +63,7 @@
 
 (deftest csr-long-first-domain-has-no-cn
   (if-not openssl
-    (println "csr-long-first-domain-has-no-cn: skipped, no openssl CLI")
+    (skip-no-cli "csr-long-first-domain-has-no-cn")
     (let [d (str (apply str (repeat 40 "a")) "." (apply str (repeat 29 "b")))
           der (csr/csr-der {:key-pem (slurp key-path) :domains [d "b.example"]})
           f (File/createTempFile "plumeria-csr" ".der")]
@@ -75,7 +80,15 @@
 
 (deftest csr-bad-der-throws
   (let [e (try (csr/public-key-pem (byte-array [1 2 3])) nil (catch Throwable t t))]
-    (is (str/starts-with? (ex-message e) "plumeria: CSR"))))
+    (is (str/starts-with? (ex-message e) "plumeria: CSR"))
+    (is (= :decode (:step (ex-data e))))))
+
+(deftest csr-encrypted-key-is-refused-without-prompting
+  (let [e (try (csr/csr-der {:key-pem "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n"
+                             :domains ["a.example"]})
+               nil (catch Throwable t t))]
+    (is (some? e))
+    (is (= :key (:step (ex-data e))))))
 
 (let [{:keys [fail error]} (run-tests 'plumeria.csr-test)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

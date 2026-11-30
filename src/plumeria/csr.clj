@@ -41,6 +41,8 @@
 (def ^:private NID-subject-alt-name 85)
 
 (defn- fail [step]
+  ;; leave no queued OpenSSL errors for the next call on this thread
+  (ERR-clear-error)
   (throw (ex-info (str "plumeria: CSR " (name step) " failed") {:step step})))
 
 (defn- check! [ok step]
@@ -56,7 +58,11 @@
   (let [p (ffi/alloc (max 1 (alength b)))]
     (try (when (pos? (alength b)) (ffi/write-array p :uint8 b 0 0 (alength b)))
          (f p)
-         (finally (ffi/free p)))))
+         (finally
+           ;; the copy may hold a private key: overwrite it before freeing
+           (when (pos? (alength b))
+             (ffi/write-array p :uint8 (byte-array (alength b)) 0 0 (alength b)))
+           (ffi/free p)))))
 
 (defn- with-resource
   "Make a resource with (make), fail with `step` when it is null, run (f r),
@@ -81,6 +87,9 @@
       (finally (ffi/free buf)))))
 
 (defn- read-private-key [^String pem f]
+  ;; with a null password callback OpenSSL would prompt on a tty for an
+  ;; encrypted key, a blocking call, so refuse one up front
+  (when (str/includes? pem "ENCRYPTED") (fail :key))
   (let [b (.getBytes pem "UTF-8")]
     (with-bytes b
       (fn [p]
