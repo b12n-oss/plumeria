@@ -185,7 +185,7 @@
                (println "acme-check: SKIP (install pebble: go install github.com/letsencrypt/pebble/v2/cmd/pebble@latest; set PEBBLE to its path and PEBBLE_DIR to a pebble checkout)")
                (let [tmp   (str (fs/create-temp-dir {:prefix "plumeria-acme-check"}))
                      rport (with-open [s (java.net.ServerSocket. 0)] (.getLocalPort s))
-                     cfg   (str/replace (slurp conf) #"\"httpPort\":\s*\d+" (str "\"httpPort\": " rport))
+                     cfg   (str/replace (slurp conf) (re-pattern "\"httpPort\":\\s*\\d+") (str "\"httpPort\": " rport))
                      cfile (str tmp "/pebble-config.json")
                      env   {"PEBBLE_VA_NOSLEEP" "1"}
                      proc  (do (spit cfile cfg)
