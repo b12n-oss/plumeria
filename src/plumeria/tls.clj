@@ -95,9 +95,16 @@
 (ffi/defcfn BIO-s-mem "BIO_s_mem" [] :pointer)
 (ffi/defcfn BIO-read "BIO_read" [:pointer :pointer :int] :int)
 (ffi/defcfn BIO-write "BIO_write" [:pointer :pointer :int] :int)
+(ffi/defcfn SSL-CTX-set-verify "SSL_CTX_set_verify" [:pointer :int :pointer] :void)
+(ffi/defcfn SSL-CTX-set-default-verify-paths "SSL_CTX_set_default_verify_paths" [:pointer] :int)
+(ffi/defcfn SSL-CTX-load-verify-locations "SSL_CTX_load_verify_locations" [:pointer :pointer :pointer] :int)
+(ffi/defcfn SSL-set1-host "SSL_set1_host" [:pointer :pointer] :int)
+(ffi/defcfn SSL-get-verify-result "SSL_get_verify_result" [:pointer] :int64)
 (ffi/defcfn ERR-clear-error "ERR_clear_error" [] :void)
 
 (def ^:private FILETYPE-PEM 1)
+(def ^:private VERIFY-PEER 1)
+(def ^:private X509-V-OK 0)
 (def ^:private CTRL-SET-MIN-PROTO 123)
 (def ^:private CTRL-SET-MAX-PROTO 124)
 (def ^:private TLS1-2 0x0303)
@@ -485,6 +492,45 @@
         (if-let [r (handshake! c 5000)]
           (do (socket/close! c) (socket/release! c)
               (throw (ex-info "plumeria: TLS client handshake failed" {:reason r})))
+          c)))))
+
+(defn verified-client
+  "A client TlsConn over connected socket `sock`, after a handshake whose
+  server certificate was verified against the trust roots and checked to cover
+  `:host` (also sent as SNI). `:ca-file` is a PEM file of roots; nil uses the
+  system store. `:handshake-ms` defaults to 10000. Throws ex-info
+  \"plumeria: TLS verification failed ...\" with {:reason :handshake|:verify
+  :verify-result n} (:verify when OpenSSL reported a certificate problem), and
+  frees the SSL and context first."
+  [sock {:keys [host ca-file handshake-ms] :or {handshake-ms 10000}}]
+  (let [ctx (SSL-CTX-new (TLS-client-method))]
+    (swap! ctx-count inc)
+    (try
+      (SSL-CTX-ctrl ctx CTRL-SET-MIN-PROTO TLS1-2 ffi/null)
+      (SSL-CTX-set-verify ctx VERIFY-PEER ffi/null)
+      (let [loaded? (if ca-file
+                      (= 1 (with-cstr ca-file #(SSL-CTX-load-verify-locations ctx % ffi/null)))
+                      (= 1 (SSL-CTX-set-default-verify-paths ctx)))]
+        (when-not loaded?
+          (throw (ex-info "plumeria: TLS verification failed: cannot load trust roots"
+                          {:reason :handshake :ca-file ca-file}))))
+      (catch Throwable t (free-ctx! ctx) (throw t)))
+    (let [ssl (SSL-new ctx)]
+      (when (ffi/null? ssl)
+        (free-ctx! ctx)
+        (throw (ex-info "plumeria: TLS verification failed: SSL_new" {:reason :handshake})))
+      (SSL-set-connect-state ssl)
+      (with-cstr host #(do (SSL-ctrl ssl CTRL-SET-TLSEXT-HOSTNAME 0 %)
+                           (SSL-set1-host ssl %)))
+      (let [c (new-conn sock ssl {:client-ctx ctx})]
+        (if-let [r (handshake! c handshake-ms)]
+          (let [vr (locking (:lock c) (SSL-get-verify-result ssl))]
+            (socket/close! c) (socket/release! c)
+            (throw (ex-info (str "plumeria: TLS verification failed for " host
+                                 (if (= vr X509-V-OK) (str " (" (name r) ")") (str " (verify result " vr ")")))
+                            {:reason (if (= vr X509-V-OK) :handshake :verify)
+                             :verify-result vr
+                             :host host})))
           c)))))
 
 (defn peer-matches?

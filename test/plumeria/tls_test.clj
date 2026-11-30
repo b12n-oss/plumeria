@@ -405,6 +405,45 @@
            (is (= [] (tls/check-reload! h (conn/now-ms))))
            (finally (.setReadable (File. ^String (:key p)) true false) ((:stop h)))))))
 
+(def ^:private ca-file (str dir "ca-cert.pem"))
+
+(defn- verified-attempt
+  "Serve `server-pair` on a loopback pair and connect with verified-client.
+  Answers the conn's echo of \"ping\" on success, else the ex-data."
+  [server-pair host]
+  (let [reg (tls/registry [(tls/load-pair (pair server-pair))])
+        [s res] (pair-up reg (fn [c r] (when-not r
+                                         (let [b (socket/read! c 2000)]
+                                           (when (bytes? b) (socket/write! c b))))))
+        out (try
+              (let [cl (tls/verified-client s {:host host :ca-file ca-file})]
+                (socket/write! cl (bytes-of "ping"))
+                (let [t (text (socket/read! cl 2000))]
+                  (socket/close! cl) (socket/release! cl)
+                  t))
+              (catch Exception e (ex-data e)))]
+    (deref res 5000 :hung)
+    (doseq [{:keys [ctx]} @reg] (tls/free-ctx! ctx))
+    out))
+
+(deftest verified-client-accepts-a-trusted-cert
+  (is (= "ping" (verified-attempt "localhost" "localhost"))))
+
+(deftest verified-client-rejects-an-untrusted-cert
+  (let [d (verified-attempt "a" "a.test")]
+    (is (= :verify (:reason d)))
+    (is (pos? (:verify-result d)))))
+
+(deftest verified-client-rejects-the-wrong-host
+  (is (= :verify (:reason (verified-attempt "localhost" "example.com")))))
+
+(deftest verified-client-frees-on-failure
+  (let [c0 (tls/live-ctx-count) s0 (tls/open-ssl-count)]
+    (verified-attempt "a" "a.test")
+    (verified-attempt "localhost" "example.com")
+    (is (= c0 (tls/live-ctx-count)))
+    (is (= s0 (tls/open-ssl-count)))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.tls-test)]
   (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))
