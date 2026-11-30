@@ -307,7 +307,8 @@
     (is (nil? (tls/client-hello-sni (with 0 0x17))))
     ;; a handshake that isn't a ClientHello (ServerHello)
     (is (nil? (tls/client-hello-sni (with 5 2))))
-    ;; record length over what arrived, and over the 16 KB + overhead maximum
+    ;; record length far past the bytes that arrived (the high byte 0x7f makes it
+    ;; about 32 KB; client-hello-sni does not check MAX-RECORD, only what arrived)
     (is (nil? (tls/client-hello-sni (with 4 (+ 1 (bit-and 0xff (aget ^bytes h 4)))))))
     (is (nil? (tls/client-hello-sni (with 3 0x7f))))
     ;; handshake length longer than its record (a split ClientHello)

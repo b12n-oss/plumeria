@@ -174,15 +174,16 @@
                {:host host :cause (ex-message e)}))))
 
 (defn- validate-request
-  "The request with a keyword :method; fails :url before anything is sent."
+  "The request with a keyword :method and its parsed ::target; fails :url
+  before anything is sent."
   [{:keys [method timeout-ms] :as req0}]
   (let [method (if (keyword? method) method (some-> method name keyword))]
     (when-not (methods-allowed method) (fail :url "method must be :get, :head or :post" {}))
-    (parse-url (:url req0))
-    (check-headers! (:headers req0))
-    (when-not (or (nil? timeout-ms) (and (integer? timeout-ms) (pos? timeout-ms)))
-      (fail :url ":timeout-ms must be a positive integer" {}))
-    (assoc req0 :method method)))
+    (let [target (parse-url (:url req0))]
+      (check-headers! (:headers req0))
+      (when-not (or (nil? timeout-ms) (and (integer? timeout-ms) (pos? timeout-ms)))
+        (fail :url ":timeout-ms must be a positive integer" {}))
+      (assoc req0 :method method ::target target))))
 
 (defn- send-request! [c req target]
   (let [w (write-with-deadline! c (render-request req target))]
@@ -223,7 +224,7 @@
   and released on every path. Call it only on the :plumeria-acme pool."
   [req0]
   (let [req (validate-request req0)
-        target (parse-url (:url req))
+        target (::target req)
         t (or (:timeout-ms req) default-timeout-ms)
         c (tls-client! (connect! target t) target (:ca-file req))]
     (try
