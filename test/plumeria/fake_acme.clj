@@ -7,7 +7,8 @@
   :script is one of :bad-nonce-once :rate-limited :invalid-authorization
   :stall-finalize :garbled-chain :wrong-key-chain :pending-forever :server-error,
   or {:pending-polls n} (the authorization shows pending for n polls after
-  the challenge, then valid)."
+  the challenge, then valid). :script may also be an atom holding one of
+  these, read on every request, so a test can swap the CA's behavior."
   (:require [clojure.string :as str]
             [plumeria.acme.proto :as proto]
             [plumeria.core :as http]
@@ -47,7 +48,7 @@
     (str (x509/pem leaf) (x509/pem ca-cert))))
 
 (defn start!
-  [{:keys [validate script]}]
+  [{:keys [validate] script0 :script}]
   (let [base (atom nil)
         nonces (atom #{})
         counter (atom 0)
@@ -116,7 +117,8 @@
                                          (assoc "error" {"type" "urn:ietf:params:acme:error:unauthorized"
                                                          "detail" "the fake CA could not fetch the challenge"}))]})))
         route (fn [req]
-                (let [uri (:uri req) method (:request-method req)
+                (let [script (if (or (nil? script0) (keyword? script0) (map? script0)) script0 @script0)
+                      uri (:uri req) method (:request-method req)
                       rest-id (second (re-matches #"/(?:authz|chall|finalize|order|cert)/([\d-]+)" uri))]
                   (swap! requests conj {:method method :uri uri})
                   (cond

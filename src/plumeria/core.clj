@@ -77,7 +77,13 @@
   :tls (HTTPS, F.7: {:certs [{:cert pem-path :key pem-path} ...] :reload-ms
   60000 :handshake-ms 10000}; SNI picks the first pair whose certificate covers
   the name, the first is the default, changed files are reloaded, every pair is
-  checked before binding and a bad one throws; requests get :scheme :https),
+  checked before binding and a bad one throws; requests get :scheme :https;
+  F.19: {:acme {:domains [..] :directory :staging|:production|url :dir path
+  :agree-tos true :email .. :ca-file ..}} replaces :certs, needs
+  :redirect-http and jolt-lang/crypto, and gets and renews a certificate in
+  the background; the handle gains :acme-status, a fn answering
+  {:not-after :next-attempt :failures :last-problem}, and :on-error gets
+  :acme-issued, :acme-failed and :acme-no-certificate events),
   :redirect-http (with :tls: {:port 80 :https-port <the TLS port>}, a plain
   listener answering 301 to https; run-server's handle gains :redirect-port),
   :access-log (F.18: a fn of one entry map, called after each response
@@ -118,7 +124,8 @@
   http-listen's option map (see its docstring) plus :port, default 3000; a
   :port of 0 takes any free port. Answers at once with a handle, a plain map
   {:port :host :stop}: :port is the port actually bound, :host the interface,
-  and ((:stop h)) is the same call as (stop-server h)."
+  and ((:stop h)) is the same call as (stop-server h). With :redirect-http
+  the handle also has :redirect-port, and with :tls {:acme ..} :acme-status."
   ([handler] (run-server handler {}))
   ([handler opts] (server/start-server! (get opts :port PORT) handler (dissoc opts :port))))
 

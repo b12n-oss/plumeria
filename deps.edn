@@ -58,7 +58,7 @@
     (def jolt-bin (or (System/getenv "JOLT") (some-> (fs/which "jolt") str) "jolt"))
     (def project-dir (str (fs/cwd)))
     (def port "18090")
-    (def test-nses ["socket" "parse" "parse-equiv" "request" "response" "response-equiv" "conn" "conn-equiv" "json" "router" "proxy" "keepalive" "framing" "reject" "chunked" "stream-body" "stream" "body" "sse" "lifecycle" "error" "gzip" "file" "files" "static" "tls" "csr" "acme-http" "acme-proto" "acme-store" "acme-flow" "https" "privileges" "websocket" "async" "handler-pool" "handler-pool-stall" "multipart" "log" "ring-compat"])
+    (def test-nses ["socket" "parse" "parse-equiv" "request" "response" "response-equiv" "conn" "conn-equiv" "json" "router" "proxy" "keepalive" "framing" "reject" "chunked" "stream-body" "stream" "body" "sse" "lifecycle" "error" "gzip" "file" "files" "static" "tls" "csr" "acme-http" "acme-proto" "acme-store" "acme-flow" "acme" "https" "privileges" "websocket" "async" "handler-pool" "handler-pool-stall" "multipart" "log" "ring-compat"])
     (defn test-path [ns]
       (str project-dir "/test/plumeria/" (str/replace ns "-" "_") "_test.clj"))
     (def jolt-env {"JOLT_PWD" project-dir "JOLT_QUIET" "1"})
@@ -71,7 +71,7 @@
     ;; clojure.test with a run-and-exit tail, so a failure is a non-zero exit.
     ;; these need the :test alias: ring-core, and jolt-lang/multipart (an opt-in
     ;; dependency for apps), both fetched over the network
-    (def test-alias-nses #{"ring-compat" "multipart" "acme-proto" "acme-store" "acme-flow"})
+    (def test-alias-nses #{"ring-compat" "multipart" "acme-proto" "acme-store" "acme-flow" "acme"})
     (defn run-test [ns]
       (println (str "-- " ns "_test --"))
       (let [{:keys [exit]} (apply shell {:extra-env jolt-env :continue true}
