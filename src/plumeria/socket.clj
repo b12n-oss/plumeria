@@ -43,6 +43,42 @@
   (try (.accept ss)
        (catch Exception _ (if (.isClosed ss) nil :failed))))
 
+(defn- top-up
+  "After a read of READ-MIN bytes into the larger `buf`, read what else has
+  arrived already; the new count. available() costs 1.3 KB and 2 us in jolt,
+  and a request head rarely needs it (P.5), so only a read that filled
+  READ-MIN asks, and a large body still moves in big reads."
+  [^java.io.InputStream in ^bytes buf n]
+  (let [more (min (- (alength buf) n) (.available in))]
+    (if (pos? more)
+      ;; data is waiting, so this read doesn't wait; a failure here still
+      ;; answers the bytes already read
+      (let [m (try (.read in buf (int n) (int more)) (catch Exception _ -1))]
+        (if (pos? m) (+ n m) n))
+      n)))
+
+(defn- read-socket
+  "read! on a java.net.Socket."
+  [^Socket s timeout-ms ^bytes buf]
+  (try
+    (.setSoTimeout s (int (max 0 timeout-ms)))
+    ;; jolt keeps one native receive buffer per socket, grown to the largest
+    ;; read asked for, so a read asks for READ-MIN, not the whole buffer (P.3)
+    (let [in   (.getInputStream s)
+          cap  (alength buf)
+          n    (.read in buf 0 (int (min cap READ-MIN)))
+          n    (if (and (= n READ-MIN) (< n cap)) (top-up in buf n) n)]
+      ;; System/arraycopy, not Arrays/copyOf: on jolt 0.8.20, warmed up,
+      ;; copyOf costs about 1.2 ms per 64 KB and byte-array + arraycopy
+      ;; about 4 us (2026-10-09; cold, the first calls run far slower).
+      ;; Still so on 0.8.23: 1.2 ms against 13 us (2026-11-04; jolt#1495,
+      ;; fixed there by the same block copy arraycopy uses).
+      (if (pos? n)
+        (let [out (byte-array n)] (System/arraycopy buf 0 out 0 n) out)
+        :eof))
+    (catch SocketTimeoutException _ :eof)
+    (catch Exception _ :eof)))
+
 (defn read!
   "The next chunk of bytes (non-empty byte array), or :eof when the peer closed,
   the read failed, or `timeout-ms` (when given, > 0) elapsed with nothing read.
@@ -55,37 +91,9 @@
   ;; connection: allocating 64 KB per read cost 4.6 us and fed the collector
   ;; ~1.5 GB/s under keep-alive load, P.3). The answer is always a fresh array.
   ([s timeout-ms ^bytes buf]
-   (if-not (instance? Socket s)
-     (try (-read! s timeout-ms buf) (catch Exception _ :eof))
-     (try
-       (.setSoTimeout s (int (max 0 timeout-ms)))
-       ;; jolt keeps one native receive buffer per socket, grown to the
-       ;; largest read asked for, so a read asks for READ-MIN, not the whole
-       ;; buffer (P.3). Only a read that filled it asks what else has arrived
-       ;; (available() costs 1.3 KB and 2 us in jolt, and a request head
-       ;; rarely needs it; P.5), so a large body still moves in big reads.
-       (let [in   (.getInputStream s)
-             cap  (alength buf)
-             n    (.read in buf 0 (int (min cap READ-MIN)))
-             n    (if (and (= n READ-MIN) (< n cap))
-                    (let [more (min (- cap n) (.available in))]
-                      (if (pos? more)
-                        ;; data is waiting, so this read doesn't wait; a failure
-                        ;; here still answers the bytes already read
-                        (let [m (try (.read in buf (int n) (int more)) (catch Exception _ -1))]
-                          (if (pos? m) (+ n m) n))
-                        n))
-                    n)]
-         ;; System/arraycopy, not Arrays/copyOf: on jolt 0.8.20, warmed up,
-         ;; copyOf costs about 1.2 ms per 64 KB and byte-array + arraycopy
-         ;; about 4 us (2026-10-09; cold, the first calls run far slower).
-         ;; Still so on 0.8.23: 1.2 ms against 13 us (2026-11-04; jolt#1495,
-         ;; fixed there by the same block copy arraycopy uses).
-         (if (pos? n)
-           (let [out (byte-array n)] (System/arraycopy buf 0 out 0 n) out)
-           :eof))
-       (catch SocketTimeoutException _ :eof)
-       (catch Exception _ :eof)))))
+   (if (instance? Socket s)
+     (read-socket s timeout-ms buf)
+     (try (-read! s timeout-ms buf) (catch Exception _ :eof)))))
 
 (defn write!
   "Write all of `bytes`, or the `len` bytes from `off`; true on success, false
