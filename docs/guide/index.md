@@ -24,7 +24,7 @@ So there's no OS thread per connection, and nothing holds a carrier thread.
 - [Static files](static-files.md)
 - [Multipart uploads](uploads.md)
 - [WebSocket](websocket.md)
-- [HTTPS](https.md), including running on 443 and dropping root
+- [HTTPS](https.md), including automatic Let's Encrypt certificates and running on 443 and dropping root
 - [Access log, stats and errors](logging.md)
 
 ## Under the hood

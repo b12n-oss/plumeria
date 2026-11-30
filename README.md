@@ -29,8 +29,8 @@ and ring-core's middleware runs on it. Plumeria itself handles routing, streamed
 responses and Server-Sent Events, chunked and streamed request bodies, async
 handlers, handler pools for code that blocks in C, WebSocket, multipart
 uploads, gzip, static files with caching and ranges, an access log, and HTTPS
-with SNI and certificate reload. It can also bind 443 as root and then drop
-to another user before it serves anything.
+with SNI, certificate reload and automatic Let's Encrypt certificates. It can also bind 443 as root and then
+drop to another user before it serves anything.
 
 **Status: early, and changing.** There are no releases yet, and options,
 defaults and namespaces may still change between commits, so pin a commit if

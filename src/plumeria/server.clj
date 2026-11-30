@@ -59,7 +59,8 @@
 (defn default-on-error
   "The :on-error default: one line on *err* per event, such as
   plumeria: handler-threw GET /users/7: java.lang.IllegalStateException: boom"
-  [{:keys [type throwable request header file files remote-addr backoff-ms]}]
+  [{:keys [type throwable request header file files remote-addr backoff-ms
+           step problem not-after retry-in-ms hint domains reason]}]
   ;; a failed TLS handshake is routine on the open internet (scanners, plain
   ;; HTTP on the TLS port), so it reaches :on-error but isn't printed
   (when-not (= type :tls-handshake-failed)
@@ -73,6 +74,14 @@
           (when (seq files) (str " files " (str/join " " files)))
           (when remote-addr (str " from " remote-addr))
           (when backoff-ms (str " backoff " backoff-ms " ms"))
+          ;; ACME events (F.19)
+          (when (seq domains) (str " " (str/join "," domains)))
+          (when reason (str " " (name reason)))
+          (when step (str " " (name step)))
+          (when problem (str ": " (get problem "type") " " (get problem "detail")))
+          (when not-after (str ", certificate expires " (.toInstant ^java.util.Date not-after)))
+          (when retry-in-ms (str ", retry in " retry-in-ms " ms"))
+          (when hint (str ", " hint))
           (when throwable
             (str ": " (.getName (class throwable)) ": " (.getMessage ^Throwable throwable))))))))
 
@@ -242,12 +251,19 @@
   [port opts]
   (let [opts   (with-defaults opts)
         ;; parsed before binding, so a bad entry throws with no port taken
-        opts   (assoc opts :plumeria.core/proxy-ranges (proxy/trusted-ranges (:trusted-proxies opts)))
+        opts   (try (assoc opts :plumeria.core/proxy-ranges (proxy/trusted-ranges (:trusted-proxies opts)))
+                    (catch Throwable e
+                      ;; tls/server doesn't hold an ACME stored pair yet (F.19)
+                      (doseq [p (:plumeria.core/acme-pairs opts)]
+                        ((requiring-resolve 'plumeria.tls/free-ctx!) (:ctx p)))
+                      (throw e)))
         ;; certificates are loaded and checked before binding too (F.7); the
         ;; namespace loads only here, so plaintext never loads OpenSSL
         tls    (when (:tls opts)
                  ((requiring-resolve 'plumeria.tls/server)
-                  (:tls opts) {:on-error (fn [e] (connection/report! opts e))}))
+                  (:tls opts) (cond-> {:on-error (fn [e] (connection/report! opts e))}
+                                (get-in opts [:tls :acme])
+                                (assoc :pairs (:plumeria.core/acme-pairs opts [])))))
         opts   (cond-> opts tls (assoc :plumeria.core/tls tls))
         ss     (try (socket/listen! (:host opts) port)
                     (catch Throwable e
@@ -344,7 +360,7 @@
   [port opts rd]
   (let [main (bind-one! port opts)
         red  (when rd
-               (try (bind-one! (get rd :port 80) (dissoc opts :tls :plumeria.core/handler-pool))
+               (try (bind-one! (get rd :port 80) (dissoc opts :tls :plumeria.core/handler-pool :plumeria.core/acme-pairs))
                     (catch Throwable e (unbind! main) (throw e))))]
     [main red]))
 
@@ -366,10 +382,12 @@
 (defn- serve-redirect!
   "Serve the :redirect-http listener `red` beside the running `main-h`: the
   handle gains :redirect-port, and its :stop stops the redirect listener,
-  then the TLS server."
-  [main-h red rd opts]
+  then the TLS server. `acme` (F.19) is https/redirect-handler's :acme map or
+  nil."
+  [main-h red rd opts acme]
   (let [red-h (try (serve-one! red (https/redirect-handler
-                                    {:https-port (or (:https-port rd) (:port main-h))}))
+                                    (cond-> {:https-port (or (:https-port rd) (:port main-h))}
+                                      acme (assoc :acme acme))))
                    (catch Throwable e
                      ((:stop main-h) 0)
                      (unbind! red)
@@ -381,6 +399,104 @@
                    ([drain-ms] (let [a ((:stop red-h) drain-ms)
                                      b ((:stop main-h) drain-ms)]
                                  (and a b)))))))
+
+;; ---- ACME (F.19) ------------------------------------------------------------
+;; plumeria.acme and plumeria.acme.store need jolt-lang/crypto, so they are
+;; reached only through requiring-resolve and only when :tls has :acme.
+
+(def ^:private crypto-missing-message
+  (str "plumeria: :acme needs jolt-lang/crypto on the classpath (add to your deps: "
+       "jolt-lang/crypto {:git/url \"https://github.com/jolt-lang/crypto\" :git/tag \"v0.5.0\" "
+       ":git/sha \"14626d0dd9638add6d3d906f4949bfdad1dca2e4\"})"))
+
+(defn- missing-crypto?
+  "Whether `e` or a cause is a FileNotFoundException for a jolt.crypto
+  namespace. jolt wraps the load error of a nested require in a
+  CompilerException, so the chain is walked."
+  [e]
+  (loop [x e n 0]
+    (cond
+      (or (nil? x) (> n 8)) false
+      (and (instance? java.io.FileNotFoundException x)
+           (str/includes? (str (ex-message x)) "jolt/crypto")) true
+      :else (recur (ex-cause x) (inc n)))))
+
+(defn- acme-fn
+  "The var `sym` (loaded on demand) through `resolve-f`. A load that fails
+  because a jolt.crypto namespace is missing throws the dependency message;
+  any other failure propagates."
+  [resolve-f sym]
+  (try (resolve-f sym)
+       (catch Throwable e
+         (if (missing-crypto? e)
+           (throw (ex-info crypto-missing-message {} e))
+           (throw e)))))
+
+(defn- check-acme-opts!
+  "Before anything binds: :acme and a non-empty :certs together is an error."
+  [opts]
+  (when (and (some? (get-in opts [:tls :acme])) (seq (get-in opts [:tls :certs])))
+    (throw (ex-info "plumeria: :acme can't be combined with :certs, give exactly one of the two" {}))))
+
+(defn- prepare-acme!
+  "Validate the :acme options, create the :dir (owned by `target` when there is
+  one) and read what it holds, all before binding. Answers {:cfg :stored};
+  the stored pair's context is freed when the :dir can't be made."
+  [resolve-f opts rd target]
+  (let [prepare (acme-fn resolve-f 'plumeria.acme/prepare)
+        ensure! (acme-fn resolve-f 'plumeria.acme.store/ensure-dir!)
+        {:keys [cfg stored] :as a} (prepare (:tls opts) {:redirect-http rd
+                                                         :now-wall (System/currentTimeMillis)})]
+    (try (ensure! (:dir cfg) (some-> target (select-keys [:uid :gid])))
+         (catch Throwable e
+           (when-let [p (:pair stored)] ((requiring-resolve 'plumeria.tls/free-ctx!) (:ctx p)))
+           (throw (ex-info (str "plumeria: :acme can't use " (:dir cfg) ": " (ex-message e)) {} e))))
+    a))
+
+(defn- check-acme-dir!
+  "After the privilege drop: the process must be able to write :dir, or every
+  listener is unbound and startup fails naming it."
+  [resolve-f {:keys [cfg]} bound]
+  (when-let [problem ((acme-fn resolve-f 'plumeria.acme.store/writable-problem) (:dir cfg))]
+    (run! unbind! bound)
+    (throw (ex-info (str "plumeria: :acme can't use " (:dir cfg) ": " problem) {}))))
+
+(defn- acme-handler-opts
+  "https/redirect-handler's :acme map: the challenge atom, whether a
+  certificate is serving, and how long port 80 asks a client to wait."
+  [resolve-f main challenges status-box]
+  (let [retry (acme-fn resolve-f 'plumeria.acme/retry-after-s)
+        serving? (requiring-resolve 'plumeria.tls/serving?)]
+    {:challenges challenges
+     :serving? (fn [] (serving? (:tls main)))
+     :retry-after-s (fn [] (if-let [st @status-box]
+                             (retry (.getTime ^java.util.Date (:next-attempt (st)))
+                                    (System/currentTimeMillis))
+                             10))}))
+
+(defn- start-acme!
+  "Start the task beside the serving handle `h` and answer `h` with :acme-status,
+  and a :stop that stops the task before the listeners. Reports why no
+  certificate is being served, once. A throw stops the listeners."
+  [resolve-f h main {:keys [cfg stored]} challenges status-box opts]
+  (let [start! (acme-fn resolve-f 'plumeria.acme/start!)
+        mopts  (:opts main)
+        task   (try (start! (cond-> {:cfg cfg :stored stored :tls (:tls main) :challenges challenges
+                                     :on-error (fn [e] (connection/report! mopts e))}
+                              ;; test seams, passed through when given
+                              (:plumeria.acme/backoff-fn opts)
+                              (assoc :plumeria.acme/backoff-fn (:plumeria.acme/backoff-fn opts))
+                              (:plumeria.acme/decide-fn opts)
+                              (assoc :plumeria.acme/decide-fn (:plumeria.acme/decide-fn opts))))
+                    (catch Throwable e ((:stop h) 0) (throw e)))]
+    (reset! status-box (:status task))
+    (when (:problem stored)
+      (connection/report! mopts {:type :acme-no-certificate :reason (:problem stored)}))
+    (assoc h
+           :acme-status (:status task)
+           :stop (fn stop!
+                   ([] (stop! (get opts :drain-ms DRAIN-MS)))
+                   ([drain-ms] ((:stop task)) ((:stop h) drain-ms))))))
 
 (defn start-server!
   "Bind every listener, drop privileges, then serve (H.17). The listeners are
@@ -396,18 +512,37 @@
   (let [rd         (:redirect-http opts)
         _          (when (and rd (not (:tls opts)))
                      (throw (ex-info "plumeria: :redirect-http needs :tls" {})))
+        _          (check-acme-opts! opts)
+        resolve-f  (get opts :plumeria.acme/resolver requiring-resolve)
+        acme?      (some? (get-in opts [:tls :acme]))
         target     (some-> (:run-as opts) privileges/resolve-run-as)
         ;; not root and not already the target: say so before binding, not
         ;; with a bind error on 443 or a moment's bind elsewhere
         _          (some-> target privileges/assert-can-drop!)
         drop-f     (get opts :plumeria.core/drop-fn privileges/drop!)
         ;; A.3: checked before anything binds; the pool itself starts in serve-one!
-        opts       (-> opts
-                       (assoc :plumeria.core/handler-pool (hp/parse (:handler-pool opts)))
-                       (dissoc :handler-pool :redirect-http :run-as :plumeria.core/drop-fn))
+        ;; (parsed before the ACME pair is loaded, so a bad option leaks nothing)
+        parsed-hp  (hp/parse (:handler-pool opts))
+        ;; F.19: validated, and the :dir made, before anything binds
+        acme       (when acme? (prepare-acme! resolve-f opts rd target))
+        opts       (cond-> (-> opts
+                               (assoc :plumeria.core/handler-pool parsed-hp)
+                               (dissoc :handler-pool :redirect-http :run-as :plumeria.core/drop-fn
+                                       :plumeria.acme/resolver))
+                     acme (assoc :plumeria.core/acme-pairs
+                                 (if-let [p (:pair (:stored acme))] [p] [])))
         [main red] (bind-listeners! port opts rd)
         bound      (filterv some? [main red])]
     (drop-privileges! target drop-f main bound)
-    (let [main-h (try (serve-one! main handler)
-                      (catch Throwable e (run! unbind! bound) (throw e)))]
-      (if red (serve-redirect! main-h red rd opts) main-h))))
+    (when acme (check-acme-dir! resolve-f acme bound))
+    (let [challenges (atom {})
+          status-box (atom nil)
+          main-h (try (serve-one! main handler)
+                      (catch Throwable e (run! unbind! bound) (throw e)))
+          h      (if red
+                   (serve-redirect! main-h red rd opts
+                                    (when acme (acme-handler-opts resolve-f main challenges status-box)))
+                   main-h)]
+      (if acme
+        (start-acme! resolve-f h main acme challenges status-box opts)
+        h))))

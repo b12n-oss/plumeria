@@ -16,12 +16,36 @@
 (defn- bad-request []
   {:status 400 :headers {"Content-Type" "text/plain; charset=utf-8"} :body "bad request"})
 
+(def ^:private challenge-prefix "/.well-known/acme-challenge/")
+
+(defn- challenge-answer
+  "The answer to a GET or HEAD under the ACME challenge path: 200 with the key
+  authorization of a pending token, else 404. nil for any other request."
+  [challenges req]
+  (let [uri (:uri req)]
+    (when (and (string? uri) (str/starts-with? uri challenge-prefix)
+               (#{:get :head} (:request-method req)))
+      (if-let [auth (get @challenges (subs uri (count challenge-prefix)))]
+        {:status 200 :headers {"Content-Type" "application/octet-stream"} :body auth}
+        {:status 404 :headers {"Content-Type" "text/plain; charset=utf-8"} :body "not found"}))))
+
+(defn- pending-answer [retry-after-s]
+  {:status 503
+   :headers {"Retry-After" (str (long (retry-after-s)))
+             "Content-Type" "text/plain; charset=utf-8"}
+   :body "certificate pending, try again later"})
+
 (defn redirect-handler
   "A Ring handler that answers every request with 301 to the same host, path
   and query over https on `:https-port` (no port in the URL for 443), or 400
-  when the Host header is missing, blank or not a host name."
-  [{:keys [https-port]}]
-  (letfn [(answer [req]
+  when the Host header is missing, blank or not a host name.
+
+  With `:acme {:challenges atom :serving? fn :retry-after-s fn}` (F.19) it
+  first answers GET/HEAD `/.well-known/acme-challenge/<token>` for any Host:
+  200 with the atom's key authorization, 404 for an unknown token. While
+  `(serving?)` is false every other request gets 503 with Retry-After."
+  [{:keys [https-port acme]}]
+  (letfn [(redirect [req]
             (let [host (some-> (get-in req [:headers "host"]) str/trim)]
               (if (or (str/blank? host) (not (re-find host-re host)))
                 (bad-request)
@@ -31,7 +55,12 @@
                                (when-let [q (:query-string req)] (str "?" q)))]
                   {:status 301
                    :headers {"Location" loc "Content-Type" "text/plain; charset=utf-8"}
-                   :body "moved permanently"}))))]
+                   :body "moved permanently"}))))
+          (answer [req]
+            (if-let [{:keys [challenges serving? retry-after-s]} acme]
+              (or (challenge-answer challenges req)
+                  (if (serving?) (redirect req) (pending-answer retry-after-s)))
+              (redirect req)))]
     ;; both Ring arities, since :async? reaches the redirect listener too
     (fn ([req] (answer req))
         ([req respond _raise] (respond (answer req))))))

@@ -95,9 +95,16 @@
 (ffi/defcfn BIO-s-mem "BIO_s_mem" [] :pointer)
 (ffi/defcfn BIO-read "BIO_read" [:pointer :pointer :int] :int)
 (ffi/defcfn BIO-write "BIO_write" [:pointer :pointer :int] :int)
+(ffi/defcfn SSL-CTX-set-verify "SSL_CTX_set_verify" [:pointer :int :pointer] :void)
+(ffi/defcfn SSL-CTX-set-default-verify-paths "SSL_CTX_set_default_verify_paths" [:pointer] :int)
+(ffi/defcfn SSL-CTX-load-verify-locations "SSL_CTX_load_verify_locations" [:pointer :pointer :pointer] :int)
+(ffi/defcfn SSL-set1-host "SSL_set1_host" [:pointer :pointer] :int)
+(ffi/defcfn SSL-get-verify-result "SSL_get_verify_result" [:pointer] :int64)
 (ffi/defcfn ERR-clear-error "ERR_clear_error" [] :void)
 
 (def ^:private FILETYPE-PEM 1)
+(def ^:private VERIFY-PEER 1)
+(def ^:private X509-V-OK 0)
 (def ^:private CTRL-SET-MIN-PROTO 123)
 (def ^:private CTRL-SET-MAX-PROTO 124)
 (def ^:private TLS1-2 0x0303)
@@ -458,16 +465,18 @@
 
 (defn accept
   "A server-mode TlsConn over accepted socket `sock`, on the registry's first
-  context (handshake! moves it to the SNI pick), or nil when SSL_new fails.
+  context (handshake! moves it to the SNI pick), or nil when the registry is
+  empty (an ACME server before its first certificate) or SSL_new fails.
   `:write-until` (an atom) and `:write-ms` bound its TLS-layer writes the way
   plumeria.connection's deadline writer bounds a response."
   ([sock reg] (accept sock reg {}))
   ([sock reg {:keys [write-until write-ms]}]
-   (let [ssl (SSL-new (:ctx (first @reg)))]
-     (when-not (ffi/null? ssl)
-       (SSL-set-accept-state ssl)
-       (new-conn sock ssl (cond-> {:registry reg}
-                            write-until (assoc :write-until write-until :write-ms write-ms)))))))
+   (when-let [p (first @reg)]
+     (let [ssl (SSL-new (:ctx p))]
+       (when-not (ffi/null? ssl)
+         (SSL-set-accept-state ssl)
+         (new-conn sock ssl (cond-> {:registry reg}
+                              write-until (assoc :write-until write-until :write-ms write-ms))))))))
 
 (defn client
   "A client TlsConn over connected socket `sock`, after its handshake.
@@ -486,6 +495,53 @@
           (do (socket/close! c) (socket/release! c)
               (throw (ex-info "plumeria: TLS client handshake failed" {:reason r})))
           c)))))
+
+(defn verified-client
+  "A client TlsConn over connected socket `sock`, after a handshake whose
+  server certificate was verified against the trust roots and checked to cover
+  `:host` (also sent as SNI). `:ca-file` is a PEM file of roots; nil uses the
+  system store. `:handshake-ms` defaults to 10000. Throws ex-info
+  \"plumeria: TLS verification failed ...\" with {:reason :handshake|:verify
+  :verify-result n} (:verify when OpenSSL reported a certificate problem), and
+  frees the SSL and context first."
+  [sock {:keys [host ca-file handshake-ms] :or {handshake-ms 10000}}]
+  (when-not (and (string? host) (not (str/blank? host)))
+    (throw (ex-info "plumeria: TLS verification failed: :host must be a non-blank string"
+                    {:reason :handshake :host host})))
+  (let [ctx (SSL-CTX-new (TLS-client-method))]
+    (swap! ctx-count inc)
+    (let [ssl (try
+                (SSL-CTX-ctrl ctx CTRL-SET-MIN-PROTO TLS1-2 ffi/null)
+                (SSL-CTX-set-verify ctx VERIFY-PEER ffi/null)
+                (when-not (if ca-file
+                            (= 1 (with-cstr ca-file #(SSL-CTX-load-verify-locations ctx % ffi/null)))
+                            (= 1 (SSL-CTX-set-default-verify-paths ctx)))
+                  (throw (ex-info "plumeria: TLS verification failed: cannot load trust roots"
+                                  {:reason :handshake :ca-file ca-file})))
+                (let [ssl (SSL-new ctx)]
+                  (when (ffi/null? ssl)
+                    (throw (ex-info "plumeria: TLS verification failed: SSL_new" {:reason :handshake})))
+                  ssl)
+                (catch Throwable t (free-ctx! ctx) (throw t)))
+          c (try
+              (SSL-set-connect-state ssl)
+              (with-cstr host #(SSL-ctrl ssl CTRL-SET-TLSEXT-HOSTNAME 0 %))
+              ;; set1_host answers 0 on failure; without it any certificate
+              ;; that chains to the roots would pass, so fail closed.
+              (when-not (= 1 (with-cstr host #(SSL-set1-host ssl %)))
+                (throw (ex-info (str "plumeria: TLS verification failed: cannot check host " (pr-str host))
+                                {:reason :handshake :host host})))
+              (new-conn sock ssl {:client-ctx ctx})
+              (catch Throwable t (SSL-free ssl) (free-ctx! ctx) (throw t)))]
+      (if-let [r (handshake! c handshake-ms)]
+        (let [vr (locking (:lock c) (SSL-get-verify-result ssl))]
+          (socket/close! c) (socket/release! c)
+          (throw (ex-info (str "plumeria: TLS verification failed for " host
+                               (if (= vr X509-V-OK) (str " (" (name r) ")") (str " (verify result " vr ")")))
+                          {:reason (if (= vr X509-V-OK) :handshake :verify)
+                           :verify-result vr
+                           :host host})))
+        c))))
 
 (defn peer-matches?
   "Whether the peer's certificate covers host `name`."
@@ -538,7 +594,7 @@
       (let [out (vec
                  (keep-indexed
                   (fn [i {:keys [cert key ctx] :as p}]
-                    (when (not= (:stamp p) (stamp p))
+                    (when (and (not (:acme? p)) (not= (:stamp p) (stamp p)))
                       (try
                         (let [np (load-pair {:cert cert :key key})]
                           (swap! registry assoc i np)
@@ -565,7 +621,8 @@
   (let [readable? (fn [path]
                     (try (.close (java.io.FileInputStream. ^String path)) true
                          (catch Throwable _ false)))
-        bad (vec (distinct (for [{:keys [cert key]} @registry
+        bad (vec (distinct (for [{:keys [cert key acme?]} @registry
+                                 :when (not acme?)
                                  f [cert key]
                                  :when (not (readable? f))]
                              f)))]
@@ -576,6 +633,30 @@
              (catch Throwable _ nil))))
     bad))
 
+(defn install-pair!
+  "Put `pair` (a load-pair map) in the registry as the ACME pair, as of `now`
+  (conn/now-ms): it replaces the existing :acme? pair in place (that context is
+  retired the way reload retires one) or is appended when there is none. Runs
+  under the handle's lock. Answers true, or false after freeing the pair's
+  context when the handle is stopped."
+  [{:keys [registry lock stopped] :as h} pair now]
+  (locking lock
+    (if @stopped
+      (do (free-ctx! (:ctx pair)) false)
+      (let [np (assoc pair :acme? true)
+            i  (first (keep-indexed (fn [i p] (when (:acme? p) i)) @registry))]
+        (if i
+          (let [old (:ctx (nth @registry i))]
+            (swap! registry assoc i np)
+            (retire! h old now))
+          (swap! registry conj np))
+        true))))
+
+(defn serving?
+  "Whether the registry holds a pair, so a handshake can be answered."
+  [{:keys [registry]}]
+  (boolean (seq @registry)))
+
 (defn server
   "Load and validate every pair in `:certs` (before any port is bound) and
   answer the handle plumeria.server keeps:
@@ -583,12 +664,16 @@
    :handshake-ms n :retired :reload-off :stop (fn [])}. `on-error` takes one :on-error
   event (reload failures). A fiber checks the files every :reload-ms until
   :stop, which frees every context. Throws ex-info on an empty `:certs` or a
-  bad pair."
-  [{:keys [certs reload-ms handshake-ms]
+  bad pair. With `:acme` in the first map `:certs` is not needed: the registry
+  starts as the second map's `:pairs` (0 or 1 loaded pairs, marked :acme?) and
+  install-pair! fills it later."
+  [{:keys [certs acme reload-ms handshake-ms]
     :or {reload-ms RELOAD-MS handshake-ms HANDSHAKE-MS}}
-   {:keys [on-error]}]
-  (when (empty? certs) (throw (ex-info "plumeria: :tls needs :certs" {})))
-  (let [reg (registry (load-all certs))
+   {:keys [on-error pairs]}]
+  (when (and (not acme) (empty? certs)) (throw (ex-info "plumeria: :tls needs :certs" {})))
+  (let [reg (registry (if acme
+                        (mapv #(assoc % :acme? true) pairs)
+                        (load-all certs)))
         h   {:registry     reg
              :retired      (atom [])
              :stopped      (atom false)

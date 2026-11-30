@@ -187,6 +187,15 @@
                   (filterv #(= :tls-reload-disabled (:type %)) @evs)))
            (finally (.setReadable (java.io.File. ^String (:key p)) true false) ((:stop h)))))))
 
+(deftest chown-own-file-and-missing-path
+  (let [f (java.io.File/createTempFile "plumeria-chown" ".txt")
+        ids (p/current-ids)]
+    (try
+      (is (nil? (p/chown! (str f) (:uid ids) (:gid ids))))
+      (is (thrown-with-msg? Exception #"plumeria: chown failed"
+            (p/chown! (str f ".missing") (:uid ids) (:gid ids))))
+      (finally (.delete f)))))
+
 (let [{:keys [fail error]} (run-tests 'plumeria.privileges-test)]
   (shutdown-agents)
   (System/exit (if (pos? (+ fail error)) 1 0)))

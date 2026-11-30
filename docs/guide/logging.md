@@ -50,6 +50,25 @@ event map to `:on-error`:
 | `:async-timeout` | an async handler didn't answer within `:async-timeout-ms` |
 | `:websocket-threw` | a websocket listener callback threw |
 | `:tls-handshake-failed`, `:tls-reload-failed`, `:tls-reload-disabled` | see [https.md](https.md) |
+| `:acme-issued` | a certificate was issued and is now serving; has `:domains` and `:not-after` |
+| `:acme-failed` | an order failed and will be retried; has `:step`, `:problem`, `:not-after`, `:retry-in-ms` and sometimes `:hint` |
+| `:acme-no-certificate` | at start, no usable certificate was on disk; has `:reason` |
+
+The ACME events (see [https.md](https.md#automatic-certificates)) carry their
+own fields. `:acme-issued` has `:domains` (a vector of names) and `:not-after`
+(a `java.util.Date`). `:acme-failed` has `:step`, the point in the order that
+failed (`:directory`, `:nonce`, `:account`, `:order`, `:authorization`,
+`:finalize`, `:certificate`, or `:http` and `:unexpected` for a failure
+outside the CA's answers). `:problem` is a map with the CA's `"type"` and
+`"detail"`, or plumeria's own `plumeria:error` and `plumeria:unexpected`
+types. `:not-after` is when the certificate still serving expires, nil when
+there is none, `:retry-in-ms` is the wait before the next attempt, and
+`:hint` appears after an invalid authorization and says to check that each
+name resolves to this host and that port 80 is reachable. `:acme-no-certificate`'s
+`:reason` is `:missing`, `:bad-pair` (the key and certificate don't match) or
+`:expired`. The default hook prints them as one line, for example
+`plumeria: acme-failed authorization: urn:ietf:params:acme:error:connection ..., retry in 900000 ms`.
+No ACME event ever carries a private key.
 
 Events carry `:throwable`, `:request`, `:file`, `:header`, `:remote-addr` or
 `:backoff-ms` as they apply. `:header` is the name only, since a refused value
