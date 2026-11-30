@@ -440,13 +440,19 @@
 
 ;; every value (f) returns is accounted for: answered, or handed to on-late
 (deftest deadline-returned-value-is-never-lost
+  ;; A kill can land between f's (swap! returned inc) and its return, so a
+  ;; value counted as returned may never exist: at most once per kill.
   (with-pool [p 1]
-    (let [returned (atom 0) values (atom 0) late (atom 0)]
+    (let [returned (atom 0) values (atom 0) late (atom 0) kills (atom 0)]
       (dotimes [_ 300]
         (let [r (hp/run-deadline p (fn [] (Thread/sleep 5) (swap! returned inc) :v) 5 (fn [_] (swap! late inc)))]
-          (when-not (= ::hp/timed-out r) (swap! values inc))))
-      (is (wait-until #(= @returned (+ @values @late)) 1000)
-          (str "returned " @returned " values " @values " late " @late)))))
+          (if (= ::hp/timed-out r) (swap! kills inc) (swap! values inc))))
+      (is (wait-until #(<= (- @returned (+ @values @late)) @kills) 1000)
+          (str "returned " @returned " values " @values " late " @late " kills " @kills))
+      (Thread/sleep 100)
+      (is (<= (+ @values @late) @returned) "no value reported twice")
+      (is (<= (- @returned (+ @values @late)) @kills)
+          (str "returned " @returned " values " @values " late " @late " kills " @kills)))))
 
 (deftest queue-wait-not-counted
   (with-pool [p 1]
@@ -467,8 +473,7 @@
       (Thread/sleep 100)
       (is (zero? @throws))
       (is (= 200 (+ @values @kills)))
-      (is (<= @late @kills) "on-late only follows a timeout, and at most once each")
-)))
+      (is (<= @late @kills) "on-late only follows a timeout, and at most once each"))))
 
 (deftest deadline-nil-pool
   (let [me (fib/current-fiber)
