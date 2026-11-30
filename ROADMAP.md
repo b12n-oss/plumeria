@@ -6,12 +6,6 @@ the actor track) because code comments and commit messages cite them.
 
 ## Open
 
-- **`P.5` Keep-alive request cost.** plumeria spends about twice the CPU per
-  keep-alive request that a bare `jolt.socket` loop does, and the extra is in
-  its own request path, not in fibers or carrier contention. The first cuts
-  took it from 139-197 µs to 107-158 µs of server CPU per request, depending on concurrency. What's left is spread
-  over parsing, rendering, the access-log meter and the deadline writer, plus
-  jolt's own socket read and write, which the bare loop pays too.
 - **`F.19` Automatic certificates (ACME).** Obtain and renew Let's Encrypt
   certificates in-process (HTTP-01 on the `:redirect-http` listener), feeding
   the certificate registry, which already swaps pairs at runtime.
@@ -50,4 +44,5 @@ Not planned: HTTP/2 and HTTP/3. A reverse proxy in front covers them.
 | `P.2` | body reads filled in place | `F.16` | cookies and sessions |
 | `P.3` | keep-alive request path, first pass | `F.17` | multipart uploads |
 | `P.4` | TLS handshake cost (no change needed) | `F.18` | access log and stats |
-| `Q.1` | `core.clj` split into server, connection and write | `A.3` | handler pools |
+| `P.5` | keep-alive request path, second pass | `A.3` | handler pools |
+| `Q.1` | `core.clj` split into server, connection and write | | |

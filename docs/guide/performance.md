@@ -26,12 +26,23 @@ mostly measure the host. Read the keep-alive cells for the servers.
 
 The keep-alive gap to the JVM servers isn't fibers. A bare `jolt.socket`
 loop costs about the same server CPU per request with a fiber per connection
-as with a thread per connection, and plumeria spends roughly twice that,
-mostly in its own request path (parsing, rendering, the access-log meter,
-the write deadline). Fewer fiber carriers didn't help. The work to cut it is
-`P.5` in the [roadmap](../../ROADMAP.md), and the keep-alive cells above
-already include its first cuts: plumeria read 27.0k / 26.4k req/s in a quiet
-run on jolt 0.8.24.
+as with a thread per connection, and fewer fiber carriers didn't help.
+
+Two rounds of work (`P.3` and `P.5` in the [roadmap](../../ROADMAP.md)) cut
+plumeria's own request path. On jolt 0.8.32 (2026-11-30, load 7.5-9.4)
+plumeria used 88 µs of server CPU per keep-alive request with one client and
+about 140 µs with ten. A bare loop that reads a head and writes a fixed
+response used 39 and 75-80 µs in the same runs, and undertow used 26-28 µs
+with one client in an earlier run on 0.8.31. When plumeria's steps were stubbed
+out one at a time (on 0.8.31), parsing the head cost about 11 µs and
+rendering the response about 6. Every other step came in under 5 µs, inside
+the run-to-run noise, and the head parser has been cut since.
+
+With one client, plumeria spends about 60 µs more per request than undertow.
+About 12 µs of that is the runtime's socket work, which the bare loop pays
+too. The other ~50 µs is plumeria's request path, spread over many steps of
+a few µs or less each. That code also runs two to three times slower inside
+the server than it does in a tight loop.
 
 ## Other cells
 
