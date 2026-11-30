@@ -39,7 +39,7 @@ or doesn't fit your use, please open an issue.
 
 ## Requirements
 
-- **Jolt 0.8.15 or newer**, tested on 0.8.31. Plain HTTP needs nothing else.
+- **Jolt 0.8.15 or newer**, tested on 0.8.32. Plain HTTP needs nothing else.
 - **OpenSSL 3**, only for HTTPS: Homebrew's `openssl@3` on macOS, or
   `libssl.so.3` on Linux.
 
