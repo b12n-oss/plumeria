@@ -2,7 +2,7 @@
 
 Please don't report a security problem in a public issue. Use GitHub's private
 vulnerability reporting instead:
-[report one here](https://github.com/b12n-oss/plumeria/security/advisories/new).
+[report one here](https://github.com/jlt-commons/plumeria/security/advisories/new).
 Only the maintainers see the report, and the discussion stays private until a
 fix is out.
 

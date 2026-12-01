@@ -47,7 +47,7 @@ or doesn't fit your use, please open an issue.
 
 ## Documentation
 
-The guide is online at **https://b12n-oss.github.io/plumeria/**, and in
+The guide is online at **https://jlt-commons.github.io/plumeria/**, and in
 [docs/guide](docs/guide/README.md). It has a page per feature:
 [getting started](docs/guide/getting-started.md),
 [requests and responses](docs/guide/requests-and-responses.md),
@@ -87,7 +87,7 @@ jolt site:serve  # the guide as a local site (needs jlt-commons/docs-engine)
 
 [Contributing](docs/guide/contributing.md) has the rest, including what a
 pull request needs. Changes written with an LLM's help are welcome on the same
-terms as any other ([AI_POLICY.md](https://github.com/b12n-oss/plumeria/blob/main/AI_POLICY.md)).
+terms as any other ([AI_POLICY.md](https://github.com/jlt-commons/plumeria/blob/main/AI_POLICY.md)).
 
 ## Acknowledgements
 
@@ -124,5 +124,5 @@ Copyright © 2026 Burin Choomnuan
 
 This program and the accompanying materials are made available under the
 terms of the Eclipse Public License 2.0 which is available at
-http://www.eclipse.org/legal/epl-2.0. See [LICENSE](https://github.com/b12n-oss/plumeria/blob/main/LICENSE) and
-[NOTICE](https://github.com/b12n-oss/plumeria/blob/main/NOTICE).
+http://www.eclipse.org/legal/epl-2.0. See [LICENSE](https://github.com/jlt-commons/plumeria/blob/main/LICENSE) and
+[NOTICE](https://github.com/jlt-commons/plumeria/blob/main/NOTICE).
