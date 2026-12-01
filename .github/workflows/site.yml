@@ -53,7 +53,8 @@ jobs:
           out=_site
 
           test -f "$out/index.html"       || { echo "no homepage generated"; exit 1; }
-          test -f "$out/guide/index.html" || { echo "no guide page generated"; exit 1; }
+          test -f "$out/guide/README.html" || { echo "no guide index generated"; exit 1; }
+          test -f "$out/images/logo.svg"  || { echo "the README images were not copied"; exit 1; }
           test -d "$out/css"              || { echo "static assets missing"; exit 1; }
           test -f "$out/404.html"         || { echo "no 404 page generated"; exit 1; }
 
@@ -69,7 +70,7 @@ jobs:
             grep -q 'mermaid.min.js' "$out/guide/$p.html" \
               || { echo "the $p page has diagrams but isn't loading mermaid"; exit 1; }
           done
-          ! grep -q 'mermaid.min.js' "$out/guide/index.html" \
+          ! grep -q 'mermaid.min.js' "$out/guide/README.html" \
             || { echo "a page with no diagram is loading mermaid"; exit 1; }
 
           # Served at b12n-oss.github.io/plumeria/, a root-absolute URL would
@@ -81,6 +82,9 @@ jobs:
           fi
 
           echo "build looks correct: every URL under $BASE_PATH"
+
+      - name: Check the links
+        run: python3 docs/check-links.py _site "$BASE_PATH"
 
       - name: Upload the Pages artifact
         if: github.ref == 'refs/heads/main' && vars.PUBLISH_SITE == 'true'

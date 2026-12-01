@@ -3,7 +3,7 @@
 Bug reports, rough edges and use cases plumeria doesn't cover yet are all
 welcome as issues. Changes written with an LLM's help are welcome on the same
 terms as any other: the person who submits a change owns its quality and
-correctness. [AI_POLICY.md](../../AI_POLICY.md) is the full stance.
+correctness. [AI_POLICY.md](https://github.com/b12n-oss/plumeria/blob/main/AI_POLICY.md) is the full stance.
 
 ## Tasks
 
