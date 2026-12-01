@@ -2,12 +2,13 @@
 
 <h1 align="center">Plumeria</h1>
 
-A keep-alive HTTP/1.1 server for Clojure on [Jolt](https://github.com/jolt-lang/jolt),
-the Clojure runtime on Chez Scheme. Every connection gets its own Jolt fiber
-and makes plain blocking-style socket calls. The sockets underneath are
-non-blocking, so when a read or write would block, Jolt parks the fiber and
-picks it up again once the socket is ready. You write straight-line code and
-the server never ties up an OS thread per connection.
+Plumeria is a keep-alive HTTP/1.1 server for Clojure on
+[Jolt](https://github.com/jolt-lang/jolt), the Clojure runtime built on Chez
+Scheme. Each connection runs on its own Jolt fiber and makes ordinary blocking
+socket calls. The sockets underneath are non-blocking, though: when a read or
+write would have to wait, Jolt parks the fiber and wakes it once the socket is
+ready. Your handlers stay plain, straight-line code, and no OS thread sits
+blocked for each open connection.
 
 ```clojure
 (require '[plumeria.core :as http])
