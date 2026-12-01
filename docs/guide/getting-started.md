@@ -23,8 +23,8 @@ plumeria needs.
 There are no releases yet, so depend on a commit:
 
 ```clojure
-{:deps {io.github.b12n-oss/plumeria {:git/url "https://github.com/b12n-oss/plumeria"
-                                    :git/sha "<commit>"}}}
+{:deps {io.github.jlt-commons/plumeria {:git/url "https://github.com/jlt-commons/plumeria"
+                                        :git/sha "<commit>"}}}
 ```
 
 Options, defaults and namespaces may still change between commits, so pin

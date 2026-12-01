@@ -73,7 +73,7 @@ jobs:
           ! grep -q 'mermaid.min.js' "$out/guide/README.html" \
             || { echo "a page with no diagram is loading mermaid"; exit 1; }
 
-          # Served at b12n-oss.github.io/plumeria/, a root-absolute URL would
+          # Served at jlt-commons.github.io/plumeria/, a root-absolute URL would
           # load the organization site's file instead of this project's.
           if grep -ohE '(href|src)="/[^"]*"' "$out"/*.html "$out"/guide/*.html \
                | grep -vE "=\"$BASE_PATH/"; then
