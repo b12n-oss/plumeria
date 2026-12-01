@@ -1,16 +1,9 @@
 name: CI
 
 # ---------------------------------------------------------------------------
-# Manual only while the repo is private: run it from the Actions tab or with
-# `gh workflow run ci.yml` (optionally `-f jolt-version=0.8.x`). Private repos
-# pay for runner minutes, and macOS minutes cost about 10x Linux ones, so
-# test locally (`jolt test`, `jolt smoke`, `jolt emfile-check`) and run this when
-# it's worth it. When the repo goes public, restore the automatic triggers:
-#
-#   pull_request:
-#     branches: [main]
-#   push:
-#     branches: [main]
+# Runs on every push to main and every pull request against it. Start it by
+# hand from the Actions tab or with `gh workflow run ci.yml` to try another
+# jolt (`-f jolt-version=0.8.x`).
 #
 # Two runners on purpose: jolt.io-poller parks fibers on kqueue on macOS and
 # on epoll on Linux, so the wire tests (keepalive, framing, stream, sse,
@@ -18,6 +11,10 @@ name: CI
 # ---------------------------------------------------------------------------
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       jolt-version:
