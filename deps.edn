@@ -40,6 +40,10 @@
                                                :deps/root "ring-core"}
                                ring/ring-codec {:git/url "https://github.com/ring-clojure/ring-codec"
                                                 :git/sha "1b2bdf11bcd057720141124e5f33c6f3e2a46790"}
+                               ;; plumeria.ensemble's supervisors and gen_servers:
+                               ;; opt-in for apps, an app that uses it adds it
+                               io.github.jlt-commons/ensemble {:git/url "https://github.com/jlt-commons/ensemble"
+                                                               :git/sha "b3accee747667f79396c6fa7f8115adfbcd37b69"}
                                ;; java.util.Locale for ring's cookies and sessions
                                io.github.jolt-lang/time {:git/url "https://github.com/jolt-lang/time.git"
                                                          :git/tag "v0.0.19" :git/sha "5104b050e331ff4fadd7488c958bf121ca5c91d9"}}}
@@ -59,7 +63,7 @@
     (def jolt-bin (or (System/getenv "JOLT") (some-> (fs/which "jolt") str) "jolt"))
     (def project-dir (str (fs/cwd)))
     (def port "18090")
-    (def test-nses ["socket" "parse" "parse-equiv" "request" "response" "response-equiv" "conn" "conn-equiv" "json" "router" "proxy" "keepalive" "framing" "reject" "chunked" "stream-body" "stream" "body" "sse" "lifecycle" "error" "gzip" "file" "files" "static" "tls" "csr" "acme-http" "acme-proto" "acme-store" "acme-flow" "acme" "https" "privileges" "websocket" "async" "handler-pool" "handler-pool-stall" "handler-deadline" "handler-deadline-stall" "multipart" "log" "ring-compat"])
+    (def test-nses ["socket" "parse" "parse-equiv" "request" "response" "response-equiv" "conn" "conn-equiv" "json" "router" "proxy" "keepalive" "framing" "reject" "chunked" "stream-body" "stream" "body" "sse" "lifecycle" "error" "gzip" "file" "files" "static" "tls" "csr" "acme-http" "acme-proto" "acme-store" "acme-flow" "acme" "https" "privileges" "websocket" "async" "handler-pool" "handler-pool-stall" "handler-deadline" "handler-deadline-stall" "multipart" "log" "ensemble" "ring-compat"])
     (defn test-path [ns]
       (str project-dir "/test/plumeria/" (str/replace ns "-" "_") "_test.clj"))
     (def jolt-env {"JOLT_PWD" project-dir "JOLT_QUIET" "1"})
@@ -72,7 +76,7 @@
     ;; clojure.test with a run-and-exit tail, so a failure is a non-zero exit.
     ;; these need the :test alias: ring-core, and jolt-lang/multipart (an opt-in
     ;; dependency for apps), both fetched over the network
-    (def test-alias-nses #{"ring-compat" "multipart" "acme-proto" "acme-store" "acme-flow" "acme"})
+    (def test-alias-nses #{"ring-compat" "multipart" "acme-proto" "acme-store" "acme-flow" "acme" "ensemble"})
     (defn run-test [ns]
       (println (str "-- " ns "_test --"))
       (let [{:keys [exit]} (apply shell {:extra-env jolt-env :continue true}

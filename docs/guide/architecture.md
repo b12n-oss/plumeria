@@ -22,6 +22,7 @@ flowchart TD
     tls["plumeria.tls<br/>OpenSSL 3 over memory BIOs (only with :tls)"]
     websocket["plumeria.websocket<br/>RFC 6455 (loaded on the first upgrade)"]
     mw["middleware: router, gzip, static, files,<br/>https, multipart, log, json"]
+    ens["plumeria.ensemble<br/>run-server in a gen_server, worker pools<br/>(opt-in: needs jlt-commons/ensemble)"]
 
     socket --> conn --> connection
     parse --> proxy --> connection
@@ -30,6 +31,7 @@ flowchart TD
     socket --> tls -.-> connection
     conn --> websocket -.-> connection
     mw -.->|wraps the handler| core
+    core -.->|run-server| ens
 ```
 
 Only `socket` touches `java.net`. `conn` turns the stream of reads into one
