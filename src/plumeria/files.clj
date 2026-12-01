@@ -269,5 +269,5 @@
     (fn ([req] (post req (handler req)))
         ([req respond raise]
          (handler req
-                  (fn [resp] (response/respond-with #(post req resp) respond raise))
+                  (fn [resp] (#'response/respond-with #(post req resp) respond raise))
                   raise)))))

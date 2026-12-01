@@ -284,7 +284,7 @@
   [data]
   (if (bytes? data) data (.getBytes (str data) "UTF-8")))
 
-(defn respond-with
+(defn- respond-with
   "Call RESPOND with the value of (f), or RAISE with what f throws. RESPOND
   runs outside the try, so an error it throws is not sent to RAISE."
   [f respond raise]

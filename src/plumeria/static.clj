@@ -479,5 +479,5 @@
          (if-let [r (try (served req (lookup req)) (catch Throwable e (raise e) ::raised))]
            (when-not (= r ::raised) (respond r))
            (handler req
-                    (fn [resp] (response/respond-with #(fallback req resp) respond raise))
+                    (fn [resp] (#'response/respond-with #(fallback req resp) respond raise))
                     raise)))))))
