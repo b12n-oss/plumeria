@@ -30,7 +30,8 @@ responses and Server-Sent Events, chunked and streamed request bodies, async
 handlers, handler pools for code that blocks in C, WebSocket, multipart
 uploads, gzip, static files with caching and ranges, an access log, and HTTPS
 with SNI, certificate reload and automatic Let's Encrypt certificates. It can
-also bind 443 as root and then drop to another user before it serves anything.
+also bind 443 as root and then drop to another user before it serves anything,
+and it can run under an ensemble supervisor with a pool of stateful workers.
 
 **Status: early, and changing.** There are no releases yet, and options,
 defaults and namespaces may still change between commits, so pin a commit if
@@ -50,7 +51,8 @@ The [guide](docs/guide/index.md) has a page per feature:
 [requests and responses](docs/guide/requests-and-responses.md),
 [limits and timeouts](docs/guide/limits-and-timeouts.md),
 [HTTPS](docs/guide/https.md), [WebSocket](docs/guide/websocket.md),
-[static files](docs/guide/static-files.md) and the rest, plus the
+[static files](docs/guide/static-files.md),
+[supervision with ensemble](docs/guide/ensemble.md) and the rest, plus the
 [architecture](docs/guide/architecture.md) for anyone reading the code.
 HTTP/2 and HTTP/3 aren't planned: a reverse proxy in front covers them.
 

@@ -26,6 +26,8 @@ So there's no OS thread per connection, and nothing holds a carrier thread.
 - [WebSocket](websocket.md)
 - [HTTPS](https.md), including automatic Let's Encrypt certificates and running on 443 and dropping root
 - [Access log, stats and errors](logging.md)
+- [Supervision with ensemble](ensemble.md): a server in a supervision tree,
+  and a pool of stateful workers for handlers
 
 ## Under the hood
 
