@@ -98,6 +98,19 @@
     (is (some? e))
     (is (str/includes? (messages e) "plumeria: :handler-ms") (messages e))))
 
+(deftest one-spec-can-start-two-children
+  (let [spec (ens/server-spec hello {:port 0})
+        t1 (sup/start {:strategy :one-for-one} [spec])
+        t2 (sup/start {:strategy :one-for-one} [spec])
+        port-of #(:port (ens/server-handle (sup/child % ::ens/server)))
+        p1 (port-of t1) p2 (port-of t2)]
+    (try
+      (is (= "hello" (body (get! p1 "/"))) "starting the second didn't stop the first")
+      (is (= "hello" (body (get! p2 "/"))))
+      (finally (sup/stop! t1) (sup/stop! t2)))
+    (is (refused? p1))
+    (is (refused? p2))))
+
 (deftest server-spec-defaults-and-overrides
   (let [s (ens/server-spec hello {:port 0})]
     (is (= ::ens/server (:id s)))
@@ -134,11 +147,13 @@
   (with-pool [p {:name ::rr :size 3 :worker ->Counter}]
     (is (= [0 1 2 0 1 2] (repeatedly 6 #(ens/pool-call! p :whoami))))))
 
-(defrecord Sleepy [i]
+(defrecord Gated [i entered gate]
   gs/Server
   (init [_] [:ok nil])
   (handle-call [_ req _from st]
-    (when (= :slow req) (Thread/sleep 500))
+    (when (= :block req)
+      (deliver (entered i) true)
+      @gate)
     [:reply i st])
   (handle-cast [_ _ st] [:noreply st])
   (handle-info [_ _ st] [:noreply st])
@@ -147,12 +162,14 @@
   (terminate [_ _ _] nil))
 
 (deftest calls-avoid-a-busy-worker
-  (with-pool [p {:name ::busy :size 3 :worker ->Sleepy}]
-    (let [slow (future (ens/pool-call! p :slow))]
-      (Thread/sleep 50)
-      (is (not-any? zero? (repeatedly 6 #(ens/pool-call! p :fast)))
-          "worker 0 is busy with the slow call, so the others take the rest")
-      (is (= 0 @slow)))))
+  (let [entered (vec (repeatedly 3 promise)) gate (promise)]
+    (with-pool [p {:name ::busy :size 3 :worker #(->Gated % entered gate)}]
+      (let [blocked (future (ens/pool-call! p :block))]
+        (is (deref (entered 0) 2000 false) "the first call takes worker 0 and holds it")
+        (is (not-any? zero? (repeatedly 6 #(ens/pool-call! p :who)))
+            "worker 0 is busy, so the others take the rest")
+        (deliver gate true)
+        (is (= 0 (deref blocked 3000 :hung)))))))
 
 (deftest pool-cast-reaches-the-workers
   (with-pool [p {:name ::cast :size 2 :worker ->Counter}]
@@ -183,6 +200,22 @@
     (sup/terminate-child! ::none 1)
     (let [e (try (ens/pool-call! p :count) nil (catch clojure.lang.ExceptionInfo e e))]
       (is (= :noproc (:reason (ex-data e)))))))
+
+(deftest a-call-waits-for-a-live-worker-when-the-rest-are-down
+  ;; worker 0 down, workers 1 and 2 busy: the call must queue on a live
+  ;; worker, not retry the dead one until it gives up with :noproc
+  (let [entered (vec (repeatedly 3 promise)) gate (promise)]
+    (with-pool [p {:name ::gated :size 3 :worker #(->Gated % entered gate)}]
+      (sup/terminate-child! ::gated 0)
+      (let [busy (doall (repeatedly 2 #(future (ens/pool-call! p :block))))]
+        (is (deref (entered 1) 2000 false))
+        (is (deref (entered 2) 2000 false))
+        (let [third (future (try (ens/pool-call! p :who)
+                                 (catch Exception e [:threw (:reason (ex-data e))])))]
+          (Thread/sleep 100)
+          (deliver gate true)
+          (is (#{1 2} (deref third 3000 :hung)))
+          (is (= #{1 2} (set (map #(deref % 3000 :hung) busy)))))))))
 
 (deftest pool-options-are-checked
   (doseq [bad [{:size 2 :worker ->Counter}

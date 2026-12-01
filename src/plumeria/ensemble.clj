@@ -10,6 +10,7 @@
   (:require [ensemble.actor :as act]
             [ensemble.gen-server :as gs]
             [ensemble.supervisor :as sup]
+            [jolt.fibers :as fib]
             [plumeria.core :as http]))
 
 ;; ---- a server as a supervisor's child --------------------------------------
@@ -21,19 +22,52 @@
   [h drain-ms]
   (try ((:stop h) drain-ms) (catch Throwable _ nil)))
 
-(defrecord ^:private Server [handler opts last-handle]
+(defn- stop-orphans!
+  "Stop every server in `servers` (owner actor -> handle) whose owner is no
+  longer alive, and drop it: a child killed with :kill never ran terminate,
+  so its listener is still open and its restart couldn't bind the same port.
+  Answers how many it stopped."
+  [servers]
+  (count (for [[owner h] @servers :when (not (act/alive? owner))]
+           (do (stop-handle! h 0) (swap! servers dissoc owner)))))
+
+(defn- bind-error? [e]
+  (some #(instance? java.net.BindException %) (take-while some? (iterate ex-cause e))))
+
+(defn- try-run-server
+  "run-server, or nil when its bind failed and there is time left before `end`."
+  [handler opts end]
+  (try (http/run-server handler opts)
+       (catch Throwable e
+         (when-not (and (bind-error? e) (< (System/currentTimeMillis) end)) (throw e)))))
+
+(defn- run-server-retrying
+  "run-server, retrying a bind that fails for up to `ms`. plumeria's stop can
+  answer a moment before the OS frees the port (5 of 300 immediate rebinds
+  failed), so a restart that just closed its predecessor's listener retries."
+  [handler opts ms]
+  (let [end (+ (System/currentTimeMillis) ms)]
+    (loop []
+      (or (try-run-server handler opts end)
+          (do (Thread/sleep 20) (recur))))))
+
+(defrecord ^:private Server [handler opts servers]
   gs/Server
   (init [_]
-    ;; A child killed with :kill never ran terminate, so its listener is still
-    ;; open; close it first or the restart can't bind the same port.
-    (when-let [h @last-handle] (stop-handle! h 0) (reset! last-handle nil))
+    (let [closed (stop-orphans! servers)]
     ;; Every fiber the server spawns would inherit this actor's identity
     ;; (ensemble keeps it in a dynamic var, and fibers convey bindings), so a
     ;; handler's gen-server/call! would wait on this server's mailbox and time
-    ;; out. The server starts outside any actor.
-    (let [h (binding [act/*actor* nil] (http/run-server handler opts))]
-      (reset! last-handle h)
-      [:ok h]))
+    ;; out. The server starts outside any actor. Masked, so a kill can't land
+    ;; between the bind and the record that lets a restart close it.
+    (fib/masked
+     (fn []
+       (let [h (binding [act/*actor* nil]
+                 (if (pos? closed)
+                   (run-server-retrying handler opts 2000)
+                   (http/run-server handler opts)))]
+         (swap! servers assoc (act/self) h)
+         [:ok h])))))
   (handle-call [_ req _from h]
     (case req
       ::handle [:reply h h]
@@ -44,7 +78,7 @@
   (handle-continue [_ _ h] [:noreply h])
   (terminate [_ _reason h]
     (stop-handle! h (get opts :drain-ms http/DRAIN-MS))
-    (reset! last-handle nil)))
+    (swap! servers dissoc (act/self))))
 
 (defn server-spec
   "A child spec for an ensemble supervisor that runs (run-server handler
@@ -58,16 +92,18 @@
   The child starts once the server has bound (a bad option fails the start
   with run-server's message). Stopping it runs the draining stop, so requests
   in flight finish within :drain-ms. A child killed outright leaves its
-  listener open until the restart, which closes it before binding again."
+  listener open until the next child from this spec starts, which closes it
+  before binding. One spec may start several children (two trees, or a
+  :simple-one-for-one template); each runs a server of its own."
   [handler opts]
   (let [server-opts (apply dissoc opts spec-keys)
         drain (get opts :drain-ms http/DRAIN-MS)
-        last-handle (atom nil)]
+        servers (atom {})]
     {:id       (get opts :id ::server)
-     :start    #(gs/start-link (->Server handler server-opts last-handle)
+     :start    #(gs/start-link (->Server handler server-opts servers)
                                (cond-> {:trap true} (:name opts) (assoc :name (:name opts))))
      :restart  (get opts :restart :permanent)
-     :shutdown (get opts :shutdown (+ drain 5000))
+     :shutdown (get opts :shutdown (+ (if (nat-int? drain) drain http/DRAIN-MS) 5000))
      :type     :worker}))
 
 (defn server-handle
@@ -134,12 +170,12 @@
   (sup/stop! name))
 
 (defn- pick!
-  "Claim the worker with the fewest calls in flight, ties going round-robin
-  from the last pick. Answers its index."
-  [{:keys [state size]}]
+  "Claim the worker with the fewest calls in flight among those not in
+  `tried`, ties going round-robin from the last pick. Answers its index."
+  [{:keys [state size]} tried]
   (let [st (swap! state
                   (fn [{:keys [next busy] :as st}]
-                    (let [order (map #(mod (+ next %) size) (range size))
+                    (let [order (remove tried (map #(mod (+ next %) size) (range size)))
                           i (apply min-key busy (reverse order))]
                       (assoc st :next (mod (inc i) size) :picked i
                              :busy (update busy i inc)))))]
@@ -157,21 +193,28 @@
   slow call doesn't hold up others while a worker is free. A worker that
   isn't running (mid-restart) is skipped for the next one; when none is,
   the last failure is thrown. Any other failure (the timeout, the worker
-  dying on this call) is thrown as gen-server/call! throws it."
+  dying on this call) is thrown as gen-server/call! throws it. A call given
+  up on (a timeout, or the calling handler killed) stops counting at once,
+  although the worker may still be running it."
   ([pool request] (pool-call! pool request gs/*call-timeout*))
   ([{:keys [size workers] :as pool} request timeout-ms]
-   (loop [tries 1]
-     (let [i (pick! pool)
-           r (try [:ok (gs/call! (workers i) request timeout-ms)]
-                  (catch clojure.lang.ExceptionInfo e
-                    (if (and (noproc? e) (< tries size)) [:skip e] (throw e)))
-                  (finally (release! pool i)))]
-       (if (= :ok (first r)) (second r) (recur (inc tries)))))))
+   (loop [tried #{}]
+     ;; masked: a kill (such as :handler-ms) can't land between the claim and
+     ;; the try that releases it, which would leave the count one too high
+     (let [r (fib/masked
+              (fn []
+                (let [i (pick! pool tried)]
+                  (try [:ok (fib/unmasked #(gs/call! (workers i) request timeout-ms))]
+                       (catch clojure.lang.ExceptionInfo e
+                         (if (and (noproc? e) (< (inc (count tried)) size)) [:skip i] (throw e)))
+                       (finally (release! pool i))))))]
+       (if (= :ok (first r)) (second r) (recur (conj tried (second r))))))))
 
 (defn pool-cast!
   "Send `request` to a worker of `pool` as gen-server/cast!, round-robin (a
   cast has no reply, so nothing is counted in flight). A worker that isn't
-  running is skipped. Answers nil."
+  running is skipped; when none is, the cast is dropped, as gen-server/cast!
+  drops one to a name nobody holds. Answers nil."
   [{:keys [size workers state]} request]
   (loop [tries 1]
     (let [i (:picked (swap! state (fn [{:keys [next] :as st}]

@@ -23,7 +23,7 @@ ensemble isn't a dependency of plumeria. An app that requires
 ```mermaid
 flowchart TD
     app["your app's supervisor<br/>:rest-for-one"]
-    pool["pool supervisor<br/>(pool-spec visits), :one-for-one"]
+    pool["pool supervisor<br/>(pool-spec db), :one-for-one"]
     w0["worker 0<br/>gen_server, its own state"]
     w1["worker 1"]
     w2["worker 2"]
@@ -92,8 +92,11 @@ sequenceDiagram
     G-->>S: exited
 ```
 
-The default `:shutdown` gives the drain 5 seconds of slack. A shorter one lets
-the supervisor kill the child mid-drain.
+The default `:shutdown` gives the drain 5 seconds of slack, for the stop's own
+steps after it (a redirect listener, TLS contexts, the ACME task). A shorter
+one lets the supervisor kill the child mid-stop, and whatever the stop hadn't
+closed yet (connections, the disk pool) stays open until another child from
+the same spec starts.
 
 `(server-handle :app/web)` answers the map run-server answered (`:port`,
 `:host`, `:stop` and the rest). It's how a test reads the port when `:port`
@@ -109,6 +112,10 @@ var and Jolt's fibers inherit bindings, so without this, every connection
 fiber would think it was the server child, and a handler's
 `gen-server/call!` would wait on the child's mailbox and time out. The child
 starts plumeria with that binding cleared.
+
+One spec can start several children, in two trees or as a
+`:simple-one-for-one` template. Each runs a server of its own, and a new child
+closes only the servers whose child is dead.
 
 ## The worker pool
 
@@ -158,7 +165,8 @@ sequenceDiagram
 ```
 
 `(pool-cast! db request)` sends without waiting, in turn, since a cast has no
-reply to count.
+reply to count. It skips a worker that isn't running, and when none is, the
+cast is dropped, as ensemble drops a cast to a name nobody holds.
 
 When a worker crashes, the pool's supervisor restarts that worker alone, with
 fresh state from `:worker`; the others keep theirs:
@@ -176,8 +184,10 @@ sequenceDiagram
 ```
 
 The call that crashed the worker throws. A call that finds a worker not
-running at all, between its exit and its restart, skips to the next one; only
-when every worker is down does it throw, with `:reason :noproc`. A timeout
+running at all, between its exit and its restart, skips to the next one and
+never tries the same worker twice; when every live worker is busy it queues on
+one of them, and only when every worker is down does it throw, with
+`:reason :noproc`. A timeout
 throws as `gen-server/call!` does (`:reason :timeout`), and the handler
 decides what to answer: uncaught, plumeria answers `500` and reports
 `:handler-threw`.
