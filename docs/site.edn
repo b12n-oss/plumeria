@@ -1,0 +1,8 @@
+;; The documentation site, built by jlt-commons/docs-engine
+;; (https://github.com/jlt-commons/docs-engine) from docs/guide/*.md.
+;; Preview it with `jolt site:serve`. Pages is off; .github/workflows/site.yml
+;; only checks that it builds.
+{;; every URL the engine emits starts with this
+ :base-path   "/plumeria"
+ :title       "plumeria"
+ :description "A keep-alive HTTP/1.1 server for Clojure on Jolt, one fiber per connection."}

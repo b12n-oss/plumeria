@@ -67,6 +67,29 @@
     (defn test-path [ns]
       (str project-dir "/test/plumeria/" (str/replace ns "-" "_") "_test.clj"))
     (def jolt-env {"JOLT_PWD" project-dir "JOLT_QUIET" "1"})
+    ;; The docs site is built by jlt-commons/docs-engine from its own checkout:
+    ;; $JLT_DOCS_ENGINE when set (refused if it isn't one), else
+    ;; ~/dev/jlt-commons/docs-engine, else a sibling ../docs-engine.
+    (defn- engine-checkout? [d] (fs/exists? (fs/file d "src" "site" "core.clj")))
+    (defn docs-engine-dir []
+      (if-let [d (not-empty (System/getenv "JLT_DOCS_ENGINE"))]
+        (if (engine-checkout? d)
+          d
+          (do (println (str "$JLT_DOCS_ENGINE is " d ", which isn't a docs-engine checkout."))
+              (System/exit 1)))
+        (->> [(str (System/getProperty "user.home") "/dev/jlt-commons/docs-engine") "../docs-engine"]
+             (filter engine-checkout?)
+             first)))
+    ;; `jolt run build|serve|clean <project>` in the engine; bare `jolt build`
+    ;; is jolt's own native build.
+    (defn site-task [task & args]
+      (if-let [engine (docs-engine-dir)]
+        (let [{:keys [exit]} (apply shell {:dir (str engine) :continue true}
+                                    jolt-bin "run" task project-dir (remove nil? args))]
+          (when-not (zero? exit) (System/exit exit)))
+        (do (println "The docs engine isn't checked out at $JLT_DOCS_ENGINE, ~/dev/jlt-commons/docs-engine or ../docs-engine:")
+            (println "  git clone https://github.com/jlt-commons/docs-engine ~/dev/jlt-commons/docs-engine")
+            (System/exit 1))))
     (defn check-jolt! []
       (when-not (or (fs/exists? jolt-bin) (fs/which jolt-bin))
         (println "✗ jolt not found:" jolt-bin)
@@ -294,6 +317,20 @@
    :task (do (check-jolt!)
              (shell {:extra-env {"JOLT_PWD" project-dir}} jolt-bin "repl"))}
 
+  ;; ─────────────────────────────── Docs ────────────────────────────────────
+
+  site:build
+  {:doc "Build the docs site (docs/guide, docs/site.edn) into _site/ with jlt-commons/docs-engine"
+   :task (site-task "build")}
+
+  site:serve
+  {:doc "Build the docs site and serve it locally under /plumeria/ (site:serve [port], default 3000)"
+   :task (site-task "serve" (first *command-line-args*))}
+
+  site:clean
+  {:doc "Delete the _site/ build output"
+   :task (site-task "clean")}
+
   ;; ─────────────────────────────── Info ────────────────────────────────────
 
   info
@@ -305,6 +342,7 @@
                        ["Test"       ["test"]]
                        ["HTTP"       ["smoke" "leak-check" "emfile-check" "drop-check" "acme-check" "bench" "bench-micro" "serve"]]
                        ["Quality"    ["metrics" "metrics:edn" "metrics:json" "metrics:html"]]
+                       ["Docs"       ["site:build" "site:serve" "site:clean"]]
                        ["Dev"        ["eval" "repl"]]
                        ["Info"       ["info"]]]]
            (doseq [[title names] groups]

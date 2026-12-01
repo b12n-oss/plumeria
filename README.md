@@ -80,6 +80,7 @@ jolt doctor    # is this jolt new enough?
 jolt test      # the test suite
 jolt smoke     # end-to-end check with curl
 jolt info      # every task, grouped
+jolt site:serve  # the guide as a local site (needs jlt-commons/docs-engine)
 ```
 
 [Contributing](docs/guide/contributing.md) has the rest, including what a

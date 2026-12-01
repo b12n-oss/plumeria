@@ -1,0 +1,103 @@
+name: Site
+
+# Builds docs/guide/*.md into a site with jlt-commons/docs-engine and checks
+# the result. This repo owns the content and docs/site.edn; the engine owns
+# the rendering, pinned to a tag so a change there can't break these docs
+# until someone moves the pin.
+#
+# Manual only while the repo is private (private repos pay for runner
+# minutes); `jolt site:build` checks the same thing locally. When the repo
+# goes public, add `push: {branches: [main]}` and `pull_request:` here.
+#
+# PUBLISHING IS OFF. The deploy job runs only when the PUBLISH_SITE repository
+# variable is "true" and GitHub Pages is enabled; neither is set.
+
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOCS_ENGINE_REF: v0.4.8
+  JOLT_VERSION: "0.8.32"
+  BASE_PATH: /plumeria
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Check out the docs engine
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: jlt-commons/docs-engine
+          ref: ${{ env.DOCS_ENGINE_REF }}
+          path: .docs-engine
+
+      - uses: jlt-commons/setup-jolt@v1
+        with:
+          version: ${{ env.JOLT_VERSION }}
+
+      - name: Build
+        working-directory: .docs-engine
+        run: jolt run build "$GITHUB_WORKSPACE"
+
+      # Each check names the symptom a reader would otherwise find on a page.
+      - name: Check the build
+        run: |
+          set -euo pipefail
+          out=_site
+
+          test -f "$out/index.html"       || { echo "no homepage generated"; exit 1; }
+          test -f "$out/guide/index.html" || { echo "no guide page generated"; exit 1; }
+          test -d "$out/css"              || { echo "static assets missing"; exit 1; }
+          test -f "$out/404.html"         || { echo "no 404 page generated"; exit 1; }
+
+          ! grep -rq '{{site-base}}' "$out" \
+            || { echo "unrendered template variable"; exit 1; }
+
+          # The diagrams are on the architecture and ensemble pages. A diagram
+          # page that drops the bundle shows raw diagram source; a page with
+          # none that loads it costs every reader a large download.
+          for p in architecture ensemble; do
+            grep -q 'pre class="mermaid"' "$out/guide/$p.html" \
+              || { echo "the $p diagrams are missing"; exit 1; }
+            grep -q 'mermaid.min.js' "$out/guide/$p.html" \
+              || { echo "the $p page has diagrams but isn't loading mermaid"; exit 1; }
+          done
+          ! grep -q 'mermaid.min.js' "$out/guide/index.html" \
+            || { echo "a page with no diagram is loading mermaid"; exit 1; }
+
+          # Served at b12n-oss.github.io/plumeria/, a root-absolute URL would
+          # load the organization site's file instead of this project's.
+          if grep -ohE '(href|src)="/[^"]*"' "$out"/*.html "$out"/guide/*.html \
+               | grep -vE "=\"$BASE_PATH/"; then
+            echo "the URLs above escape $BASE_PATH"
+            exit 1
+          fi
+
+          echo "build looks correct: every URL under $BASE_PATH"
+
+      - name: Upload the Pages artifact
+        if: github.ref == 'refs/heads/main' && vars.PUBLISH_SITE == 'true'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    # Off until the PUBLISH_SITE repository variable is "true" and GitHub Pages
+    # is enabled on this repo. Neither is the case today, on purpose.
+    if: github.ref == 'refs/heads/main' && vars.PUBLISH_SITE == 'true'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
