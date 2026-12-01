@@ -1,0 +1,76 @@
+name: Bug report
+description: plumeria answers a request wrongly, drops a connection, leaks, or fails outright.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The most useful report has a handler and the exact request that shows the problem, such as a curl command or the raw bytes. A security problem goes through private reporting instead (see SECURITY.md), not an issue.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you sent, what plumeria answered (or did), and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest handler and options, and the request.
+      placeholder: |
+        (http/run-server (fn [req] {:status 200 :body "hi"}) {:port 18090})
+        curl -v http://127.0.0.1:18090/ ...
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The response or curl -v output, and anything plumeria printed (the :on-error lines go to stderr).
+      render: text
+  - type: input
+    id: plumeria-version
+    attributes:
+      label: plumeria commit
+      description: There's no release yet, so give the commit. In a checkout, git rev-parse --short HEAD; as a dependency, the :git/sha in your deps.edn.
+    validations:
+      required: true
+  - type: input
+    id: jolt-version
+    attributes:
+      label: jolt version
+      description: The output of jolt --version.
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - macOS arm64
+        - macOS x86_64
+        - Linux arm64
+        - Linux x86_64
+        - Other (say which above)
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Your best guess; it's fine to leave it at the default.
+      options:
+        - Not sure
+        - Request parsing and framing
+        - Keep-alive, timeouts and limits
+        - Responses, streaming and SSE
+        - Request bodies (chunked, streamed, multipart)
+        - Async handlers, handler pools, handler deadlines
+        - HTTPS, certificates, ACME
+        - WebSocket
+        - Static files and gzip
+        - Routing
+        - Running under ensemble
+        - Speed or memory
+        - Docs
