@@ -445,5 +445,5 @@
          ([req respond raise]
           (let [[req' post] (prepare req)]
             (handler req'
-                     (fn [resp] (response/respond-with #(post resp) respond raise))
+                     (fn [resp] (#'response/respond-with #(post resp) respond raise))
                      raise))))))))

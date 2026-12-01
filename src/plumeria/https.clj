@@ -66,7 +66,7 @@
     (fn ([req] (answer req))
         ([req respond raise]
          ;; serving? and retry-after-s are caller code: a throw goes to raise
-         (response/respond-with #(answer req) respond raise)))))
+         (#'response/respond-with #(answer req) respond raise)))))
 
 (defn- has-header? [headers ^String name]
   (some #(.equalsIgnoreCase name (str (if (keyword? %) (clojure.core/name %) %))) (keys headers)))
@@ -90,5 +90,5 @@
        (fn ([req] (add req (handler req)))
            ([req respond raise]
             (handler req
-                     (fn [resp] (response/respond-with #(add req resp) respond raise))
+                     (fn [resp] (#'response/respond-with #(add req resp) respond raise))
                      raise)))))))
