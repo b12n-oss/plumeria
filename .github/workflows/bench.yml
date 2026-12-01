@@ -1,0 +1,73 @@
+# Keep-alive throughput of two commits on one runner: each side's plumeria
+# serves benchmark's bench server (the head's copy on both) and `ab -k` hits
+# /plaintext, rounds alternating which side goes first (benchmark/compare.sh).
+# A hosted runner's absolute numbers move from job to job; what one job shows
+# is the difference between its two sides. The table goes on the run's summary
+# page.
+#
+# By hand only:
+#   gh workflow run bench -f base=<ref> [-f head=main] [-f rounds=5] [-f n=20000]
+
+name: bench
+
+"on":
+  workflow_dispatch:
+    inputs:
+      base:
+        description: the commit, branch or tag to compare against
+        required: true
+      head:
+        description: the commit, branch or tag to measure
+        default: main
+      rounds:
+        description: rounds per concurrency, alternating which side runs first
+        default: "5"
+      n:
+        description: requests per ab run
+        default: "20000"
+      concurrency:
+        description: space-separated ab concurrency levels
+        default: "1 10"
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # the whole history, then head and base as worktrees of it, so a short
+      # commit, a branch or a tag all resolve
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: repo
+          fetch-depth: 0
+      - name: check out head and base
+        env:
+          HEAD_REF: ${{ inputs.head }}
+          BASE_REF: ${{ inputs.base }}
+        run: |
+          git -C repo fetch --tags origin
+          for side in head base; do
+            if [ $side = head ]; then ref=$HEAD_REF; else ref=$BASE_REF; fi
+            git -C repo rev-parse --verify -q "origin/$ref^{commit}" > /dev/null && ref="origin/$ref"
+            git -C repo worktree add --detach "$PWD/$side" "$ref"
+            echo "$side: $(git -C $side log --oneline -1)"
+          done
+      - uses: jlt-commons/setup-jolt@v1
+        with:
+          version: "0.8.32"
+      - name: install ab
+        run: sudo apt-get update -q && sudo apt-get install -y -q apache2-utils
+      - name: compare
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+          N: ${{ inputs.n }}
+          CONCURRENCY: ${{ inputs.concurrency }}
+        run: |
+          {
+            echo "## Keep-alive: $(git -C base rev-parse --short HEAD) (base, ${{ inputs.base }}) vs $(git -C head rev-parse --short HEAD) (head, ${{ inputs.head }})"
+            echo
+            bash head/benchmark/compare.sh base head
+          } | tee -a "$GITHUB_STEP_SUMMARY"

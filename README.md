@@ -46,7 +46,8 @@ or doesn't fit your use, please open an issue.
 
 ## Documentation
 
-The [guide](docs/guide/index.md) has a page per feature:
+The guide is online at **https://b12n-oss.github.io/plumeria/**, and in
+[docs/guide](docs/guide/index.md). It has a page per feature:
 [getting started](docs/guide/getting-started.md),
 [requests and responses](docs/guide/requests-and-responses.md),
 [limits and timeouts](docs/guide/limits-and-timeouts.md),

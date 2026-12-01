@@ -3,3 +3,4 @@
 .jolt/
 target/
 _site/
+.compare-server.log

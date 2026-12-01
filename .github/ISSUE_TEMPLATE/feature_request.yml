@@ -1,0 +1,23 @@
+name: Feature request
+description: Something plumeria doesn't do yet that it should.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: task
+    attributes:
+      label: What you're trying to do
+      description: The app or task, and where plumeria stops you.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help
+      description: What plumeria could do instead. If another Ring server already does it, say which and how.
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What you do today
+      description: A workaround, another server, or nothing yet.

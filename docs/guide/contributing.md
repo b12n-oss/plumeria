@@ -33,7 +33,14 @@ proves `:run-as` drops privileges (see [https.md](https.md)).
 ## Before a pull request
 
 Run `jolt test` and `jolt smoke`. CI runs the suite on Ubuntu and macOS for
-every pull request, but a local run is quicker and catches most things first. The wire
+every pull request, but a local run is quicker and catches most things first.
+CI also checks that the docs site builds and that no commit message or pull
+request description carries an AI attribution line
+(`tools/attributioncheck.sh`).
+
+To see whether a change moves throughput, the `bench` workflow compares two
+commits on one runner: `gh workflow run bench -f base=<ref>`. Locally,
+`benchmark/compare.sh <base-checkout> <head-checkout>` does the same. The wire
 tests (`keepalive`, `framing`, `stream`, `sse`, `socket`, `lifecycle`) use real
 sockets, so after touching connection code run them a few times and check they pass
 on every run. Run the full suite on its own, since parallel
