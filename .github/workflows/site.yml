@@ -5,14 +5,16 @@ name: Site
 # the rendering, pinned to a tag so a change there can't break these docs
 # until someone moves the pin.
 #
-# Manual only while the repo is private (private repos pay for runner
-# minutes); `jolt site:build` checks the same thing locally. When the repo
-# goes public, add `push: {branches: [main]}` and `pull_request:` here.
+# Runs on every push to main and every pull request, and by hand from the
+# Actions tab; `jolt site:build` checks the same thing locally.
 #
 # PUBLISHING IS OFF. The deploy job runs only when the PUBLISH_SITE repository
 # variable is "true" and GitHub Pages is enabled; neither is set.
 
 "on":
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:

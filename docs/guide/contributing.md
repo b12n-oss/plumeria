@@ -32,9 +32,8 @@ proves `:run-as` drops privileges (see [https.md](https.md)).
 
 ## Before a pull request
 
-Run `jolt test` and `jolt smoke`. CI (Ubuntu and macOS) only runs when it's
-started by hand for now, so these local runs are what a pull request is
-checked by. The wire
+Run `jolt test` and `jolt smoke`. CI runs the suite on Ubuntu and macOS for
+every pull request, but a local run is quicker and catches most things first. The wire
 tests (`keepalive`, `framing`, `stream`, `sse`, `socket`, `lifecycle`) use real
 sockets, so after touching connection code run them a few times and check they pass
 on every run. Run the full suite on its own, since parallel
