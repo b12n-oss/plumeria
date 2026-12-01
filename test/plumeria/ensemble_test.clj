@@ -111,6 +111,12 @@
     (is (refused? p1))
     (is (refused? p2))))
 
+(deftest a-bad-drain-ms-fails-the-spec
+  (doseq [v ["5" -1 1.5 nil]]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^plumeria: :drain-ms must be a non-negative integer"
+                          (ens/server-spec hello {:drain-ms v}))
+        (pr-str v))))
+
 (deftest server-spec-defaults-and-overrides
   (let [s (ens/server-spec hello {:port 0})]
     (is (= ::ens/server (:id s)))

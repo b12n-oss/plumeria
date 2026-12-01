@@ -28,8 +28,12 @@
   so its listener is still open and its restart couldn't bind the same port.
   Answers how many it stopped."
   [servers]
-  (count (for [[owner h] @servers :when (not (act/alive? owner))]
-           (do (stop-handle! h 0) (swap! servers dissoc owner)))))
+  (let [n (volatile! 0)]
+    (doseq [[owner h] @servers :when (not (act/alive? owner))]
+      (stop-handle! h 0)
+      (swap! servers dissoc owner)
+      (vswap! n inc))
+    @n))
 
 (defn- bind-error? [e]
   (some #(instance? java.net.BindException %) (take-while some? (iterate ex-cause e))))
@@ -99,11 +103,16 @@
   (let [server-opts (apply dissoc opts spec-keys)
         drain (get opts :drain-ms http/DRAIN-MS)
         servers (atom {})]
+    ;; run-server doesn't read :drain-ms until the stop, where a bad one would
+    ;; throw halfway through it (and terminate swallows that), so check it here
+    (when-not (nat-int? drain)
+      (throw (ex-info (str "plumeria: :drain-ms must be a non-negative integer, got " (pr-str drain))
+                      {:drain-ms drain})))
     {:id       (get opts :id ::server)
      :start    #(gs/start-link (->Server handler server-opts servers)
                                (cond-> {:trap true} (:name opts) (assoc :name (:name opts))))
      :restart  (get opts :restart :permanent)
-     :shutdown (get opts :shutdown (+ (if (nat-int? drain) drain http/DRAIN-MS) 5000))
+     :shutdown (get opts :shutdown (+ drain 5000))
      :type     :worker}))
 
 (defn server-handle
