@@ -100,5 +100,5 @@ other, though the unpicked ones keep going. Two things the pool can't fix:
 Running every request on the pool costs about 8 µs each (keep-alive
 `/plaintext` at 0.81 of the no-pool rate with 10 clients, 0.94 with 100, on
 jolt 0.8.25). With the option off there's no measurable cost.
-[`benchmark/README.md`](../../benchmark/README.md#handler-pools-plumeria_handler_pooln-plumeria-only)
+[`benchmark/README.md`](https://github.com/b12n-oss/plumeria/blob/main/benchmark/README.md#handler-pools-plumeria_handler_pooln-plumeria-only)
 has the runs.

@@ -5,4 +5,9 @@
 {;; every URL the engine emits starts with this
  :base-path   "/plumeria"
  :title       "plumeria"
- :description "A keep-alive HTTP/1.1 server for Clojure on Jolt, one fiber per connection."}
+ :description "A keep-alive HTTP/1.1 server for Clojure on Jolt, one fiber per connection."
+
+ ;; docs/images, copied to the site's images/; the README's docs/images/...
+ ;; links (right on GitHub) are rewritten to them, so the homepage, rendered
+ ;; from the README (the guide's index is docs/guide/README.md), shows them
+ :asset-dirs  ["images"]}

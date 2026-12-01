@@ -3,7 +3,7 @@
 `jolt bench` runs ApacheBench (`ab`) against plumeria and two minimal JVM Ring
 servers, Undertow and Jetty, all on the same bare handler, and optionally
 against [ring-chez-adapter](https://github.com/jolt-lang/ring-chez-adapter),
-the other HTTP server on Jolt. [`benchmark/README.md`](../../benchmark/README.md)
+the other HTTP server on Jolt. [`benchmark/README.md`](https://github.com/b12n-oss/plumeria/blob/main/benchmark/README.md)
 has the method, the caveats and every run so far.
 
 ## Latest run
