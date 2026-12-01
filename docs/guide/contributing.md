@@ -20,6 +20,7 @@ jolt bench         # ab against plumeria and minimal Undertow/Jetty servers
 jolt bench-micro   # the request parser and renderer, microseconds per call
 jolt metrics       # jolt-metrics report (report only)
 jolt serve         # the demo server on :18090
+jolt site:serve    # this guide as a site under /plumeria/ (needs a docs-engine checkout)
 jolt tasks         # every task; jolt info groups them
 ```
 
@@ -31,8 +32,9 @@ proves `:run-as` drops privileges (see [https.md](https.md)).
 
 ## Before a pull request
 
-Run `jolt test` and `jolt smoke`. CI is started by hand while the repo is
-private, so these local runs are what a pull request is checked by. The wire
+Run `jolt test` and `jolt smoke`. CI (Ubuntu and macOS) only runs when it's
+started by hand for now, so these local runs are what a pull request is
+checked by. The wire
 tests (`keepalive`, `framing`, `stream`, `sse`, `socket`, `lifecycle`) use real
 sockets, so after touching connection code run them a few times and check they pass
 on every run. Run the full suite on its own, since parallel
